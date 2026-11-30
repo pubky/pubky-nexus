@@ -42,7 +42,12 @@ impl ApiContextBuilder {
         let ingestor =
             UserIngestor::from_config(&self.api_config.stack, Arc::new(PubkyConnectorResolver));
 
-        let pkarr_builder = self.pkarr_builder.clone().unwrap_or_default();
+        // An explicit builder (tests) wins; otherwise follow `[stack.net]`, as the API's Pubky
+        // client does, so `testnet = true` keeps the key republisher off mainnet
+        let pkarr_builder = match &self.pkarr_builder {
+            Some(builder) => builder.clone(),
+            None => self.api_config.stack.net.pkarr_client_builder()?,
+        };
         let pkarr_client = pkarr_builder.build()?;
 
         let keypair = self.read_or_create_keypair()?;
@@ -67,5 +72,57 @@ impl ApiContextBuilder {
             Keypair::from_secret_key_file(&secret_file_path).map_err(|e| e.to_string())?;
 
         Ok(keypair)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use pubky::pkarr::ResolvePolicy;
+    use pubky_testnet::StaticTestnet;
+
+    use super::*;
+    use crate::key_republisher::{KeyRepublisher, KeyRepublisherContext};
+
+    /// With `[stack.net] testnet = true` and no explicit pkarr builder, the API's key republisher
+    /// publishes to the local testnet, not to mainnet.
+    ///
+    /// The context is built before the testnet starts, as when nexusd starts first: its DHT node
+    /// must leave the testnet's fixed bootstrap port free.
+    ///
+    /// Binds the testnet's fixed ports, so it runs alone (see `.config/nextest.toml`).
+    #[tokio::test]
+    async fn key_republisher_publishes_to_the_local_testnet() {
+        let mut api_config = ApiConfig::default();
+        api_config.stack.net.testnet = true;
+        let secret_dir = tempfile::tempdir().expect("temp dir");
+        let ctx = ApiContextBuilder::new(api_config, secret_dir.path().to_path_buf())
+            .try_build()
+            .expect("API context builds");
+
+        let testnet = StaticTestnet::start()
+            .await
+            .expect("the testnet binds its fixed ports");
+
+        let republisher = KeyRepublisher::start(&KeyRepublisherContext {
+            public_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            public_pubky_tls_port: 8443,
+            pkarr_client: ctx.pkarr_client.clone(),
+            keypair: ctx.keypair.clone(),
+        })
+        .await
+        .expect("the first publish reaches the local testnet");
+
+        let resolver = testnet
+            .pkarr_client_builder()
+            .build()
+            .expect("testnet pkarr client builds");
+        resolver
+            .resolve(&ctx.keypair.public_key(), ResolvePolicy::NetworkOnly)
+            .await
+            .expect("the API's packet resolves on the local testnet");
+
+        republisher.stop();
     }
 }

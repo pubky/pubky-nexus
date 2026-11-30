@@ -109,3 +109,10 @@ threads-required = 'num-test-threads'
 [[profile.default.overrides]]
 filter = 'test(/^models::resource::references::tests::live_/)'
 threads-required = 'num-test-threads'
+
+# Starts a StaticTestnet, which binds the testnet's fixed ports (DHT bootstrap 6881, pkarr
+# relay 15411, ...), and builds a pkarr client before it. Any other pkarr or mainline client
+# that binds 6881 meanwhile keeps the testnet from starting, so it runs alone.
+[[profile.default.overrides]]
+filter = 'package(nexus-webapi) and test(=api_context::tests::key_republisher_publishes_to_the_local_testnet)'
+threads-required = 'num-test-threads'
