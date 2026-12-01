@@ -1666,7 +1666,34 @@ impl TrustRule<'_> {
     }
 }
 
-// Build the graph query based on parameters
+/// Binds `author` to the distinct users a follow-graph reach covers, the
+/// observer excluded. With `own_posts` the observer is added back as an author,
+/// so a reach feed carries their own posts; an empty reach then still yields
+/// the observer (`collect` drops the OPTIONAL MATCH null).
+fn reach_authors(pattern: &str, own_posts: bool) -> String {
+    if own_posts {
+        format!(
+            "OPTIONAL MATCH {pattern}\n\
+             WHERE author.id <> $observer_id\n\
+             WITH observer, collect(DISTINCT author) AS reach\n\
+             UNWIND reach + [observer] AS author\n\
+             WITH DISTINCT author\n"
+        )
+    } else {
+        format!(
+            "MATCH {pattern}\n\
+             WHERE author.id <> $observer_id\n\
+             WITH DISTINCT author\n"
+        )
+    }
+}
+
+/// Builds the graph query for a post stream.
+///
+/// `own_posts` adds the observer's own posts to the follow-graph reaches
+/// (`following`, `followers`, `friends`, `wot`): the feeds always show them.
+/// The reach-filtered tag search passes `false` and keeps them out.
+#[allow(clippy::too_many_arguments)]
 pub fn post_stream(
     source: StreamSource,
     sorting: StreamSorting,
@@ -1675,6 +1702,7 @@ pub fn post_stream(
     pagination: Pagination,
     kind: Option<KindFilter>,
     trust_rule: Option<TrustRule>,
+    own_posts: bool,
 ) -> GraphResult<Query> {
     // Initialize the cypher query
     let mut cypher = String::new();
@@ -1699,23 +1727,20 @@ pub fn post_stream(
     // Keep each source's filters in its arm; WITH DISTINCT drops path-specific
     // variables from scope and carries only the qualified authors forward.
     match &source {
-        StreamSource::Following { .. } => cypher.push_str(
-            "MATCH (observer)-[:FOLLOWS]->(author)\n\
-             WHERE author.id <> $observer_id\n",
-        ),
-        StreamSource::Followers { .. } => cypher.push_str(
-            "MATCH (observer)<-[:FOLLOWS]-(author)\n\
-             WHERE author.id <> $observer_id\n",
-        ),
-        StreamSource::Friends { .. } => cypher.push_str(
-            "MATCH (observer)-[:FOLLOWS]->(author)-[:FOLLOWS]->(observer)\n\
-             WHERE author.id <> $observer_id\n",
-        ),
+        StreamSource::Following { .. } => {
+            cypher.push_str(&reach_authors("(observer)-[:FOLLOWS]->(author)", own_posts))
+        }
+        StreamSource::Followers { .. } => {
+            cypher.push_str(&reach_authors("(observer)<-[:FOLLOWS]-(author)", own_posts))
+        }
+        StreamSource::Friends { .. } => cypher.push_str(&reach_authors(
+            "(observer)-[:FOLLOWS]->(author)-[:FOLLOWS]->(observer)",
+            own_posts,
+        )),
         StreamSource::Bookmarks { .. } => cypher.push_str("MATCH (observer)-[:BOOKMARKED]->(p)\n"),
-        StreamSource::Wot { depth, .. } => cypher.push_str(&format!(
-            "MATCH (observer)-[:FOLLOWS*1..{depth}]->(author:User)\n\
-             WHERE author.id <> $observer_id\n\
-             WITH DISTINCT author\n"
+        StreamSource::Wot { depth, .. } => cypher.push_str(&reach_authors(
+            &format!("(observer)-[:FOLLOWS*1..{depth}]->(author:User)"),
+            own_posts,
         )),
         // Me (depth-0): the observer is the sole tagger, so match their TAGGED
         // edge directly. A matching self-endorsement may qualify the observer as
@@ -2296,6 +2321,7 @@ mod tests {
             },
             None,
             None,
+            true,
         )
         .unwrap()
     }
@@ -2319,6 +2345,7 @@ mod tests {
             pagination,
             kind,
             rule,
+            true,
         )
         .unwrap()
         .to_cypher_populated()
