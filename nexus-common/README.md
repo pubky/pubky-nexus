@@ -60,14 +60,6 @@ The crate provides common types and utilities (`types/`) that are used across di
 
 MIME-type management and storage directory configuration
 
-## Getting Started
-
-To add `nexus-common` to your project, include it in your `Cargo.toml` dependencies:
-
-```bash
-cargo add nexus-common
-```
-
 ## Quick Examples
 
 ### Configuration Loading
