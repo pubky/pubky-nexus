@@ -337,10 +337,11 @@ impl PostStream {
         }
 
         let started = std::time::Instant::now();
-        let result: ModelResult<Vec<(String, f64)>> =
-            Self::get_scored_from_graph(source, sorting, order, &tags, pagination, None, None)
-                .await
-                .map_err(Into::into);
+        let result: ModelResult<Vec<(String, f64)>> = Self::get_scored_from_graph(
+            source, sorting, order, &tags, pagination, None, None, false,
+        )
+        .await
+        .map_err(Into::into);
 
         if let Some((source, depth)) = wot {
             super::metrics::record_wot_result(
@@ -552,11 +553,14 @@ impl PostStream {
         kind: Option<KindFilter>,
         trust_rule: Option<TrustRule<'_>>,
     ) -> GraphResult<PostKeyStream> {
-        Self::get_scored_from_graph(source, sorting, order, tags, pagination, kind, trust_rule)
-            .await
-            .map(PostKeyStream::from_scored_entries)
+        Self::get_scored_from_graph(
+            source, sorting, order, tags, pagination, kind, trust_rule, true,
+        )
+        .await
+        .map(PostKeyStream::from_scored_entries)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn get_scored_from_graph(
         source: StreamSource,
         sorting: StreamSorting,
@@ -565,10 +569,12 @@ impl PostStream {
         pagination: Pagination,
         kind: Option<KindFilter>,
         trust_rule: Option<TrustRule<'_>>,
+        own_posts: bool,
     ) -> GraphResult<Vec<(String, f64)>> {
         let graph = get_neo4j_graph()?;
-        let query =
-            queries::get::post_stream(source, sorting, order, tags, pagination, kind, trust_rule)?;
+        let query = queries::get::post_stream(
+            source, sorting, order, tags, pagination, kind, trust_rule, own_posts,
+        )?;
 
         // The 10-second budget covers execution AND row streaming: execute()
         // only submits the query and the heavy work (ORDER BY materializes at
@@ -708,7 +714,7 @@ impl PostStream {
     ) -> ModelResult<PostKeyStream> {
         let custom_limit = Some(200);
         let observer_id = source.get_observer();
-        let user_ids = match &source {
+        let mut user_ids = match &source {
             StreamSource::Following { observer_id } => {
                 Following::get_by_id(observer_id, None, custom_limit)
                     .await?
@@ -732,6 +738,12 @@ impl PostStream {
         .into_iter()
         .filter(|user_id| Some(user_id.as_str()) != observer_id)
         .collect::<Vec<_>>();
+
+        // A reach feed always carries the observer's own posts. First in line,
+        // so the 200-author cap in `get_posts_for_user_ids` never drops them.
+        if let Some(observer_id) = observer_id {
+            user_ids.insert(0, observer_id.to_string());
+        }
 
         if !user_ids.is_empty() {
             let post_keys = Self::get_posts_for_user_ids(
