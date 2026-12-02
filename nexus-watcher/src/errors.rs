@@ -54,9 +54,10 @@ pub enum EventProcessorError {
     SpecValidation(String),
 
     /// A scan could not advance (a stalled keyset scan, a tags page whose write changed
-    /// nothing): a deterministic data anomaly, so retrying reproduces it and the event is
-    /// dropped. Inside a flip step it is wrapped in [`Self::FlipFailed`] instead, which keeps the
-    /// user at `v0` and retries the step whole.
+    /// nothing), or stored data lacks what the handler needs (a tagged Resource with no `uri`):
+    /// a deterministic data anomaly, so retrying reproduces it and the event is dropped. Inside
+    /// a flip step it is wrapped in [`Self::FlipFailed`] instead, which keeps the user at `v0`
+    /// and retries the step whole.
     #[error("DataAnomaly: {0}")]
     DataAnomaly(String),
 
@@ -139,6 +140,11 @@ pub enum EventProcessorError {
     #[error("MigrationDiskFailed: {0}")]
     MigrationDiskFailed(String),
 
+    /// A guarded graph write found the graph changed under it ([`ModelError::StaleWrite`]):
+    /// nothing was written. Retried, per event: the retry reads the graph again.
+    #[error("StaleWrite: {0}")]
+    StaleWrite(String),
+
     /// Catch-all for miscellaneous errors in the processor layer
     #[error("Generic error: {0}")]
     Generic(String),
@@ -154,6 +160,8 @@ impl From<ModelError> for EventProcessorError {
             }
             ModelError::HsBlacklisted { hs_id } => EventProcessorError::HsBlacklisted { hs_id },
             ModelError::InvalidInput(message) => EventProcessorError::SpecValidation(message),
+            ModelError::StaleWrite(message) => EventProcessorError::StaleWrite(message),
+            ModelError::UnreadableOutbox(message) => EventProcessorError::DataAnomaly(message),
             ModelError::Generic(message) => EventProcessorError::Generic(message),
         }
     }
@@ -309,6 +317,7 @@ mod tests {
     use super::*;
     use crate::events::retry::RetryScheduler;
     use pubky::errors::PkarrError;
+    use pubky::CredentialRefreshError;
 
     #[test]
     fn event_stream_5xx_is_not_retry_now() {
@@ -328,6 +337,20 @@ mod tests {
             !err.should_not_retry_now(),
             "a 5xx outside the event stream is per-event and must not abort the run"
         );
+    }
+
+    /// A failed grant credential refresh comes only from a signed-in client, which Nexus
+    /// is not in production: never retried, and the run goes on.
+    #[test]
+    fn credential_refresh_failure_is_not_retried() {
+        let err = EventProcessorError::from(pubky::Error::from(CredentialRefreshError::Request {
+            status: None,
+        }));
+        assert!(
+            !RetryScheduler::should_enqueue_related_event(&err),
+            "{err:?}"
+        );
+        assert!(!err.should_not_retry_now(), "{err:?}");
     }
 
     fn hs_error(op: HsOp, kind: HsErrorKind) -> EventProcessorError {
@@ -537,6 +560,37 @@ mod tests {
         let file_write = EventProcessorError::static_save_failed("No space left on device");
         assert!(!file_write.should_not_retry_now(), "{file_write}");
         assert!(RetryScheduler::should_enqueue_related_event(&file_write));
+    }
+
+    /// A reference outbox nothing can parse reads the same on a retry: should one ever leave
+    /// the reference code, which clears it, it is a data anomaly, dropped and never a batch stop.
+    #[test]
+    fn an_unreadable_outbox_is_never_retried() {
+        let err = EventProcessorError::from(ModelError::UnreadableOutbox("expected value".into()));
+
+        assert!(
+            matches!(err, EventProcessorError::DataAnomaly(ref m) if m == "expected value"),
+            "{err:?}"
+        );
+        assert!(!RetryScheduler::should_enqueue_related_event(&err), "{err}");
+        assert!(!err.should_not_retry_now(), "{err}");
+        assert!(!err.is_flip_failed(), "{err}");
+    }
+
+    /// A reference write that found its post changed (a newer version, a delete) is retried
+    /// on purpose, per event: enqueued, never a batch stop, never a flip failure.
+    #[test]
+    fn a_stale_write_is_retried_per_event() {
+        let err = EventProcessorError::from(ModelError::StaleWrite("post changed".into()));
+
+        assert!(
+            matches!(err, EventProcessorError::StaleWrite(ref m) if m == "post changed"),
+            "{err:?}"
+        );
+        assert!(RetryScheduler::should_enqueue_related_event(&err), "{err}");
+        assert!(!err.should_not_retry_now(), "{err}");
+        assert!(!err.is_missing_dependency(), "{err}");
+        assert!(!err.is_flip_failed(), "{err}");
     }
 
     #[test]

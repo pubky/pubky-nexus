@@ -14,6 +14,7 @@ pub use target::EventTarget;
 
 use crate::errors::EventProcessorError;
 use crate::homeserver::HomeserverClient;
+use crate::service::indexer::HsMapping;
 use crate::METER_NAME;
 use nexus_common::models::takedown::is_taken_down;
 use nexus_common::WatcherConfig;
@@ -24,7 +25,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
 };
-use tracing::debug;
+use tracing::{debug, info};
 
 /// Counter for events skipped because the moderator took their record down.
 static TAKEN_DOWN: LazyLock<Counter<u64>> = LazyLock::new(|| {
@@ -63,6 +64,18 @@ pub trait EventHandler: Send + Sync {
         event: &Event,
         homeserver_id: &PubkyId,
     ) -> Result<(), EventProcessorError>;
+
+    /// Whether `event`, queued for a retry after it was read from `origin_homeserver_id`,
+    /// is still that homeserver's to deliver. An entry can wait an hour between attempts,
+    /// and by then its user may be read on another homeserver. A handler that keeps no
+    /// user-to-homeserver mapping retries every entry.
+    async fn retries(
+        &self,
+        _event: &Event,
+        _origin_homeserver_id: &PubkyId,
+    ) -> Result<bool, EventProcessorError> {
+        Ok(true)
+    }
 }
 
 /// Default implementation of `EventHandler` that uses the actual event handling logic.
@@ -153,30 +166,61 @@ impl EventHandler for DefaultEventHandler {
                     self.moderation.clone(),
                     self.ingestor.clone(),
                     self.client.as_ref(),
+                    homeserver_id,
                 )
                 .await
             }
             EventType::Del => {
-                handle_del_event(event, self.files_path.as_path(), self.ingestor.clone()).await
+                match handle_del_event(event, self.files_path.as_path(), self.ingestor.clone())
+                    .await
+                {
+                    // Any version DEL removes the logical v1 post. A DEL of a post already gone
+                    // (another version's DEL, or a retry after the graph delete) or never
+                    // indexed has nothing to retract or delete: acknowledged, and, as for a
+                    // pubky.app post, its line is not stored.
+                    Err(EventProcessorError::SkipIndexing) if is_social_post(&event.target) => {
+                        return Ok(())
+                    }
+                    result => result,
+                }
             }
         }?;
 
         event.to_event_line(homeserver_id).store().await?;
         Ok(())
     }
+
+    async fn retries(
+        &self,
+        event: &Event,
+        origin_homeserver_id: &PubkyId,
+    ) -> Result<bool, EventProcessorError> {
+        let user_id = event.target.user_id();
+        let mapping = HsMapping::stored(user_id, origin_homeserver_id).await?;
+        let retries = HsMapping::retries_here(mapping.as_ref());
+        if !retries {
+            info!(
+                %user_id, ?mapping, origin_homeserver = %origin_homeserver_id, event.uri = %event.uri,
+                "User is mapped to another homeserver than the one this event was read from; not retrying it"
+            );
+        }
+        Ok(retries)
+    }
 }
 
 /// Handles a PUT event: translates its resource and dispatches it to the matching handler.
 ///
-/// A resource with a body is fetched through `client`, capped for a JSON object, and translated
-/// from its bytes. A resource with none, a `social/v1` file, is translated from its path alone
-/// and its handler downloads the bytes under the file cap, so the JSON fetch is skipped.
+/// A resource with a body is fetched through `client` from `homeserver_id`, the homeserver whose
+/// stream delivered the event, capped for a JSON object, and translated from its bytes. A
+/// resource with none, a `social/v1` file, is translated from its path alone and its handler
+/// downloads the bytes under the file cap, so the JSON fetch is skipped.
 pub async fn handle_put_event(
     event: &Event,
     files_path: &Path,
     moderation: Arc<Moderation>,
     ingestor: Arc<UserIngestor>,
     client: &dyn HomeserverClient,
+    homeserver_id: &PubkyId,
 ) -> Result<(), EventProcessorError> {
     // Whatever order events arrive in, a record the moderator took down stays down. A
     // copy left behind by an earlier attempt whose removal failed is removed here too.
@@ -190,7 +234,7 @@ pub async fn handle_put_event(
         Some(translated) => translated,
         None => {
             let pubky_resource: PubkyResource = event.uri.parse()?;
-            let blob = client.get_resource(&pubky_resource).await?;
+            let blob = client.get_resource(homeserver_id, &pubky_resource).await?;
             translate_put(&event.uri, &event.target, &blob)?
         }
     };
@@ -216,10 +260,11 @@ pub async fn handle_put_event(
             }
         }
         TranslatedPut::File { key, file } => {
-            handlers::file::sync_put(file, key, files_path, &ingestor, client).await
+            handlers::file::sync_put(file, key, files_path, &ingestor, client, homeserver_id).await
         }
         TranslatedPut::V1File { key, hash } => {
-            handlers::file::sync_put_v1(key, &hash, files_path, &ingestor, client).await
+            handlers::file::sync_put_v1(key, &hash, files_path, &ingestor, client, homeserver_id)
+                .await
         }
     };
     outcome?;
@@ -281,10 +326,20 @@ pub async fn remove_if_taken_down(
     }
     let target = resolve_reference(uri).target;
     // Boxed: the delete handlers' futures would otherwise nest inside every PUT's.
-    match Box::pin(Moderation::remove_taken_down(target, files_path, ingestor)).await {
+    match Box::pin(Moderation::remove_taken_down(
+        target, uri, files_path, ingestor,
+    ))
+    .await
+    {
         Ok(()) | Err(EventProcessorError::SkipIndexing) => Ok(true),
         Err(e) => Err(e),
     }
+}
+
+/// Whether `target` is a `social/v1` post version file.
+fn is_social_post(target: &target::EventTarget) -> bool {
+    matches!(target, target::EventTarget::Social(_))
+        && matches!(translate_del(target), Ok(TranslatedDel::Post(_)))
 }
 
 /// Handles a DEL event: translate, dispatch to the matching handler. A file DEL of either epoch
@@ -301,7 +356,7 @@ pub async fn handle_del_event(
             user_id,
             followee_id,
         } => handlers::follow::del(user_id, followee_id).await,
-        TranslatedDel::Tag(key) => handlers::tag::del(key).await,
+        TranslatedDel::Tag(key) => handlers::tag::del_at(key, &event.uri).await,
         TranslatedDel::Bookmark(key) => handlers::bookmark::del(key).await,
         TranslatedDel::File(key) => handlers::file::del(key, files_path).await,
     }

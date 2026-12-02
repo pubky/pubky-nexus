@@ -110,3 +110,11 @@ harness = false
 [[bench]]
 name = "events"
 harness = false
+
+[[bench]]
+name = "resource_changes"
+harness = false
+
+[[bench]]
+name = "resource_references"
+harness = false

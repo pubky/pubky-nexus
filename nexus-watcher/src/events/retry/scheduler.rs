@@ -62,6 +62,7 @@ impl RetryScheduler {
                 PubkyClientError::NotFound404 { .. }
                 | PubkyClientError::RequestRejected { .. }
                 | PubkyClientError::AuthenticationFailed(..)
+                | PubkyClientError::CredentialRefreshFailed(..)
                 | PubkyClientError::BuildFailed(..)
                 | PubkyClientError::ParseFailed(..) => false,
             },
@@ -82,6 +83,10 @@ impl RetryScheduler {
             // Whatever the source: a data anomaly inside a flip step reaches the queue, where
             // the step is rerun whole over its partial work, instead of being dropped.
             EventProcessorError::FlipFailed { .. } => true,
+
+            // A guarded write found the graph changed under it and wrote nothing: the retry
+            // reads the graph again.
+            EventProcessorError::StaleWrite(_) => true,
 
             _ => true,
         }

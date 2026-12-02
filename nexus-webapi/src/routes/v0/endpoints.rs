@@ -29,6 +29,8 @@ pub const USER_FOLLOWERS_ROUTE: &str = concatcp!(USER_ROUTE, "/followers");
 pub const USER_FOLLOWING_ROUTE: &str = concatcp!(USER_ROUTE, "/following");
 pub const USER_FOLLOWING_DETAILS_ROUTE: &str = concatcp!(USER_FOLLOWING_ROUTE, "/details");
 pub const USER_FRIENDS_ROUTE: &str = concatcp!(USER_ROUTE, "/friends");
+/// Served under `/v1` only (`V1::own_routes`).
+pub const USER_REACH_SET_ROUTE: &str = concatcp!(USER_ROUTE, "/reach-set");
 
 // -- POST endpoints --
 pub const POST_PREFIX: &str = "/post";
@@ -93,10 +95,19 @@ pub const RESOURCE_TAGS_ROUTE: &str = concatcp!(RESOURCE_PREFIX, "/{resource_id}
 pub const RESOURCE_TAGGERS_ROUTE: &str =
     concatcp!(RESOURCE_PREFIX, "/{resource_id}/tags/{label}/taggers");
 pub const RESOURCE_BY_URI_ROUTE: &str = concatcp!(RESOURCE_PREFIX, "/by-uri");
+/// Served under `/v1` only (`V1::own_routes`).
+pub const RESOURCE_REPLIES_ROUTE: &str = concatcp!(RESOURCE_PREFIX, "/{resource_id}/replies");
+/// Served under `/v1` only (`V1::own_routes`).
+pub const RESOURCE_EMBEDS_ROUTE: &str = concatcp!(RESOURCE_PREFIX, "/{resource_id}/embeds");
 
 // STREAM of ResourceView objects
 pub const STREAM_RESOURCES_ROUTE: &str = concatcp!(STREAM_PREFIX, "/resources");
+/// Served under `/v1` only (`V1::own_routes`).
+pub const STREAM_RESOURCES_BY_IDS_ROUTE: &str = concatcp!(STREAM_RESOURCES_ROUTE, "/by_ids");
 pub const STREAM_RESOURCE_IDS_ROUTE: &str = concatcp!(STREAM_RESOURCES_ROUTE, "/ids");
 
 // -- EVENTS endpoints
 pub const EVENTS_ROUTE: &str = "/events";
+
+// -- RESOURCE CHANGES endpoints, served under `/v1` only (`V1::own_routes`)
+pub const RESOURCE_CHANGES_ROUTE: &str = "/resources/changes";

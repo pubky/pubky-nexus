@@ -1,3 +1,6 @@
+/// The routes `/v1` alone serves: the posts replying to or embedding a resource.
+pub mod references;
+
 use crate::models::{BoundedLimit, BoundedSkip, PubkyId, ResourceId};
 use crate::routes::v0::endpoints::{
     RESOURCE_BY_URI_ROUTE, RESOURCE_TAGGERS_ROUTE, RESOURCE_TAGS_ROUTE,
@@ -19,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 use utoipa::{OpenApi, ToSchema};
 
-/// Max length for URI used in raw URI lookup
-const MAX_URI_LENGTH: usize = 2048;
+/// The longest URI, in bytes, a request may name: the by-uri lookup and the batch route.
+pub(crate) const MAX_URI_LENGTH: usize = 2048;
 
 /// Response envelope for resource tag endpoints, matching spec Section 9.1.
 #[derive(Serialize, Deserialize, Debug, ToSchema)]
@@ -77,12 +80,13 @@ pub async fn resource_tags<V: ApiVersion>(
     debug!("GET {RESOURCE_TAGS_ROUTE} resource_id:{}", res_id);
 
     reject_resource_depth(query.depth)?;
-    let view = ResourceView::get_by_id(
+    let view = ResourceView::get_by_id_with_counts(
         &res_id,
         query.skip_tags_as_usize(),
         query.limit_tags_as_usize(),
         query.limit_taggers_as_usize(),
         query.viewer_id.as_deref(),
+        V::REFERENCE_COUNTS,
     )
     .await?
     .ok_or_else(|| Error::resource_not_found(res_id.to_string()))?;
@@ -132,12 +136,13 @@ pub async fn resource_by_uri<V: ApiVersion>(
     let res_id = resource_id(&normalized);
 
     reject_resource_depth(query.tags_query.depth)?;
-    let view = ResourceView::get_by_id(
+    let view = ResourceView::get_by_id_with_counts(
         &res_id,
         query.tags_query.skip_tags_as_usize(),
         query.tags_query.limit_tags_as_usize(),
         query.tags_query.limit_taggers_as_usize(),
         query.tags_query.viewer_id.as_deref(),
+        V::REFERENCE_COUNTS,
     )
     .await?
     .ok_or_else(|| Error::resource_not_found(res_id.clone()))?;

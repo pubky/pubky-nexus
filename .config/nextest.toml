@@ -98,3 +98,21 @@ threads-required = 'num-test-threads'
 [[profile.default.overrides]]
 filter = 'package(nexus-watcher) and test(=service::user_hs_resolver::tests::test_count_mappings_keep_tombstoned_users)'
 threads-required = 'num-test-threads'
+
+# Feed rebuild/read-only tests replace its global list and epoch; isolate them
+# from watcher appends and other feed consumers in workspace-wide runs.
+[[profile.default.overrides]]
+filter = 'test(/^models::event::resource_changes::tests::live_/) | test(/^resource_changes::/) | test(=event_processor::tags::resource_changes::test_resource_changes_reseed_gives_one_put_per_edge)'
+threads-required = 'num-test-threads'
+
+# This reference test replaces the shared feed while testing graph recovery.
+[[profile.default.overrides]]
+filter = 'test(/^models::resource::references::tests::live_/)'
+threads-required = 'num-test-threads'
+
+# Starts a StaticTestnet, which binds the testnet's fixed ports (DHT bootstrap 6881, pkarr
+# relay 15411, ...), and builds a pkarr client before it. Any other pkarr or mainline client
+# that binds 6881 meanwhile keeps the testnet from starting, so it runs alone.
+[[profile.default.overrides]]
+filter = 'package(nexus-webapi) and test(=api_context::tests::key_republisher_publishes_to_the_local_testnet)'
+threads-required = 'num-test-threads'

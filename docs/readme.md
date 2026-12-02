@@ -12,14 +12,11 @@ The [README](../README.md) says what Nexus is and how to reach its API; the API 
 
 | Record | Decision | Status |
 |---|---|---|
+| [0001](adr/0001-resource-changes-feed.md) | Nexus keeps an append-only feed of accepted references to generic resources, `GET /v1/resources/changes`, and never fetches a referenced target | Proposed |
+| [0002](adr/0002-external-post-references.md) | A post's references to external targets become edges to the same `Resource` node tags use, and go on the resource changes feed | Proposed |
 | [0003](adr/0003-per-user-migration-to-social-v1.md) | Users move from `pubky.app` to `social/v1` one at a time, each read through one data model, the one their epoch names | Proposed |
 
-An ADR records one decision that shapes the code and that someone will later want to question: the context, what was chosen, the consequences and the alternatives rejected. Write one when a pull request makes such a decision. A fix or a refactor that changes no decision needs none.
-
-- **Name:** `NNNN-short-title.md`, numbered after the highest record here; the next one is `0004`.
-- **Sections:** Status, Context, Decision, Consequences, Alternatives Considered, as in 0003.
-- **Status:** `Proposed` while the pull request is open, `Accepted` once it merges, `Superseded by NNNN` when a later record replaces it. Each status carries its date.
-- **Once accepted,** the decision is not rewritten. A change of mind is a new record that supersedes it, and the old one stays for the history.
+How and when to write one is in [adr/README.md](adr/README.md).
 
 ## Guides (`guides/`)
 
