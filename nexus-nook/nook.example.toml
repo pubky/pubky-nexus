@@ -1,0 +1,14 @@
+# A Nook against a local testnet started from pubky-homeserver's `nook-hs` branch:
+#   cargo run -p pubky-testnet -- persist ./nook-testnet-data
+# Run it with: cargo run -p nexus-nook -- run --config nexus-nook/nook.example.toml
+
+# The Nook's delta in each user's index folder is d/<writer_id>.
+writer_id = "nook-local"
+# Local files only (grant credentials, from N8). No database.
+data_dir = "./nook-data"
+# The homeserver checked at start: the testnet's fixed homeserver key.
+homeserver = "8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo"
+
+[net]
+testnet = true
+# testnet_host = "localhost"
