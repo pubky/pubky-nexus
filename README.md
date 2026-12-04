@@ -38,6 +38,8 @@ Nexus is composed of several core components:
 - **nexus-common**: A library crate containing common functionalities shared by `service` and `watcher`, including database connectors, models, and queries.
 - **nexusd**: Manages the execution of Nexus components, with the capability to perform database migrations and reindexing when required
 
+A Nook, an indexer with no database that writes each user's index into their own homeserver, is being built on the `nook` branch: see [docs/nook.md](docs/nook.md).
+
 ### Data Flow
 
 ![pubky-nexus-arch](docs/images/pubky-nexus-arch.png)
