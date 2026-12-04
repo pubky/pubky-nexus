@@ -128,6 +128,7 @@ fn epoch_label(version: &str) -> &str {
 mod tests {
     use super::*;
     use pubky_social_specs::Resource;
+    use pubky_watcher::run::{EventLineOutcome, FromEventLine};
 
     const URI: &str = "pubky://operrr8wsbpr3ue9d4qj41ge1kcc6r7fdiy6o3ugjrrhi4y77rdo/pub/social/v1/posts/0032SSN7Q4EVG";
 
@@ -182,8 +183,8 @@ mod tests {
     #[tracing_test::traced_test]
     fn a_gated_event_logs_that_the_epochs_do_not_match() {
         let line = "PUT pubky://operrr8wsbpr3ue9d4qj41ge1kcc6r7fdiy6o3ugjrrhi4y77rdo/pub/pubky.app/posts/0032SSN7Q4EVG";
-        let event = match crate::events::Event::parse_event(line) {
-            Ok(crate::events::ParseResult::Parsed(event)) => event,
+        let event = match crate::events::Event::from_event_line(line) {
+            Ok(EventLineOutcome::Parsed(event)) => event,
             other => panic!("expected Parsed, got {other:?}"),
         };
 
@@ -200,8 +201,8 @@ mod tests {
     #[tracing_test::traced_test]
     fn a_deferred_event_logs_the_flip_it_waits_on() {
         let line = "DEL pubky://operrr8wsbpr3ue9d4qj41ge1kcc6r7fdiy6o3ugjrrhi4y77rdo/pub/pubky.app/posts/0032SSN7Q4EVG";
-        let event = match crate::events::Event::parse_event(line) {
-            Ok(crate::events::ParseResult::Parsed(event)) => event,
+        let event = match crate::events::Event::from_event_line(line) {
+            Ok(EventLineOutcome::Parsed(event)) => event,
             other => panic!("expected Parsed, got {other:?}"),
         };
         let flip_uri =

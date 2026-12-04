@@ -671,7 +671,7 @@ async fn test_flip_keeps_unmatched_ids_and_leaves_other_edges_alone() -> Result<
     let event_handler = test.event_processor_runner.event_handler.clone();
     retrieve_and_handle_event_line(
         &v1_tag_del_line(&author_id, &no_match_id),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         event_handler,
     )
     .await?;
@@ -784,7 +784,7 @@ async fn test_tags_migration_rerun_gives_the_same_result() -> Result<()> {
     for (_, id, _, _, _) in &first {
         retrieve_and_handle_event_line(
             &v1_tag_del_line(&author_id, id),
-            &test.homeserver_id,
+            &test.hs_pubkey,
             event_handler.clone(),
         )
         .await?;

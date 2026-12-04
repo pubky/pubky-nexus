@@ -74,14 +74,18 @@ mod tests {
     use std::{collections::HashMap, net::SocketAddr, path::PathBuf, str::FromStr, time::Duration};
 
     use nexus_common::file::{validate_and_expand_path, ConfigLoader};
+    use nexus_common::utils::test_utils::NOT_A_PUBLIC_KEY;
     use nexus_common::{
         config::watcher::{DEFAULT_MAX_FILE_SIZE, DEFAULT_MODERATION_ID},
-        default_trust_report_dir, Level, DEFAULT_TRUST_ALPHA, DEFAULT_TRUST_MAX_ITERATIONS,
-        DEFAULT_TRUST_REPORT_LIMIT, DEFAULT_TRUST_TOLERANCE,
+        default_trust_report_dir, Level, WatcherConfig, DEFAULT_TRUST_ALPHA,
+        DEFAULT_TRUST_MAX_ITERATIONS, DEFAULT_TRUST_REPORT_LIMIT, DEFAULT_TRUST_TOLERANCE,
     };
     use pubky_social_specs::PubkyId;
 
     use super::{DaemonConfig, DEFAULT_CONFIG_TOML};
+
+    /// The primary homeserver of the default config file.
+    const DEFAULT_PRIMARY_HOMESERVER: &str = "8um71us3fyw6h8wbcxb5ar3rwusy1a6u49956ikzojg3gcwd1dty";
 
     #[tokio_shared_rt::test(shared)]
     async fn test_toml_parsing() {
@@ -95,10 +99,7 @@ mod tests {
 
         assert!(!c.stack.net.testnet);
         assert_eq!(c.stack.net.testnet_host, "localhost");
-        assert_eq!(
-            c.watcher.homeserver,
-            PubkyId::try_from("8um71us3fyw6h8wbcxb5ar3rwusy1a6u49956ikzojg3gcwd1dty").unwrap()
-        );
+        assert_eq!(c.watcher.homeserver.z32(), DEFAULT_PRIMARY_HOMESERVER);
         assert_eq!(c.watcher.events_limit, 50);
         assert_eq!(c.watcher.key_based_events_limit, 50);
         assert_eq!(c.watcher.primary_hs_monitoring_interval_ms, 5_000);
@@ -506,6 +507,42 @@ mod tests {
             DaemonConfig::try_from_str(&toml).is_err(),
             "an invalid public key in the blacklist must fail config parsing"
         );
+    }
+
+    /// A primary homeserver that is a canonical id but no public key stops the config load,
+    /// with an error that names the field, instead of failing every feed run later.
+    #[test]
+    fn test_watcher_homeserver_rejects_an_id_that_is_no_public_key() {
+        let toml = DEFAULT_CONFIG_TOML.replace(
+            &format!(r#"homeserver = "{DEFAULT_PRIMARY_HOMESERVER}""#),
+            &format!(r#"homeserver = "{NOT_A_PUBLIC_KEY}""#),
+        );
+        assert!(toml.contains(NOT_A_PUBLIC_KEY));
+
+        let err = DaemonConfig::try_from_str(&toml)
+            .expect_err("a primary homeserver that is no public key must fail the load");
+
+        assert!(
+            err.to_string()
+                .contains(&format!("homeserver {NOT_A_PUBLIC_KEY} is no public key")),
+            "the error must name the field: {err}"
+        );
+    }
+
+    /// The primary homeserver is written back as the bare z-base-32 text it was read from,
+    /// never with the `pubky` prefix, and that text loads again into the same config.
+    #[test]
+    fn test_watcher_homeserver_round_trips_as_bare_z32() {
+        let watcher = DaemonConfig::try_from_str(DEFAULT_CONFIG_TOML)
+            .expect("the default config should parse")
+            .watcher_config();
+
+        let written = serde_json::to_value(&watcher).expect("the watcher config should serialize");
+        assert_eq!(written["homeserver"], DEFAULT_PRIMARY_HOMESERVER);
+
+        let read: WatcherConfig =
+            serde_json::from_value(written).expect("the written watcher config should load");
+        assert_eq!(read, watcher);
     }
 
     #[test]

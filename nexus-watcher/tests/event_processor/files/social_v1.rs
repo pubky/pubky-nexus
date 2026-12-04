@@ -18,7 +18,7 @@ use nexus_common::utils::test_utils::default_ingestor_tests;
 use nexus_watcher::events::handlers::file::sync_put_v1;
 use nexus_watcher::events::inputs::ResourceKey;
 use nexus_watcher::events::retry::{IndexKey, RetryEvent, RetryScheduler};
-use nexus_watcher::events::{DefaultEventHandler, EventHandler};
+use nexus_watcher::events::{DefaultEventHandler, Handler};
 use nexus_watcher::EventProcessorError;
 use pubky::{Keypair, ResourcePath};
 use pubky_social_specs::traits::HashId;
@@ -195,11 +195,9 @@ async fn assert_not_stored(test: &WatcherTest, user_id: &str, file: &V1File) {
 
 /// A handler over a homeserver that serves nothing: every blob fetch is a 404 and is recorded,
 /// so a test can tell whether the handler asked for the bytes at all.
-pub(super) fn handler_over_mock(
-    files_path: &Path,
-) -> (Arc<dyn EventHandler>, Arc<MockHomeserverClient>) {
+pub(super) fn handler_over_mock(files_path: &Path) -> (Arc<Handler>, Arc<MockHomeserverClient>) {
     let client = Arc::new(MockHomeserverClient::default());
-    let handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+    let handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
         default_ingestor_tests(),
         client.clone(),
@@ -278,7 +276,7 @@ async fn test_v1_file_over_the_file_cap_is_dropped_and_not_retried() -> Result<(
     file.upload(&mut test, &user_kp).await?;
     let err = retrieve_and_handle_event_line(
         &format!("PUT {uri}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         test.event_processor_runner.event_handler.clone(),
     )
     .await
@@ -322,7 +320,7 @@ async fn test_v1_file_whose_bytes_do_not_match_its_hash_is_dropped() -> Result<(
     file.upload(&mut test, &user_kp).await?;
     let err = retrieve_and_handle_event_line(
         &format!("PUT {uri}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         test.event_processor_runner.event_handler.clone(),
     )
     .await
@@ -388,10 +386,7 @@ async fn test_v1_file_of_a_blacklisted_homeserver_is_refused() -> Result<()> {
     file.upload(&mut test, &user_kp).await?;
 
     // An ingestor blacklisting the homeserver that hosts the owner: the test homeserver.
-    let ingestor = UserIngestor::new(
-        [test.homeserver_id.clone()],
-        test.event_processor_runner.client.clone(),
-    );
+    let ingestor = UserIngestor::new([test.homeserver_id.clone()], test.client.clone());
     let key = ResourceKey {
         owner_id: PubkyId::from(user_kp.public_key()),
         resource_id: file.filename.clone(),
@@ -401,8 +396,8 @@ async fn test_v1_file_of_a_blacklisted_homeserver_is_refused() -> Result<()> {
         file.hash(),
         test.temp_dir.path(),
         &ingestor,
-        test.event_processor_runner.client.as_ref(),
-        &test.homeserver_id,
+        test.client.as_ref(),
+        &test.hs_pubkey,
     )
     .await
     .expect_err("a v1 file of a blacklisted homeserver must be refused");
@@ -436,7 +431,7 @@ async fn test_v1_file_replay_fetches_nothing_when_main_exists_and_fills_a_missin
 
     // Over a homeserver that serves nothing: a replay that fetched would fail.
     let (handler, client) = handler_over_mock(test.temp_dir.path());
-    retrieve_and_handle_event_line(&line, &test.homeserver_id, handler.clone())
+    retrieve_and_handle_event_line(&line, &test.hs_pubkey, handler.clone())
         .await
         .expect("a replay of a file on disk succeeds without a fetch");
     assert!(
@@ -452,7 +447,7 @@ async fn test_v1_file_replay_fetches_nothing_when_main_exists_and_fills_a_missin
         .path()
         .join(file_folder(&user_id, &file.filename));
     fs::remove_dir_all(&folder).await?;
-    retrieve_and_handle_event_line(&line, &test.homeserver_id, handler)
+    retrieve_and_handle_event_line(&line, &test.hs_pubkey, handler)
         .await
         .expect_err("a replay of a missing file fetches, and this homeserver has nothing");
     assert_eq!(client.blob_fetches().await, vec![file.uri(&user_id)]);
@@ -465,7 +460,7 @@ async fn test_v1_file_replay_fetches_nothing_when_main_exists_and_fills_a_missin
     // Over the real homeserver, the replay fills the file in.
     retrieve_and_handle_event_line(
         &line,
-        &test.homeserver_id,
+        &test.hs_pubkey,
         test.event_processor_runner.event_handler.clone(),
     )
     .await

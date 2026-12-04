@@ -6,15 +6,15 @@ use chrono::Utc;
 use nexus_common::models::homeserver::Homeserver;
 use nexus_common::models::user::{set_user_homeserver, Epoch, UserDetails};
 use nexus_watcher::errors::EventProcessorError;
-use nexus_watcher::events::retry::RetryScheduler;
-use nexus_watcher::events::EventHandler;
-use nexus_watcher::service::{RunOutcome, TEventProcessor};
-use pubky::Keypair;
+use nexus_watcher::events::{Event, Handler};
+use nexus_watcher::service::{Run, RunOutcome};
+use pubky::{Keypair, PublicKey};
 use pubky_social_specs::PubkyId;
 use tokio::sync::watch::Receiver;
 use tokio::time::Duration;
 
 pub struct MockEventProcessor {
+    pub hs_pubkey: PublicKey,
     pub homeserver_id: PubkyId,
     /// Desired event processor status. In other words, the type of execution that `run` should simulate.
     processor_status: MockEventProcessorResult,
@@ -22,13 +22,13 @@ pub struct MockEventProcessor {
     sleep_duration: Option<Duration>,
     slow_run_threshold: Option<Duration>,
     shutdown_rx: Receiver<bool>,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
 }
 
 #[async_trait::async_trait]
-impl TEventProcessor for MockEventProcessor {
-    fn event_handler(&self) -> &Arc<dyn EventHandler> {
-        &self.event_handler
+impl Run<Event, EventProcessorError> for MockEventProcessor {
+    async fn handle(&self, event: &Event) -> Result<(), EventProcessorError> {
+        self.event_handler.handle(event, &self.hs_pubkey).await
     }
 
     fn slow_run_threshold(&self) -> Option<Duration> {
@@ -39,12 +39,8 @@ impl TEventProcessor for MockEventProcessor {
         "MockEventProcessor"
     }
 
-    fn homeserver_id(&self) -> &PubkyId {
-        &self.homeserver_id
-    }
-
-    fn retry_scheduler(&self) -> Option<&Arc<RetryScheduler>> {
-        None
+    fn hs_pubkey(&self) -> &PublicKey {
+        &self.hs_pubkey
     }
 
     async fn run_internal(self: Arc<Self>) -> Result<RunOutcome, EventProcessorError> {
@@ -80,13 +76,9 @@ pub async fn create_random_homeservers_and_persist(
     shutdown_rx: Receiver<bool>,
     create_active_users: Option<u64>,
 ) {
-    let homeserver_keypair = Keypair::random();
-    let homeserver_public_key = homeserver_keypair.public_key().to_z32();
-
-    let homeserver_id = PubkyId::try_from(homeserver_public_key.as_str()).unwrap();
-    Homeserver::persist_if_unknown(homeserver_id.clone())
-        .await
-        .unwrap();
+    let hs_pubkey = Keypair::random().public_key();
+    let hs_id = PubkyId::from(hs_pubkey.clone());
+    Homeserver::persist_if_unknown(hs_id.clone()).await.unwrap();
 
     // Create test users linked to this homeserver via HOSTED_BY
     if let Some(count) = create_active_users {
@@ -105,12 +97,13 @@ pub async fn create_random_homeservers_and_persist(
                 epoch: Epoch::V0,
             };
             user.put_to_graph().await.unwrap();
-            set_user_homeserver(&user_id, &homeserver_id).await.unwrap();
+            set_user_homeserver(&user_id, &hs_id).await.unwrap();
         }
     }
 
     let event_processor = MockEventProcessor {
-        homeserver_id,
+        hs_pubkey,
+        homeserver_id: hs_id,
         sleep_duration,
         processor_status,
         slow_run_threshold,
@@ -135,15 +128,14 @@ pub fn create_mock_event_processors(
         (HS_IDS[4], Some(1), Success),
     ]
     .into_iter()
-    .map(
-        |(homeserver_id, sleep_duration_sec, status)| MockEventProcessor {
-            homeserver_id: PubkyId::try_from(homeserver_id).unwrap(),
-            sleep_duration: sleep_duration_sec.map(Duration::from_secs),
-            processor_status: status,
-            slow_run_threshold,
-            shutdown_rx: shutdown_rx.clone(),
-            event_handler: event_handler.clone(),
-        },
-    )
+    .map(|(hs_id, sleep_duration_sec, status)| MockEventProcessor {
+        hs_pubkey: PublicKey::try_from_z32(hs_id).unwrap(),
+        homeserver_id: PubkyId::try_from(hs_id).unwrap(),
+        sleep_duration: sleep_duration_sec.map(Duration::from_secs),
+        processor_status: status,
+        slow_run_threshold,
+        shutdown_rx: shutdown_rx.clone(),
+        event_handler: event_handler.clone(),
+    })
     .collect()
 }

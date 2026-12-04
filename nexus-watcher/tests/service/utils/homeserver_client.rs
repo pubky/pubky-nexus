@@ -2,19 +2,21 @@ use std::collections::{HashMap, VecDeque};
 
 use tokio::sync::Mutex;
 
-use nexus_common::db::{PubkyClientError, PubkyClientResult};
-use nexus_common::models::user::{PkdnsHomeserverResolver, PkdnsRecord};
+use nexus_common::models::user::{PkdnsHomeserverResolver, PkdnsLookupError, PkdnsRecord};
 use nexus_common::utils::test_utils::signed_packet_naming;
-use nexus_watcher::homeserver::{HomeserverClient, HsError, HsErrorKind, HsOp, HsStreamEvent};
-use pubky::{Keypair, PubkyResource, PublicKey};
+use pubky::{EventCursor, Keypair, PubkyResource, PublicKey};
 use pubky_social_specs::PubkyId;
+use pubky_watcher::{
+    FeedReader, HsError, HsErrorKind, HsOp, ResourceReader, StreamEvent, StreamReader,
+};
 
-type UserEventsResult = Result<Vec<HsStreamEvent>, HsErrorKind>;
+type UserEventsResult = Result<Vec<StreamEvent>, HsErrorKind>;
 
-/// [`HomeserverClient`] that serves scripted answers, without a network.
+/// Homeserver client that serves scripted answers, without a network: every capability
+/// the watcher uses, and the PKDNS lookup.
 #[derive(Default)]
 pub struct MockHomeserverClient {
-    /// Lines the first `poll_events` returns. Later polls return none.
+    /// Lines the first `read_feed` returns. Later polls return none.
     lines: Mutex<Vec<String>>,
 
     /// The failure every poll returns instead, when set.
@@ -35,19 +37,19 @@ pub struct MockHomeserverClient {
     /// Useful for asserting the processor continued to, or stopped before, specific users.
     calls: Mutex<Vec<(String, String, u64, u16)>>,
 
-    /// Bodies served by `get_resource` and `get_blob`, by URI. Any other URI is a 404.
+    /// Bodies served by `read_resource` and `read_blob`, by URI. Any other URI is a 404.
     resources: HashMap<String, Vec<u8>>,
 
-    /// Failures `get_resource` and `get_blob` answer instead, by URI. Checked before
+    /// Failures `read_resource` and `read_blob` answer instead, by URI. Checked before
     /// `resources`.
     resource_errors: HashMap<String, HsErrorKind>,
 
-    /// Blob URIs `get_blob` was asked for, in fetch order, served or not, so a test that
-    /// asserts no download happened reads this.
+    /// Blob URIs `read_blob` and `read_blob_by_record` were asked for, in fetch order, served
+    /// or not, so a test that asserts no download happened reads this.
     blob_fetches: Mutex<Vec<String>>,
 
-    /// The homeserver each `get_resource` and `get_blob` was asked of, `None` when the fetch
-    /// was left to the owner's record, with the URI asked for, in fetch order.
+    /// The homeserver each `read_resource` and `read_blob` was asked of, `None` for a
+    /// `read_blob_by_record`, with the URI asked for, in fetch order.
     fetched_from: Mutex<Vec<(Option<String>, String)>>,
 
     /// The user whose record every lookup is answered with, and the homeserver
@@ -69,7 +71,7 @@ impl MockHomeserverClient {
         self
     }
 
-    pub fn with_events(mut self, events: Vec<Vec<HsStreamEvent>>) -> Self {
+    pub fn with_events(mut self, events: Vec<Vec<StreamEvent>>) -> Self {
         *self.events.get_mut() = events.into_iter().map(Ok).collect();
         self
     }
@@ -79,7 +81,7 @@ impl MockHomeserverClient {
         self
     }
 
-    pub fn with_user_events(mut self, events: Vec<(String, Vec<HsStreamEvent>)>) -> Self {
+    pub fn with_user_events(mut self, events: Vec<(String, Vec<StreamEvent>)>) -> Self {
         *self.user_events.get_mut() = events
             .into_iter()
             .map(|(user_id, events)| (user_id, Ok(events)))
@@ -137,7 +139,7 @@ impl MockHomeserverClient {
         self.calls.lock().await.clone()
     }
 
-    /// The blob URIs `get_blob` was asked for, in fetch order.
+    /// The blob URIs `read_blob` was asked for, in fetch order.
     pub async fn blob_fetches(&self) -> Vec<String> {
         self.blob_fetches.lock().await.clone()
     }
@@ -148,19 +150,17 @@ impl MockHomeserverClient {
         self.fetched_from.lock().await.clone()
     }
 
-    async fn record_fetch(&self, hs: Option<&PubkyId>, resource: &PubkyResource) {
-        let asked = (hs.map(ToString::to_string), resource.to_pubky_url());
+    async fn record_fetch(&self, hs: Option<&PublicKey>, resource: &PubkyResource) {
+        let asked = (hs.map(PublicKey::z32), resource.to_pubky_url());
         self.fetched_from.lock().await.push(asked);
     }
 }
 
 #[async_trait::async_trait]
 impl PkdnsHomeserverResolver for MockHomeserverClient {
-    async fn resolve_record(&self, _user_pk: &PublicKey) -> PubkyClientResult<PkdnsRecord> {
+    async fn resolve_record(&self, _user_pk: &PublicKey) -> Result<PkdnsRecord, PkdnsLookupError> {
         if self.homeserver_lookup_fails {
-            return Err(PubkyClientError::RequestFailed {
-                message: "homeserver lookup failed".into(),
-            });
+            return Err(pubky_watcher::PkdnsLookupError::new("homeserver lookup failed").into());
         }
         Ok(match &self.homeserver_of {
             Some((user, homeserver)) => {
@@ -172,35 +172,36 @@ impl PkdnsHomeserverResolver for MockHomeserverClient {
 }
 
 #[async_trait::async_trait]
-impl HomeserverClient for MockHomeserverClient {
-    async fn poll_events(
+impl FeedReader for MockHomeserverClient {
+    async fn read_feed(
         &self,
-        hs: &PubkyId,
-        cursor: u64,
+        hs: &PublicKey,
+        cursor: EventCursor,
         limit: u16,
     ) -> Result<Vec<String>, HsError> {
-        self.polls
-            .lock()
-            .await
-            .push((hs.to_string(), cursor, limit));
+        self.polls.lock().await.push((hs.z32(), cursor.id(), limit));
         if let Some(kind) = &self.poll_error {
-            return Err(HsError::new(hs, HsOp::PollEvents, kind.clone()));
+            return Err(HsError::new(hs, HsOp::ReadFeed, kind.clone()));
         }
         Ok(std::mem::take(&mut *self.lines.lock().await))
     }
+}
 
-    async fn user_events(
+#[async_trait::async_trait]
+impl StreamReader for MockHomeserverClient {
+    async fn read_stream(
         &self,
-        hs: &PubkyId,
+        hs: &PublicKey,
         user: &PublicKey,
-        cursor: u64,
+        cursor: EventCursor,
         limit: u16,
-    ) -> Result<Vec<HsStreamEvent>, HsError> {
+        _path: &str,
+    ) -> Result<Vec<StreamEvent>, HsError> {
         let user_id = user.z32();
         self.calls
             .lock()
             .await
-            .push((hs.to_string(), user_id.clone(), cursor, limit));
+            .push((hs.z32(), user_id.clone(), cursor.id(), limit));
 
         let result = match self.user_events.lock().await.remove(&user_id) {
             Some(result) => result,
@@ -215,26 +216,35 @@ impl HomeserverClient for MockHomeserverClient {
                 .unwrap_or_else(|| Ok(Vec::new())),
         };
 
-        result.map_err(|kind| HsError::new(hs, HsOp::UserEvents, kind))
+        result.map_err(|kind| HsError::new(hs, HsOp::ReadStream, kind))
     }
+}
 
-    async fn get_resource(
+#[async_trait::async_trait]
+impl ResourceReader for MockHomeserverClient {
+    async fn read_resource(
         &self,
-        hs: &PubkyId,
+        hs: &PublicKey,
         resource: &PubkyResource,
     ) -> Result<Vec<u8>, HsError> {
         self.record_fetch(Some(hs), resource).await;
-        self.serve(Some(hs), resource, HsOp::GetResource)
+        self.serve(Some(hs), resource, HsOp::ReadResource)
     }
 
-    async fn get_blob(
+    async fn read_blob(
         &self,
-        hs: Option<&PubkyId>,
+        hs: &PublicKey,
         resource: &PubkyResource,
     ) -> Result<Vec<u8>, HsError> {
-        self.record_fetch(hs, resource).await;
+        self.record_fetch(Some(hs), resource).await;
         self.blob_fetches.lock().await.push(resource.to_pubky_url());
-        self.serve(hs, resource, HsOp::GetBlob)
+        self.serve(Some(hs), resource, HsOp::ReadBlob)
+    }
+
+    async fn read_blob_by_record(&self, resource: &PubkyResource) -> Result<Vec<u8>, HsError> {
+        self.record_fetch(None, resource).await;
+        self.blob_fetches.lock().await.push(resource.to_pubky_url());
+        self.serve(None, resource, HsOp::ReadBlob)
     }
 }
 
@@ -244,7 +254,7 @@ impl MockHomeserverClient {
     /// or with the owner's key when none was.
     fn serve(
         &self,
-        hs: Option<&PubkyId>,
+        hs: Option<&PublicKey>,
         resource: &PubkyResource,
         op: HsOp,
     ) -> Result<Vec<u8>, HsError> {
@@ -254,9 +264,7 @@ impl MockHomeserverClient {
             (None, Some(body)) => return Ok(body.clone()),
             (None, None) => HsErrorKind::NotFound(url),
         };
-        let asked = hs
-            .cloned()
-            .unwrap_or_else(|| PubkyId::from(resource.owner.clone()));
-        Err(HsError::new(&asked, op, failure))
+        let asked = hs.unwrap_or(&resource.owner);
+        Err(HsError::new(asked, op, failure))
     }
 }

@@ -43,6 +43,16 @@ jobs:
         with:
           tool: cargo-nextest
 
+      # Needs no Docker services. Lives here only until `pubky-watcher` moves
+      # to its own repository, whose CI then runs these tests.
+      - name: Run pubky-watcher tests
+        run: cargo nextest run -p pubky-watcher --no-fail-fast
+
+      # nextest runs no doc tests, and the crate's `compile_fail` ones are the
+      # only tests of its `#[must_use]` Outcomes and its missing-Handler error.
+      - name: Run pubky-watcher doc tests
+        run: cargo test --doc -p pubky-watcher
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 

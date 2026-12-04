@@ -20,11 +20,10 @@
 //! both epochs reaching each other ([`mixed`]). A scenario that fails on purpose is
 //! `#[ignore]`d with the reason; run it with `--run-ignored only`.
 //!
-//! Nexus's Pubky client is a process-wide singleton bound to the first testnet created in the
-//! process, so every test needs its own process: run the suite with nextest as CI does
-//! (`cargo nextest run -p nexus-watcher --test spec_migration`) or one test at a time with
-//! `cargo test`. Needs Redis, Neo4j and `TEST_PUBKY_CONNECTION_STRING` like the watcher suite;
-//! every test makes its own users, so the mock data does not matter.
+//! Run the suite with nextest as CI does
+//! (`cargo nextest run -p nexus-watcher --test spec_migration`). Needs Redis, Neo4j and
+//! `TEST_PUBKY_CONNECTION_STRING` like the watcher suite; every test makes its own users, so
+//! the mock data does not matter.
 
 mod copies;
 mod fixtures;

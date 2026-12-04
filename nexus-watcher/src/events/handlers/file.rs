@@ -5,13 +5,13 @@
 
 use crate::events::translation::legacy_v0::read_blob;
 use crate::events::translation::social_v1::read_v1_file;
-use crate::events::EventProcessorError;
-use crate::homeserver::HomeserverClient;
+use crate::events::{parse_resource, EventProcessorError};
+use pubky::PublicKey;
+use pubky_watcher::ResourceReader;
 
 use nexus_common::media::{file_folder, is_v1_file_id, FileVariant, V1_FILES_DIR};
 use nexus_common::models::user::UserIngestor;
 use nexus_common::models::{file::FileDetails, traits::Collection};
-use pubky::PubkyResource;
 use pubky_social_specs::{file_uri_builder, PubkyId};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,8 +36,8 @@ pub async fn sync_put(
     key: ResourceKey,
     files_path: &Path,
     ingestor: &UserIngestor,
-    client: &dyn HomeserverClient,
-    homeserver: &PubkyId,
+    client: &dyn ResourceReader,
+    hs_pubkey: &PublicKey,
 ) -> Result<(), EventProcessorError> {
     debug!("Indexing file");
 
@@ -48,7 +48,7 @@ pub async fn sync_put(
         files_path,
         ingestor,
         client,
-        homeserver,
+        hs_pubkey,
     )
     .await?;
 
@@ -64,7 +64,7 @@ pub async fn sync_put(
 /// I/O: refuse a blob hosted on a blacklisted homeserver, fetch it, check the bytes against the
 /// id in the address, write them. A mismatch is spec validation and never retried.
 ///
-/// `user_id`'s own blob is read from `homeserver`, the one that delivered the file's event.
+/// `user_id`'s own blob is read from `hs_pubkey`, the one that delivered the file's event.
 /// That homeserver need not host another user, so another user's blob is read from the
 /// homeserver its owner publishes.
 // TODO: Move it into its own process, server, etc
@@ -75,8 +75,8 @@ async fn ingest(
     file: &FileInput,
     files_path: &Path,
     ingestor: &UserIngestor,
-    client: &dyn HomeserverClient,
-    homeserver: &PubkyId,
+    client: &dyn ResourceReader,
+    hs_pubkey: &PublicKey,
 ) -> Result<(), EventProcessorError> {
     // Refuse to download content hosted on a blacklisted HS
     ingestor
@@ -84,12 +84,13 @@ async fn ingest(
         .await
         .inspect_err(|e| warn!("Aborting file ingest: source {}: {e}", file.src))?;
 
-    let source: PubkyResource = file.src.parse()?;
-    let delivered_by = (file.blob.owner_id == *user_id).then_some(homeserver);
-    let bytes = read_blob(
-        client.get_blob(delivered_by, &source).await?,
-        &file.blob.blob_id,
-    )?;
+    let source = parse_resource(&file.src)?;
+    let blob = if file.blob.owner_id == *user_id {
+        client.read_blob(hs_pubkey, &source).await?
+    } else {
+        client.read_blob_by_record(&source).await?
+    };
+    let bytes = read_blob(blob, &file.blob.blob_id)?;
 
     let full_path = files_path.join(file_folder(user_id.as_ref(), file_id));
     write_main_variant(&full_path, &bytes)
@@ -108,7 +109,7 @@ async fn write_main_variant(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Stores the `social/v1` file `key` names, whose address is the hash of its bytes: downloads
-/// it from `homeserver`, the one that delivered its event, checks it against `hash` and writes
+/// it from `hs_pubkey`, the one that delivered its event, checks it against `hash` and writes
 /// it as `main`. No graph write: a v1 file has no metadata and no node.
 ///
 /// In order: a `main` already on disk ends it with no fetch, since an address names exact bytes
@@ -125,8 +126,8 @@ pub async fn sync_put_v1(
     hash: &str,
     files_path: &Path,
     ingestor: &UserIngestor,
-    client: &dyn HomeserverClient,
-    homeserver: &PubkyId,
+    client: &dyn ResourceReader,
+    hs_pubkey: &PublicKey,
 ) -> Result<(), EventProcessorError> {
     let folder = files_path.join(file_folder(key.owner_id.as_ref(), &key.resource_id));
     if fs::try_exists(main_path(&folder))
@@ -143,9 +144,11 @@ pub async fn sync_put_v1(
         .await
         .inspect_err(|e| warn!("Aborting v1 file ingest: owner {}: {e}", key.owner_id))?;
 
-    let source: PubkyResource =
-        file_uri_builder(key.owner_id.to_string(), key.resource_id.clone()).parse()?;
-    let bytes = read_v1_file(client.get_blob(Some(homeserver), &source).await?, hash).await?;
+    let source = parse_resource(&file_uri_builder(
+        key.owner_id.to_string(),
+        key.resource_id.clone(),
+    ))?;
+    let bytes = read_v1_file(client.read_blob(hs_pubkey, &source).await?, hash).await?;
 
     write_v1_main(files_path, &folder, &bytes)
         .await

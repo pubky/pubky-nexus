@@ -1,9 +1,10 @@
-use crate::events::{Event, EventType};
+use crate::events::Event;
 use async_trait::async_trait;
 use chrono::Utc;
 use deadpool_redis::redis::Script;
 use nexus_common::db::kv::{RedisError, RedisResult, SortOrder};
 use pubky_social_specs::PubkyId;
+use pubky_watcher::EventType;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
@@ -43,6 +44,15 @@ impl std::fmt::Display for IndexKey {
     }
 }
 
+/// Serde for the crate's [`EventType`], in the `"Put"` / `"Del"` form queued entries already
+/// have. A variant added to the crate fails to compile here.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "EventType")]
+enum StoredEventType {
+    Put,
+    Del,
+}
+
 /// Represents an event in the retry queue and it is used to manage events that have failed
 /// to process and need to be retried
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +60,7 @@ pub struct RetryEvent {
     /// Retry attempts made for this event
     pub retry_count: u32,
     /// The type of event - needed to reconstruct the event on retry
+    #[serde(with = "StoredEventType")]
     pub event_type: EventType,
     /// Original URI - blob is re-fetched on retry
     pub event_uri: String,
@@ -148,7 +159,7 @@ impl RetryEvent {
     pub fn new(event: &Event, next_retry_at: i64, origin_homeserver_id: &PubkyId) -> Self {
         Self {
             retry_count: 0,
-            event_type: event.event_type.clone(),
+            event_type: event.event_type,
             event_uri: event.uri.clone(),
             next_retry_at,
             origin_homeserver_id: origin_homeserver_id.to_string(),
@@ -413,5 +424,19 @@ mod tests {
         }"#;
         let event: RetryEvent = serde_json::from_str(json).expect("pre-nonce JSON must parse");
         assert_eq!(event.nonce, 0);
+    }
+
+    /// The event type is stored as `"Put"` / `"Del"`: every queued entry reads back, and a new
+    /// one is written in the same form.
+    #[test]
+    fn event_type_keeps_its_stored_form() {
+        for (event_type, stored) in [(EventType::Put, "Put"), (EventType::Del, "Del")] {
+            let json = format!(
+                r#"{{"retry_count":0,"event_type":"{stored}","event_uri":"u","next_retry_at":0,"origin_homeserver_id":"h","nonce":1}}"#
+            );
+            let event: RetryEvent = serde_json::from_str(&json).expect("stored entry must parse");
+            assert_eq!(event.event_type, event_type);
+            assert_eq!(serde_json::to_string(&event).unwrap(), json);
+        }
     }
 }

@@ -106,7 +106,7 @@ async fn test_v1_user_pubky_app_post_del_is_ignored() -> Result<()> {
     // Back to `v0`, then delete the post the homeserver no longer holds
     set_user_epoch(&user_id, "v0").await?;
     let event_handler = test.event_processor_runner.event_handler.clone();
-    retrieve_and_handle_event_line(&del_line, &test.homeserver_id, event_handler).await?;
+    retrieve_and_handle_event_line(&del_line, &test.hs_pubkey, event_handler).await?;
     test.cleanup_user(&user_kp).await?;
     Ok(())
 }
