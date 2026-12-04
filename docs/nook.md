@@ -1,0 +1,115 @@
+# Nook
+
+A Nook is an always-on indexer for a few people. It reads the people in each user's circle and writes pointers into
+each user's own index, on the user's own homeserver. A client loads that index instead of asking an API or crawling the
+network itself.
+
+This page is the short version kept next to the code. The source of truth is the
+[Nook MVP: end-to-end plan](https://claude.ai/artifact/SKo7RR98swpMwM1sftwK7k); when the two disagree, the plan wins and
+this page gets fixed.
+
+## What it is, and what it is not
+
+- **A new crate, `nexus-nook`**, in this workspace, built on the `nook` branch.
+- **No database.** No Neo4j, no Redis, no `nexus-webapi`, and no post content. A global Nexus already keeps all of
+  that. The Nook keeps nothing global: each user's index files are its state.
+- **Pointers only.** Every entry is a path, a cursor and a content hash. A client fetches the file from its author's
+  homeserver and checks it against the hash.
+- **Not built on the scoped stack.** The scoped indexing PRs (#1142 to #1175) keep their scope in Neo4j, so the Nook
+  takes their rules, not their code. They stay open as drafts; whether they are reworked on top of the Nook is a later
+  decision.
+
+## How the parts fit
+
+```
+ pubky-app (Chris's local index)          nexus-nook
+ ├─ signs the user in                     ├─ enrollment: its own grant flow, one per user
+ ├─ offers the Nook, shows its link       ├─ index store: each user's files, in memory
+ ├─ loads hot, packs and deltas           ├─ circles: 2 hops of follows, plus a reverse map
+ ├─ writes d/<device>                     ├─ reader: one task per homeserver, 50 people a request
+ ├─ opens its inbox, sends pings          ├─ writer: d/<nook id>, folds hot and packs under the lock
+ └─ acknowledges pings                    └─ inbox: reads pings, never acknowledges
+               │                                       │
+               └────► the user's homeserver ◄──────────┘
+                      /priv/app.pubky/v1/index/6/gbb13a/   and an .inbox file
+```
+
+1. **Enroll.** After sign-in, the app asks the Nook for an enrollment link. The user approves it in Pubky Ring (on a
+   testnet, a dev helper approves it). The Nook gets `rw` on the user's index folder and `r` on their inbox.
+2. **Read.** The Nook loads the user's index, works out their circle from its follow records, and reads those people's
+   events. A person in two users' circles is read once.
+3. **Write.** The Nook writes its own delta and folds `hot` and the packs, in the version 6 format.
+4. **Load.** A device loads the files and fetches what it shows. While the Nook's delta is fresh, the app reads instead
+   of crawling; when it goes stale, the app crawls as it does today.
+5. **Strangers.** Someone outside the circle who replies to the user pings the user's inbox. The Nook reads the ping,
+   reads the sender, and keeps only what points at the user.
+
+## The index format
+
+The Nook writes Chris's version 6 format, unchanged, specified in pubky-app's `docs/saved-index-format.md`
+([pubky-app#3324](https://github.com/pubky/pubky-app/pull/3324)):
+
+```
+/priv/app.pubky/v1/index/6/gbb13a/
+  hot           shared: members, homeserver marks, pack directory, recent activity
+  p/<S>/<b>     shared: pack b of S
+  d/<writer>    one per writer; the Nook's is d/<nook id>
+```
+
+- It writes only its own delta freely. `hot` and the packs change by a fold, under the homeserver's WebDAV lock on
+  `hot`.
+- Two copies of an entry combine as pubky-app's `merge.ts` does: the higher cursor wins, and a tombstone hides older
+  records.
+- Records carry a 16-byte hash and no `data`. The budget is 8 MB per user.
+- Encryption is the last stage: it needs `e` in both grants and the SDK's per-path keys on both sides.
+
+## Where state lives
+
+| State                               | Where                                         | If lost                          |
+| ----------------------------------- | --------------------------------------------- | -------------------------------- |
+| Pointers, members, hops             | the user's index files on their homeserver    | nothing: it is the source        |
+| Where to resume reading each person | run heads and homeserver marks in those files | nothing: reloaded with them      |
+| Circles and the reverse map         | memory, rebuilt from the files                | rebuilt at start                 |
+| Grant credentials, inbox cursors    | one local file, encrypted with the Nook's key | users enroll again; pings reread |
+
+## What it takes from Nexus
+
+- `HomeserverClient` and `HsStreamEvent` for `/events-stream`. The key-based loop around them keeps cursors in Redis and
+  finds homeservers in the graph, so the Nook has its own loop.
+- The user and homeserver backoff logic.
+- `pubky-social-specs`, to tell a follow, reply, mention or tag from its path.
+- The `[stack.net]` config and testnet wiring.
+
+## Repos and branches
+
+| Repo             | Base branch             | Made from                                            |
+| ---------------- | ----------------------- | ---------------------------------------------------- |
+| pubky-nexus      | `nook`                  | `main`                                               |
+| pubky-homeserver | `nook-hs`               | Sev's `feat/homeserver-inbox` (pubky-homeserver#890) |
+| pubky-app        | `kifen/nook-on-indexer` | Chris's `feat/indexer` (pubky-app#3275)              |
+
+Every PR targets its repo's base branch, one PR open at a time per repo. The Rust SDK (`pubky`, `pubky-common`,
+`pubky-testnet`) is pinned to a commit of `nook-hs`, the only branch with the inbox, until it is released. pubky-app
+needs the JavaScript SDK built from the same commit for the inbox.
+
+## Stages
+
+Each stage ends with something that runs. The first demo is the end of stage 4, the full demo the end of stage 5.
+
+| Stage        | PRs                                                            | Done when                                                           |
+| ------------ | -------------------------------------------------------------- | ------------------------------------------------------------------- |
+| 1 Foundation | N1 this page; N2 crate skeleton; N3 version 6 format in Rust   | the Nook runs on a testnet and reads and writes files the app reads |
+| 2 Read       | N4 index store and circles; N5 grouped reader                  | its index matches what the app's indexer builds for the same user   |
+| 3 Write      | N6 writer and fold; N7 scheduler and out-of-circle entries     | a cleared device loads the user's feed from the Nook's files        |
+| 4 Enroll     | N8 enrollment; pubky-app A1 enrollment and A1b Nook-aware sync | sign-in, approval and loading run end to end                        |
+| 5 Inbox      | pubky-app A2 inbox; N9 inbox source; N10 full-loop test        | a stranger's reply reaches the user and survives a Nook restart     |
+| 6 Encryption | pubky-app A3 sealing; N11 Nook sealing                         | the full demo runs with every file sealed                           |
+
+## Running it locally
+
+1. A homeserver testnet from a `nook-hs` checkout:
+   `PUBKY_TESTNET_DATABASE_URL=<postgres url> cargo run -p pubky-testnet -- persist ./nook-testnet-data`.
+2. The Nook: `cargo run -p nexus-nook`, pointed at the testnet's relays (from N2).
+3. pubky-app on `kifen/nook-on-indexer`, pointed at the testnet and the Nook.
+
+No Neo4j or Redis is needed for the Nook.
