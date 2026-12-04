@@ -7,9 +7,11 @@
 use super::utils::{collection_post_with_items, resource_key, short_post, test_user};
 use crate::event_processor::utils::watcher::{generate_post_id, WatcherTest};
 use anyhow::Result;
-use nexus_common::db::{exec_single_row, queries, PubkyClientResult, RedisOps};
+use nexus_common::db::{exec_single_row, queries, RedisOps};
 use nexus_common::models::post::PostDetails;
-use nexus_common::models::user::{users_exist, PkdnsHomeserverResolver, PkdnsRecord, UserIngestor};
+use nexus_common::models::user::{
+    users_exist, PkdnsHomeserverResolver, PkdnsLookupError, PkdnsRecord, UserIngestor,
+};
 use nexus_common::utils::test_utils::{
     fail_references, random_pubky_id, signed_packet_naming, ReferenceFault,
 };
@@ -43,7 +45,7 @@ impl CountingResolver {
 
 #[async_trait::async_trait]
 impl PkdnsHomeserverResolver for CountingResolver {
-    async fn resolve_record(&self, user_pk: &PublicKey) -> PubkyClientResult<PkdnsRecord> {
+    async fn resolve_record(&self, user_pk: &PublicKey) -> Result<PkdnsRecord, PkdnsLookupError> {
         let user_id = user_pk.z32();
         *self
             .calls

@@ -1,24 +1,26 @@
-use super::{HomeserverBackoff, TEventProcessorRunner, UserNotFoundBackoff, UserResumePoints};
+use super::{Cycle, HomeserverBackoff, UserNotFoundBackoff, UserResumePoints};
+use crate::errors::EventProcessorError;
 use crate::events::retry::RetryScheduler;
-use crate::events::EventHandler;
-use crate::homeserver::HomeserverClient;
-use crate::service::indexer::{KeyBasedEventProcessor, TEventProcessor};
-use crate::service::stats::{ProcessedStats, ProcessorRunStatus, RunAllProcessorsStats};
+use crate::events::{Event, Handler};
+use crate::service::indexer::{KeyBasedEventProcessor, NexusEventProcessor};
+use crate::service::stats::{CycleReport, CycleStats, TurnStatus};
 use crate::service::KEY_BASED_RUN_BUDGET;
 use crate::METER_NAME;
-use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
+use nexus_common::models::homeserver::{parse_hs_pubkey, Homeserver, HsBlacklist};
 use nexus_common::types::DynError;
 use nexus_common::WatcherConfig;
 use opentelemetry::global;
 use opentelemetry::metrics::{Gauge, Meter};
+use pubky::PublicKey;
 use pubky_social_specs::PubkyId;
+use pubky_watcher::StreamReader;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::sync::watch::Receiver;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Metrics for the external-HS monitoring loop, recorded once per run in
-/// [`KeyBasedEventProcessorRunner::post_run`].
+/// [`KeyBasedEventProcessorRunner::after_cycle`].
 ///
 /// Instruments come from the global meter, so they are no-ops until an
 /// `SdkMeterProvider` is installed.
@@ -71,15 +73,15 @@ pub struct KeyBasedEventProcessorRunner {
     /// See [WatcherConfig::monitored_homeservers_limit]
     pub monitored_hs_limit: usize,
 
-    pub event_handler: Arc<dyn EventHandler>,
-    /// Client the processors this runner builds fetch through
-    pub client: Arc<dyn HomeserverClient>,
+    pub event_handler: Arc<Handler>,
+    /// Client the processors this runner builds read users' event streams through
+    pub client: Arc<dyn StreamReader>,
     pub shutdown_rx: Receiver<bool>,
 
     /// Primary homeserver ID, excluded from the external targets list
     pub primary_homeserver: PubkyId,
 
-    /// HS PKs that must never be indexed. Excluded from `pre_run` and re-checked
+    /// HS PKs that must never be indexed. Excluded from `homeservers` and re-checked
     /// by each [`KeyBasedEventProcessor`] this runner builds.
     pub hs_blacklist: HsBlacklist,
 
@@ -102,8 +104,8 @@ impl KeyBasedEventProcessorRunner {
     /// Creates a runner configured by `config`, sharing the given client, handler and scheduler
     pub fn new(
         config: &WatcherConfig,
-        client: Arc<dyn HomeserverClient>,
-        event_handler: Arc<dyn EventHandler>,
+        client: Arc<dyn StreamReader>,
+        event_handler: Arc<Handler>,
         retry_scheduler: Arc<RetryScheduler>,
         shutdown_rx: Receiver<bool>,
     ) -> Self {
@@ -113,7 +115,7 @@ impl KeyBasedEventProcessorRunner {
             event_handler,
             client,
             shutdown_rx,
-            primary_homeserver: config.homeserver.clone(),
+            primary_homeserver: PubkyId::from(config.homeserver.clone()),
             hs_blacklist: HsBlacklist::from_config(&config.stack),
             backoff: HomeserverBackoff::from_config(config),
             user_not_found_backoff: Arc::new(UserNotFoundBackoff::default()),
@@ -140,16 +142,17 @@ impl KeyBasedEventProcessorRunner {
 }
 
 #[async_trait::async_trait]
-impl TEventProcessorRunner for KeyBasedEventProcessorRunner {
+impl Cycle<Event, EventProcessorError> for KeyBasedEventProcessorRunner {
+    type Error = DynError;
+
     fn shutdown_rx(&self) -> Receiver<bool> {
         self.shutdown_rx.clone()
     }
 
-    async fn build(&self, hs_id: &str) -> Result<Arc<dyn TEventProcessor>, DynError> {
-        let homeserver_id = PubkyId::try_from(hs_id)?;
-
+    async fn build_run(&self, hs_pubkey: &PublicKey) -> Result<Arc<NexusEventProcessor>, DynError> {
         Ok(Arc::new(KeyBasedEventProcessor {
-            homeserver_id,
+            hs_pubkey: hs_pubkey.clone(),
+            hs_id: PubkyId::from(hs_pubkey.clone()),
             limit: self.limit,
             event_handler: self.event_handler.clone(),
             client: self.client.clone(),
@@ -162,25 +165,40 @@ impl TEventProcessorRunner for KeyBasedEventProcessorRunner {
         }))
     }
 
-    async fn pre_run(&self) -> Result<Vec<String>, DynError> {
-        self.hs_by_priority().await
+    /// The homeservers by priority, each parsed by [`parse_hs_pubkey`]. An id in the graph
+    /// that is not the canonical text of a key is logged and gets no turn, so the primary and
+    /// blacklist filters, which compare the graph text, can't be passed by another spelling.
+    async fn homeservers(&self) -> Result<Vec<PublicKey>, DynError> {
+        let hs_ids = self.hs_by_priority().await?;
+        let mut hs_pubkeys = Vec::with_capacity(hs_ids.len());
+        for hs_id in hs_ids {
+            match parse_hs_pubkey(&hs_id) {
+                Ok(hs_pubkey) => hs_pubkeys.push(hs_pubkey),
+                Err(e) => error!(
+                    homeserver = %hs_id,
+                    error = %e,
+                    "Homeserver id is no public key; skipping it"
+                ),
+            }
+        }
+        Ok(hs_pubkeys)
     }
 
-    fn poll_limit(&self) -> usize {
+    fn run_limit(&self) -> usize {
         self.monitored_hs_limit
     }
 
-    async fn backoff_hs_should_skip(&self, hs_id: &str) -> bool {
-        self.backoff.should_skip(hs_id)
+    async fn should_skip(&self, hs_pubkey: &PublicKey) -> bool {
+        self.backoff.should_skip(&hs_pubkey.z32())
     }
 
-    async fn backoff_hs_record_result(&self, hs_id: &str, status: &ProcessorRunStatus) {
-        record_run_status(&self.backoff, hs_id, status);
+    async fn record_turn(&self, hs_pubkey: &PublicKey, status: &TurnStatus) {
+        record_run_status(&self.backoff, &hs_pubkey.z32(), status);
     }
 
-    async fn post_run(&self, stats: RunAllProcessorsStats) -> ProcessedStats {
-        for individual_run_stat in &stats.stats {
-            let hs_id = &individual_run_stat.hs_id;
+    async fn after_cycle(&self, stats: CycleStats) -> CycleReport {
+        for individual_run_stat in &stats.turns {
+            let hs_id = PubkyId::from(individual_run_stat.hs_pubkey.clone());
             let duration = individual_run_stat.duration;
             let status = &individual_run_stat.status;
             debug!(homeserver = %hs_id, ?duration, ?status, "Event processor run completed");
@@ -195,7 +213,7 @@ impl TEventProcessorRunner for KeyBasedEventProcessorRunner {
 
         // Recorded on every run, including an empty one, so the saturation ratio
         // always has a denominator in force.
-        EXTERNAL_HS_METRICS.record_run(self.monitored_hs_limit, stats.stats.len() - count_skipped);
+        EXTERNAL_HS_METRICS.record_run(self.monitored_hs_limit, stats.turns.len() - count_skipped);
 
         let had_issues = count_error + count_panic + count_budget_spent + count_failed_to_build > 0;
 
@@ -221,14 +239,14 @@ impl TEventProcessorRunner for KeyBasedEventProcessorRunner {
             info!(hs_ok = count_ok, "Key-based indexing finished");
         }
 
-        ProcessedStats(stats)
+        CycleReport::new(stats)
     }
 }
 
 /// Records a run's status in the homeserver's backoff: only an `Ok` run resets it, and every
 /// other status, a spent budget included, backs the homeserver off further.
-fn record_run_status(backoff: &HomeserverBackoff, hs_id: &str, status: &ProcessorRunStatus) {
-    if *status == ProcessorRunStatus::Ok {
+fn record_run_status(backoff: &HomeserverBackoff, hs_id: &str, status: &TurnStatus) {
+    if *status == TurnStatus::Ok {
         backoff.record_success(hs_id);
     } else {
         backoff.record_failure(hs_id);
@@ -239,7 +257,7 @@ fn record_run_status(backoff: &HomeserverBackoff, hs_id: &str, status: &Processo
 mod tests {
     use super::HomeserverBackoff;
     use super::{record_run_status, ExternalHsMetrics};
-    use crate::service::stats::ProcessorRunStatus;
+    use crate::service::stats::TurnStatus;
     use opentelemetry::metrics::MeterProvider;
     use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
     use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
@@ -298,9 +316,9 @@ mod tests {
     #[test]
     fn ok_run_resets_the_backoff() {
         let backoff = HomeserverBackoff::new(60, 3600);
-        record_run_status(&backoff, "hs1", &ProcessorRunStatus::Error);
+        record_run_status(&backoff, "hs1", &TurnStatus::Error);
 
-        record_run_status(&backoff, "hs1", &ProcessorRunStatus::Ok);
+        record_run_status(&backoff, "hs1", &TurnStatus::Ok);
 
         assert_eq!(backoff.next_backoff_secs_for("hs1"), None);
         assert!(!backoff.should_skip("hs1"));
@@ -313,7 +331,7 @@ mod tests {
         let backoff = HomeserverBackoff::new(60, 3600);
 
         for _ in 0..2 {
-            record_run_status(&backoff, "hs1", &ProcessorRunStatus::BudgetSpent);
+            record_run_status(&backoff, "hs1", &TurnStatus::BudgetSpent);
         }
 
         assert_eq!(backoff.next_backoff_secs_for("hs1"), Some(240));

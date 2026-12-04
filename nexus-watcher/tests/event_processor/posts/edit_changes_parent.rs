@@ -28,7 +28,7 @@ async fn handle(
     );
     retrieve_and_handle_event_line(
         &line,
-        &test.homeserver_id,
+        &test.hs_pubkey,
         test.event_processor_runner.event_handler.clone(),
     )
     .await

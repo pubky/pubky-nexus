@@ -7,9 +7,35 @@ use nexusd::config::DaemonConfig;
 use nexusd::jobs::JobRegistry;
 use nexusd::migrations::{import_migrations, MigrationBuilder, MigrationManager};
 use nexusd::DaemonLauncher;
+use std::process::ExitCode;
 
 #[tokio::main]
-async fn main() -> Result<(), DynError> {
+async fn main() -> ExitCode {
+    if let Err(e) = run().await {
+        print_error(&e);
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+/// Prints `error` and its causes in their Display form. Never Debug: a config parse error's
+/// Debug form holds the whole config file.
+fn print_error(error: &DynError) {
+    let mut message = error.to_string();
+    eprintln!("Error: {message}");
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        let text = error.to_string();
+        // An error that quotes its cause in its own message has already shown it
+        if !message.contains(&text) {
+            eprintln!("Caused by: {text}");
+        }
+        message = text;
+        cause = error.source();
+    }
+}
+
+async fn run() -> Result<(), DynError> {
     let cli = Cli::parse();
     let config_dir = cli.config_dir;
 

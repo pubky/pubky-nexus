@@ -5,12 +5,16 @@ use super::HsErrorKind;
 /// Max bytes to read from an error response body.
 pub(crate) const MAX_ERROR_BODY: usize = 4 * 1024;
 
-/// Max bytes for a JSON resource descriptor (user, post, tag, file meta, etc).
+/// Max bytes for a JSON Resource (a user, a post, a tag, a file's metadata, etc).
 pub(crate) const MAX_RESOURCE_SIZE: usize = 2 * 1024 * 1024;
 
-/// Max bytes for a homeserver `/events` response body.
-/// Worst case: 1 000 events × 4 160 bytes/line ≈ 4 MiB; 5 MiB gives headroom.
+/// Max bytes for the body of an Events feed's Batch (`/events/`).
+/// Worst case: 1 000 Event lines × 4 160 bytes/line ≈ 4 MiB; 5 MiB gives headroom.
 pub(crate) const MAX_EVENTS_BODY: usize = 5 * 1024 * 1024;
+
+/// Max bytes for one Event of an Event stream (`/events-stream`).
+/// Worst case is near an Events feed line's 4 160 bytes; 64 KiB gives headroom.
+pub(crate) const MAX_STREAM_EVENT_SIZE: usize = 64 * 1024;
 
 /// Truncates a byte slice to `max` bytes for safe embedding in error messages.
 pub(crate) fn format_error_body(bytes: &[u8], max: usize) -> String {
@@ -30,7 +34,7 @@ pub(crate) async fn read_stream_capped<S, E>(
 where
     S: futures::Stream<Item = Result<bytes::Bytes, E>> + Unpin,
 {
-    let cap = max + 1;
+    let cap = max.saturating_add(1);
     let mut buf = Vec::new();
     let mut total = 0usize;
 
@@ -62,7 +66,9 @@ pub(crate) async fn fetch_capped(
             return Err(HsErrorKind::TooLarge { got: cl, max });
         }
     }
-    let (buf, exceeded) = read_stream_capped(resp.bytes_stream(), max as usize)
+    // A cap over `usize::MAX` (a 32-bit target) is cut to it, not wrapped
+    let max_bytes = usize::try_from(max).unwrap_or(usize::MAX);
+    let (buf, exceeded) = read_stream_capped(resp.bytes_stream(), max_bytes)
         .await
         .map_err(|e| HsErrorKind::from_reqwest(&e))?;
     if exceeded {
@@ -97,6 +103,15 @@ mod tests {
         data: Vec<u8>,
     ) -> impl futures::Stream<Item = Result<bytes::Bytes, TestErr>> + Unpin {
         stream::iter(vec![Ok(bytes::Bytes::from(data)), Err(TestErr)])
+    }
+
+    /// A character cut in two is shown as the replacement character.
+    #[test]
+    fn format_error_body_cuts_inside_a_character() {
+        assert_eq!(
+            format_error_body("aé".as_bytes(), 2),
+            "a\u{FFFD}… (truncated)"
+        );
     }
 
     #[tokio::test]
@@ -203,5 +218,7 @@ mod tests {
     #[tokio::test]
     async fn fetch_capped_accepts_under_cap_stream() {
         assert!(fetch_capped(no_cl_oversized(50), 100).await.is_ok());
+        // The largest cap, an Indexer's "no cap", does not overflow
+        assert!(fetch_capped(no_cl_oversized(50), u64::MAX).await.is_ok());
     }
 }

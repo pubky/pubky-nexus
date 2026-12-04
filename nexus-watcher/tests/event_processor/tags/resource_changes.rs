@@ -72,12 +72,8 @@ async fn test_resource_changes_put_del_and_replay() -> Result<()> {
         let tag_uri = format!("pubky://{author}{path}");
         let before = authored_since(&author, start).await?.len();
         test.put(&key, &storage, &tag).await?;
-        retrieve_and_handle_event_line(
-            &format!("PUT {tag_uri}"),
-            &test.homeserver_id,
-            handler.clone(),
-        )
-        .await?;
+        retrieve_and_handle_event_line(&format!("PUT {tag_uri}"), &test.hs_pubkey, handler.clone())
+            .await?;
         let lines = authored_since(&author, start).await?;
         assert_eq!(
             lines.len(),
@@ -98,12 +94,8 @@ async fn test_resource_changes_put_del_and_replay() -> Result<()> {
         assert_eq!(put.uri, normalized);
         assert_eq!(put.resource_id, resource_id(&normalized));
         test.del(&key, &storage).await?;
-        retrieve_and_handle_event_line(
-            &format!("DEL {tag_uri}"),
-            &test.homeserver_id,
-            handler.clone(),
-        )
-        .await?;
+        retrieve_and_handle_event_line(&format!("DEL {tag_uri}"), &test.hs_pubkey, handler.clone())
+            .await?;
         let lines = authored_since(&author, start).await?;
         assert_eq!(
             lines.len(),
@@ -161,7 +153,7 @@ async fn test_resource_changes_recovers_put_after_graph_commit() -> Result<()> {
     // Retry through the real handler: the existing edge must still emit its put.
     let handler = test.event_processor_runner.event_handler.clone();
     let event = format!("PUT {tag_uri}");
-    retrieve_and_handle_event_line(&event, &test.homeserver_id, handler.clone()).await?;
+    retrieve_and_handle_event_line(&event, &test.hs_pubkey, handler.clone()).await?;
     let recovered = authored_since(&author, start).await?;
     assert_eq!(
         recovered.len(),
@@ -174,7 +166,7 @@ async fn test_resource_changes_recovers_put_after_graph_commit() -> Result<()> {
     assert_eq!(recovered[0].at, indexed_at);
 
     // A further retry is a duplicate put, harmless to a consumer keyed by (author, uri, label).
-    retrieve_and_handle_event_line(&event, &test.homeserver_id, handler.clone()).await?;
+    retrieve_and_handle_event_line(&event, &test.hs_pubkey, handler.clone()).await?;
     let lines = authored_since(&author, start).await?;
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0], lines[1]);
@@ -186,16 +178,12 @@ async fn test_resource_changes_recovers_put_after_graph_commit() -> Result<()> {
     );
 
     test.del(&key, &storage).await?;
-    retrieve_and_handle_event_line(
-        &format!("DEL {tag_uri}"),
-        &test.homeserver_id,
-        handler.clone(),
-    )
-    .await?;
+    retrieve_and_handle_event_line(&format!("DEL {tag_uri}"), &test.hs_pubkey, handler.clone())
+        .await?;
     test.cleanup_user(&key).await?;
     retrieve_and_handle_event_line(
         &format!("DEL {}", user_uri_builder(author)),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler,
     )
     .await?;
@@ -268,21 +256,13 @@ async fn test_resource_changes_equivalent_tag_files_share_one_reference() -> Res
             "feed".into(),
         );
         test.put(&key, storage, &tag).await?;
-        retrieve_and_handle_event_line(
-            &format!("PUT {tag_uri}"),
-            &test.homeserver_id,
-            handler.clone(),
-        )
-        .await?;
+        retrieve_and_handle_event_line(&format!("PUT {tag_uri}"), &test.hs_pubkey, handler.clone())
+            .await?;
     }
     for (_, storage, tag_uri) in &files {
         test.del(&key, storage).await?;
-        retrieve_and_handle_event_line(
-            &format!("DEL {tag_uri}"),
-            &test.homeserver_id,
-            handler.clone(),
-        )
-        .await?;
+        retrieve_and_handle_event_line(&format!("DEL {tag_uri}"), &test.hs_pubkey, handler.clone())
+            .await?;
     }
     let mut lines = authored_since(&author, start).await?;
     // Each PUT is handled twice (by the test's write and by the replay): duplicates
@@ -337,19 +317,11 @@ async fn test_resource_changes_a_tag_and_its_v1_copy_share_one_reference() -> Re
     let v1_uri = format!("pubky://{author}{v1_path}");
 
     test.put(&key, &v0_storage, &v0).await?;
-    retrieve_and_handle_event_line(
-        &format!("PUT {v0_uri}"),
-        &test.homeserver_id,
-        handler.clone(),
-    )
-    .await?;
+    retrieve_and_handle_event_line(&format!("PUT {v0_uri}"), &test.hs_pubkey, handler.clone())
+        .await?;
     test.put(&key, &v1_storage, &v1).await?;
-    retrieve_and_handle_event_line(
-        &format!("PUT {v1_uri}"),
-        &test.homeserver_id,
-        handler.clone(),
-    )
-    .await?;
+    retrieve_and_handle_event_line(&format!("PUT {v1_uri}"), &test.hs_pubkey, handler.clone())
+        .await?;
     // N3 ignores the migration copy until its profile is written last.
     let before_flip = authored_since(&author, start).await?;
     assert!(before_flip.iter().all(|line| line.object_path == v0_path));
@@ -362,27 +334,15 @@ async fn test_resource_changes_a_tag_and_its_v1_copy_share_one_reference() -> Re
         "the flip appends nothing"
     );
     // Handled at v1 now: an upsert of the same reference, published under its v1 path
-    retrieve_and_handle_event_line(
-        &format!("PUT {v1_uri}"),
-        &test.homeserver_id,
-        handler.clone(),
-    )
-    .await?;
+    retrieve_and_handle_event_line(&format!("PUT {v1_uri}"), &test.hs_pubkey, handler.clone())
+        .await?;
     test.del(&key, &v1_storage).await?;
-    retrieve_and_handle_event_line(
-        &format!("DEL {v1_uri}"),
-        &test.homeserver_id,
-        handler.clone(),
-    )
-    .await?;
+    retrieve_and_handle_event_line(&format!("DEL {v1_uri}"), &test.hs_pubkey, handler.clone())
+        .await?;
     // Gated at v1: publishes nothing
     test.del(&key, &v0_storage).await?;
-    retrieve_and_handle_event_line(
-        &format!("DEL {v0_uri}"),
-        &test.homeserver_id,
-        handler.clone(),
-    )
-    .await?;
+    retrieve_and_handle_event_line(&format!("DEL {v0_uri}"), &test.hs_pubkey, handler.clone())
+        .await?;
 
     let lines = authored_since(&author, start).await?;
     assert!(
@@ -770,7 +730,7 @@ async fn test_resource_changes_delete_ignores_a_bad_stored_address() -> Result<(
 
     retrieve_and_handle_event_line(
         &format!("DEL {tag_uri}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         test.event_processor_runner.event_handler.clone(),
     )
     .await?;
@@ -879,7 +839,7 @@ async fn test_resource_tag_target_over_the_cap_is_rejected() -> Result<()> {
         test.put(&key, &path.parse::<ResourcePath>()?, &tag).await?;
         let handled = retrieve_and_handle_event_line(
             &format!("PUT pubky://{author}{path}"),
-            &test.homeserver_id,
+            &test.hs_pubkey,
             handler.clone(),
         )
         .await;
@@ -933,7 +893,7 @@ async fn test_resource_changes_one_taggers_delete_leaves_anothers_tag() -> Resul
         test.put(key, &storage, &tag).await?;
         retrieve_and_handle_event_line(
             &format!("PUT pubky://{author}{path}"),
-            &test.homeserver_id,
+            &test.hs_pubkey,
             handler.clone(),
         )
         .await?;
@@ -941,7 +901,7 @@ async fn test_resource_changes_one_taggers_delete_leaves_anothers_tag() -> Resul
     test.del(&alice_key, &storage).await?;
     retrieve_and_handle_event_line(
         &format!("DEL pubky://{alice}{path}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler.clone(),
     )
     .await?;

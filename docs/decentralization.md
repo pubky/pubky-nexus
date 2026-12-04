@@ -315,7 +315,7 @@ avoid hammering an HS for content that may not exist yet.
 
 | Field | TOML path | Type | Default |
 |---|---|---|---|
-| `homeserver` | `[watcher]` | `PubkyId` | Synonym HS |
+| `homeserver` | `[watcher]` | `PublicKey` (bare z-base-32 text) | Synonym HS |
 | `events_limit` | `[watcher]` | `u16` | `50` (max `1000`; code default `1000`) |
 | `primary_hs_monitoring_interval_ms` | `[watcher]` | `u64` ms | `5000` |
 | `external_hs_monitoring_interval_ms` | `[watcher]` | `u64` ms | `5000` |

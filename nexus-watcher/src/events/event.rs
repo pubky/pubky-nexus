@@ -3,37 +3,11 @@ use super::epoch_metrics::record_skip;
 use super::route::route;
 use super::target::EventTarget;
 use crate::errors::EventProcessorError;
-use crate::homeserver::HsStreamEvent;
 use nexus_common::models::event::EventLine;
 use pubky_social_specs::PubkyId;
-use serde::{Deserialize, Serialize};
-use std::fmt;
+use pubky_watcher::run::{EventLineOutcome, FromEventLine};
+use pubky_watcher::{EventType, FeedEvent, StreamEvent};
 use tracing::{debug, warn};
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub enum EventType {
-    Put,
-    Del,
-}
-
-impl From<pubky::EventType> for EventType {
-    fn from(value: pubky::EventType) -> Self {
-        match value {
-            pubky::EventType::Put { .. } => Self::Put,
-            pubky::EventType::Delete => Self::Del,
-        }
-    }
-}
-
-impl fmt::Display for EventType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let upper_case_str = match self {
-            EventType::Put => "PUT",
-            EventType::Del => "DEL",
-        };
-        write!(f, "{upper_case_str}")
-    }
-}
 
 /// Result of parsing an event line from a homeserver.
 #[allow(clippy::large_enum_variant)]
@@ -62,6 +36,39 @@ impl ParseResult {
     }
 }
 
+/// Parses a primary homeserver's `/events/` line: the crate's [`FeedEvent`] splits it, then
+/// [`Event::from_parts`] reads it. A line the crate cannot split is an
+/// [`EventProcessorError::InvalidEventLine`], not an unrecognized URI; an empty line is skipped.
+impl FromEventLine for Event {
+    type Error = EventProcessorError;
+
+    fn from_event_line(line: &str) -> Result<EventLineOutcome<Self>, Self::Error> {
+        let Ok(outcome) = FeedEvent::from_event_line(line);
+        let feed_event = match outcome {
+            EventLineOutcome::Parsed(feed_event) => feed_event,
+            EventLineOutcome::Skipped => return Ok(EventLineOutcome::Skipped),
+            EventLineOutcome::Unrecognized { reason } => {
+                return Err(EventProcessorError::InvalidEventLine(reason))
+            }
+            // The crate's enum can gain a variant; it reads no line this way today
+            _ => {
+                return Err(EventProcessorError::InvalidEventLine(
+                    "read by the crate in a way Nexus does not handle".to_string(),
+                ))
+            }
+        };
+
+        let parsed = Self::from_parts(feed_event.event_type, feed_event.uri().to_string())?;
+        Ok(match parsed {
+            ParseResult::Parsed(event) => EventLineOutcome::Parsed(event),
+            ParseResult::Skipped(_) => EventLineOutcome::Skipped,
+            ParseResult::UnrecognizedUri { reason, .. } => {
+                EventLineOutcome::Unrecognized { reason }
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Event {
     /// Pubky resource URI from the homeserver event line.
@@ -72,48 +79,20 @@ pub struct Event {
 
     /// The user and resource that [`Self::uri`] names.
     pub target: EventTarget,
-
-    /// Original event line as received from the homeserver.
-    event_line: String,
 }
 
 impl Event {
-    /// Parse event from a line returned by the homeserver's `/events` endpoint.
-    pub fn parse_event(line: &str) -> Result<ParseResult, EventProcessorError> {
-        // Only the first space separates the type from the URI: homeservers
-        // write the stored file name unencoded, and a name may contain spaces.
-        let Some((kind, uri)) = line.split_once(' ') else {
-            return Err(EventProcessorError::InvalidEventLine(format!(
-                "Malformed event line, {line}"
-            )));
-        };
-
-        let event_type = match kind {
-            "PUT" => Ok(EventType::Put),
-            "DEL" => Ok(EventType::Del),
-            other => Err(EventProcessorError::InvalidEventLine(format!(
-                "Unknown event type: {other}"
-            ))),
-        }?;
-
-        let uri = uri.to_string();
-        let event_line = line.to_string();
-
-        Self::parse_event_parts(event_type, uri, event_line)
-    }
-
-    /// Constructs a nexus [`Event`] directly from a [`HsStreamEvent`], avoiding
-    /// the string round-trip through [`Self::parse_event`].
+    /// Constructs a nexus [`Event`] from a [`StreamEvent`]; an unrecognized URI is logged
+    /// here, since no Run logs it for the stream.
     pub fn from_stream_event(
-        stream_event: &HsStreamEvent,
+        stream_event: &StreamEvent,
     ) -> Result<Option<Self>, EventProcessorError> {
-        let event_type = stream_event.event_type.clone();
+        let event_type = stream_event.event_type;
 
         let uri = stream_event.uri().to_string();
         debug!(%event_type, %uri, "New stream event");
 
-        let event_line = format!("{event_type} {uri}");
-        match Self::parse_event_parts(event_type, uri, event_line)? {
+        match Self::from_parts(event_type, uri)? {
             ParseResult::Parsed(event) => Ok(Some(event)),
             ParseResult::Skipped(_) => Ok(None),
             ParseResult::UnrecognizedUri { reason, .. } => {
@@ -123,12 +102,11 @@ impl Event {
         }
     }
 
-    /// The one parse step behind the feed line, the stream event and the retry re-parse, so
-    /// the same line gets the same outcome from every source.
-    fn parse_event_parts(
+    /// The one parse step behind the feed line, the stream event and the retry entry, so
+    /// the same event gets the same outcome from every source.
+    pub(crate) fn from_parts(
         event_type: EventType,
         uri: String,
-        event_line: String,
     ) -> Result<ParseResult, EventProcessorError> {
         let target = match classify(route(&uri)) {
             Classified::Index(target) => target,
@@ -158,14 +136,14 @@ impl Event {
             uri,
             event_type,
             target,
-            event_line,
         }))
     }
 
-    /// The line Nexus stores for this event, read from `homeserver_id`. The key is typed, so
+    /// The line Nexus stores for this event, read from `homeserver_id`: `PUT <uri>` or
+    /// `DEL <uri>`, byte for byte the line a homeserver sends for it. The key is typed, so
     /// every stored line starts with a valid one: see [`EventLine`].
     pub fn to_event_line(&self, homeserver_id: &PubkyId) -> EventLine {
-        EventLine::new(&self.event_line, homeserver_id)
+        EventLine::new(&format!("{} {}", self.event_type, self.uri), homeserver_id)
     }
 }
 
@@ -187,9 +165,15 @@ mod tests {
     /// Parses `PUT` and `DEL` of `uri`, bypassing the line splitter so a URI with an embedded
     /// space reaches the router.
     fn parse_both(uri: &str) -> [Result<ParseResult, EventProcessorError>; 2] {
-        [EventType::Put, EventType::Del].map(|kind| {
-            Event::parse_event_parts(kind.clone(), uri.to_string(), format!("{kind} {uri}"))
-        })
+        [EventType::Put, EventType::Del].map(|kind| Event::from_parts(kind, uri.to_string()))
+    }
+
+    /// The event a Run reads from `line`, through [`FromEventLine`].
+    fn parsed(line: &str) -> Event {
+        match Event::from_event_line(line) {
+            Ok(EventLineOutcome::Parsed(event)) => event,
+            other => panic!("{line}: expected Parsed, got {other:?}"),
+        }
     }
 
     fn assert_parsed(path: &str) {
@@ -306,10 +290,7 @@ mod tests {
             format!("social/v1/files/{HASH_ID}.jpg"),
         ] {
             assert_parsed(&path);
-            let Ok(ParseResult::Parsed(event)) = Event::parse_event(&format!("PUT {}", uri(&path)))
-            else {
-                panic!("{path}: expected Parsed");
-            };
+            let event = parsed(&format!("PUT {}", uri(&path)));
             assert!(
                 matches!(event.target, EventTarget::Social(_)),
                 "{path}: {:?}",
@@ -460,22 +441,35 @@ mod tests {
         }
     }
 
-    /// The line splitter runs before the router: a line with the wrong shape never reaches it.
+    /// The line splitter runs before the router: a line with the wrong shape never reaches it,
+    /// and is an invalid event line, not an unrecognized URI.
     #[test]
     fn line_splitter_still_rejects_malformed_lines() {
         for line in [
             "PUT".to_string(),
+            "PUT ".to_string(),
+            "PUTpubky://x/pub/a".to_string(),
             "PATCH pubky://x".to_string(),
+            "put pubky://x".to_string(),
             format!("PUT {} extra", uri("pubky.app/profile.json")),
         ] {
             assert!(
                 matches!(
-                    Event::parse_event(&line),
+                    Event::from_event_line(&line),
                     Err(EventProcessorError::InvalidEventLine(_))
                 ),
-                "{line}"
+                "{line:?}"
             );
         }
+    }
+
+    /// An empty line is no event: it is skipped, with nothing to log.
+    #[test]
+    fn empty_line_is_skipped() {
+        assert!(matches!(
+            Event::from_event_line(""),
+            Ok(EventLineOutcome::Skipped)
+        ));
     }
 
     /// The target's accessors are total: a resource without an id reads as an empty id.
@@ -488,31 +482,10 @@ mod tests {
             (format!("pubky.app/tags/{TAG_ID}"), "tags", TAG_ID),
         ];
         for (path, name, id) in cases {
-            let Ok(ParseResult::Parsed(event)) = Event::parse_event(&format!("PUT {}", uri(&path)))
-            else {
-                panic!("{path}: expected Parsed");
-            };
+            let event = parsed(&format!("PUT {}", uri(&path)));
             assert_eq!(event.target.user_id().to_string(), USER, "{path}");
             assert_eq!(event.target.resource_name(), name, "{path}");
             assert_eq!(event.target.resource_id(), id, "{path}");
-        }
-    }
-
-    /// Homeservers list each file by its stored name, unencoded, so a name with
-    /// a space makes the line contain more than one space. Only the first space
-    /// separates the event type from the URI.
-    #[test]
-    fn uri_with_spaces_is_kept_whole() {
-        for path in ["drive/Teest share/.keep", "example.com/My File 100%.txt"] {
-            let uri = uri(path);
-            for kind in ["PUT", "DEL"] {
-                let line = format!("{kind} {uri}");
-                match Event::parse_event(&line) {
-                    Ok(ParseResult::Parsed(event)) => assert_eq!(event.uri, uri),
-                    Ok(ParseResult::UnrecognizedUri { uri: got, .. }) => assert_eq!(got, uri),
-                    other => panic!("{line}: expected the whole URI, got {other:?}"),
-                }
-            }
         }
     }
 
@@ -523,12 +496,10 @@ mod tests {
     fn a_stored_line_starts_with_the_homeserver_key_whatever_its_path_holds() {
         const HS: &str = "8rsrmfrn1anbrzuxiffwy1174o58emf4qgbfk5h7s8a33r3bd8dy";
         let homeserver = PubkyId::try_from(HS).unwrap();
-        let Ok(ParseResult::Parsed(parsed)) = Event::parse_event(&format!(
+        let file = parsed(&format!(
             "PUT {}",
             uri(&format!("pubky.app/files/{POST_ID}"))
-        )) else {
-            panic!("expected Parsed");
-        };
+        ));
 
         for path in [
             "drive/My File 100%.txt".to_string(),
@@ -539,8 +510,7 @@ mod tests {
             let received = format!("PUT {uri}");
             let event = Event {
                 uri: uri.clone(),
-                event_line: received.clone(),
-                ..parsed.clone()
+                ..file.clone()
             };
 
             let stored = event.to_event_line(&homeserver);
@@ -549,19 +519,6 @@ mod tests {
                 EventLine::split(stored.as_str()),
                 (received.as_str(), Some(HS)),
                 "{received}"
-            );
-        }
-    }
-
-    #[test]
-    fn line_without_uri_is_malformed() {
-        for line in ["PUT", "PUTpubky://x/pub/a", ""] {
-            assert!(
-                matches!(
-                    Event::parse_event(line),
-                    Err(EventProcessorError::InvalidEventLine(_))
-                ),
-                "{line:?}"
             );
         }
     }

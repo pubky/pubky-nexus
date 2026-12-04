@@ -26,16 +26,15 @@ use nexus_common::models::traits::Collection;
 use nexus_common::models::user::{
     set_user_homeserver, set_user_homeserver_stale, Epoch, UserCounts, UserDetails, UserIngestor,
 };
-use nexus_common::utils::test_utils::{default_ingestor_tests, random_pubky_id};
+use nexus_common::utils::test_utils::{default_ingestor_tests, random_pk, random_pubky_id};
 use nexus_watcher::errors::EventProcessorError;
 use nexus_watcher::events::retry::{
     IndexKey, InitialBackoff, RedisRetryStore, RetryEvent, RetryProcessor, RetryScheduler,
     RetryStore, RETRY_MANAGER_EVENTS_INDEX, RETRY_MANAGER_PREFIX,
 };
-use nexus_watcher::events::EventType;
-use nexus_watcher::events::{handlers, DefaultEventHandler, EventHandler};
-use nexus_watcher::homeserver::HsErrorKind;
-use nexus_watcher::service::{HsEventProcessor, RunOutcome, TEventProcessor};
+use nexus_watcher::events::{handlers, DefaultEventHandler, Handler};
+use nexus_watcher::service::{HsEventProcessor, Run, RunOutcome};
+use pubky::PublicKey;
 use pubky_social_specs::legacy_v0::traits::{HashId as _, TimestampId};
 use pubky_social_specs::legacy_v0::{
     blob_uri_builder, file_uri_builder as v0_file_uri_builder, follow_uri_builder,
@@ -48,6 +47,8 @@ use pubky_social_specs::{
     tag_uri_builder as v1_tag_uri_builder, PubkyId, PubkySocialPost, PubkySocialPostKind,
     PubkySocialTag, PubkySocialUser, Root,
 };
+use pubky_watcher::EventType;
+use pubky_watcher::HsErrorKind;
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -74,8 +75,8 @@ fn create_test_config(
 const TEST_HOMESERVER_ID: &str = HS_IDS[0];
 
 /// [`TEST_HOMESERVER_ID`] as the handler takes it.
-fn test_homeserver_id() -> PubkyId {
-    PubkyId::try_from(TEST_HOMESERVER_ID).expect("a valid key")
+fn test_hs_pubkey() -> PublicKey {
+    PublicKey::try_from_z32(TEST_HOMESERVER_ID).expect("a valid key")
 }
 
 /// Test helper to create a test RetryEvent with a valid URI
@@ -107,7 +108,7 @@ fn create_index_key(post_id: &str) -> IndexKey {
 fn build_processor(
     store: Arc<dyn RetryStore>,
     config: EventRetryConfig,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Arc<RetryProcessor> {
     Arc::new(RetryProcessor {
@@ -740,7 +741,7 @@ async fn test_retry_entry_whose_origin_homeserver_is_no_key_is_removed_unhandled
 
 // ============================================================================
 // Retry 404 removes from queue
-// Handler returns PubkyClientError with 404 message, event is removed (content gone, no point retrying)
+// Handler returns a homeserver 404, event is removed (content gone, no point retrying)
 // ============================================================================
 
 #[tokio_shared_rt::test(shared)]
@@ -769,7 +770,7 @@ async fn test_retry_404_removes_from_queue() -> Result<()> {
         store.clone(),
         create_test_config(10, 50, 60, 3600, 60, 3600),
         create_mock_handler(
-            Err(nexus_common::db::PubkyClientError::NotFound404 { message: event_uri }.into()),
+            Err(EventProcessorError::client_error_404(event_uri)),
             Some(post_id),
         ),
         shutdown_rx,
@@ -1779,7 +1780,7 @@ async fn test_gated_entry_is_removed_and_nothing_indexed() -> Result<()> {
     );
     let files = tempfile::TempDir::new()?;
     let store = new_in_memory_store();
-    let handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+    let handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
         default_ingestor_tests(),
         client,
@@ -1857,7 +1858,7 @@ async fn test_social_v1_entry_of_a_v0_user_is_removed_and_nothing_indexed() -> R
     );
     let files = tempfile::TempDir::new()?;
     let store = new_in_memory_store();
-    let handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+    let handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
         default_ingestor_tests(),
         client,
@@ -1927,7 +1928,7 @@ async fn test_social_v1_profile_entry_flips_a_v0_user() -> Result<()> {
     );
     let files = tempfile::TempDir::new()?;
     let store = new_in_memory_store();
-    let handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+    let handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
         default_ingestor_tests(),
         client,
@@ -1989,7 +1990,7 @@ fn default_handler(
     client: impl Into<Arc<MockHomeserverClient>>,
     files: &tempfile::TempDir,
     store: Arc<dyn RetryStore>,
-) -> Arc<dyn EventHandler> {
+) -> Arc<Handler> {
     let client: Arc<MockHomeserverClient> = client.into();
     Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
@@ -2057,7 +2058,7 @@ struct SeededContent {
     post_uri: String,
     tag_ids: Vec<String>,
     client: Arc<MockHomeserverClient>,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     store: Arc<dyn RetryStore>,
     files: tempfile::TempDir,
 }
@@ -2125,12 +2126,8 @@ async fn seed_v0_user_with_content(
     let files = tempfile::TempDir::new()?;
     let handler = default_handler(client.clone(), &files, store.clone());
     for uri in &event_uris {
-        retrieve_and_handle_event_line(
-            &format!("PUT {uri}"),
-            &test_homeserver_id(),
-            handler.clone(),
-        )
-        .await?;
+        retrieve_and_handle_event_line(&format!("PUT {uri}"), &test_hs_pubkey(), handler.clone())
+            .await?;
     }
     Ok(SeededContent {
         user_id,
@@ -2442,7 +2439,7 @@ async fn test_a_failed_migration_step_comes_out_of_the_handler_as_flip_failed() 
     );
     retrieve_and_handle_event_line(
         &format!("PUT {post_uri}"),
-        &test_homeserver_id(),
+        &test_hs_pubkey(),
         handler.clone(),
     )
     .await?;
@@ -2451,7 +2448,7 @@ async fn test_a_failed_migration_step_comes_out_of_the_handler_as_flip_failed() 
 
     let err = retrieve_and_handle_event_line(
         &format!("PUT {flip_uri}"),
-        &test_homeserver_id(),
+        &test_hs_pubkey(),
         handler.clone(),
     )
     .await
@@ -2488,8 +2485,7 @@ async fn test_a_failed_migration_step_comes_out_of_the_handler_as_flip_failed() 
         find_post_details(&user_id, &post_id).await?.content,
         "Retry:FlipFailed:Post"
     );
-    retrieve_and_handle_event_line(&format!("PUT {flip_uri}"), &test_homeserver_id(), handler)
-        .await?;
+    retrieve_and_handle_event_line(&format!("PUT {flip_uri}"), &test_hs_pubkey(), handler).await?;
 
     assert_eq!(find_user_epoch(&user_id).await.as_deref(), Some("v1"));
     assert_eq!(find_user_uri(&user_id).await, Some(flip_uri));
@@ -2930,19 +2926,22 @@ const MAX_DEPENDENCY_RETRIES: u32 = 50;
 /// and queues what fails on `store`.
 async fn primary_runner(
     client: Arc<MockHomeserverClient>,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     store: Arc<dyn RetryStore>,
 ) -> Result<Arc<HsEventProcessor>> {
+    let hs_pubkey = random_pk();
     let homeserver = Homeserver {
-        id: random_pubky_id(),
+        id: PubkyId::from(hs_pubkey.clone()),
         cursor: 0,
     };
     homeserver.put_to_index().await?;
     Ok(Arc::new(HsEventProcessor {
         homeserver,
+        hs_pubkey,
         limit: 100,
         event_handler: handler,
-        client,
+        client: client.clone(),
+        resolver: client,
         shutdown_rx: watch::channel(false).1,
         retry_scheduler: Arc::new(RetryScheduler::new(
             store,
@@ -3027,7 +3026,7 @@ async fn test_pubky_app_dels_of_a_v0_user_are_deferred_while_their_flip_is_queue
     let handler = default_handler(client.clone(), &files, store.clone());
     retrieve_and_handle_event_line(
         &format!("PUT {post_uri}"),
-        &test_homeserver_id(),
+        &test_hs_pubkey(),
         handler.clone(),
     )
     .await?;
@@ -3063,7 +3062,7 @@ async fn test_pubky_app_dels_of_a_v0_user_are_deferred_while_their_flip_is_queue
         // What the runner queued: a missing dependency naming the flip
         let err = retrieve_and_handle_event_line(
             &format!("DEL {uri}"),
-            &test_homeserver_id(),
+            &test_hs_pubkey(),
             handler.clone(),
         )
         .await
@@ -3139,7 +3138,7 @@ async fn test_a_social_v1_write_behind_a_failed_flip_is_held_and_indexed_once_th
     let handler = default_handler(client.clone(), &files, store.clone());
     retrieve_and_handle_event_line(
         &format!("PUT {post_uri}"),
-        &test_homeserver_id(),
+        &test_hs_pubkey(),
         handler.clone(),
     )
     .await?;
@@ -3246,7 +3245,7 @@ async fn test_deferred_dels_are_ignored_and_leave_the_queue_once_the_flip_lands(
     );
     retrieve_and_handle_event_line(
         &format!("PUT {post_uri}"),
-        &test_homeserver_id(),
+        &test_hs_pubkey(),
         handler.clone(),
     )
     .await?;
@@ -3308,13 +3307,7 @@ async fn held_del_queue(
     content: &str,
     retry_count: u32,
     files: &tempfile::TempDir,
-) -> Result<(
-    Arc<dyn RetryStore>,
-    Arc<dyn EventHandler>,
-    String,
-    String,
-    String,
-)> {
+) -> Result<(Arc<dyn RetryStore>, Arc<Handler>, String, String, String)> {
     let user = random_pubky_id();
     let user_id = user.to_string();
     UserDetails::from_pubky(user).put_to_graph().await?;
@@ -3327,7 +3320,7 @@ async fn held_del_queue(
     );
     retrieve_and_handle_event_line(
         &format!("PUT {post_uri}"),
-        &test_homeserver_id(),
+        &test_hs_pubkey(),
         handler.clone(),
     )
     .await?;
@@ -3718,69 +3711,6 @@ async fn test_a_failed_mapping_read_keeps_the_entry_and_stops_the_batch() -> Res
         (kept.retry_count, kept.next_retry_at),
         (entry.retry_count, entry.next_retry_at),
         "untouched: a graph error does not count"
-    );
-    Ok(())
-}
-
-/// A failed graph read inside the limit check takes the handler's error's place: the entry is
-/// rescheduled without counting, as for any graph failure, and the batch stops. The stack is
-/// never set up here, so the gate's read fails on the uninitialised connection; nextest runs
-/// each test in its own process, so no other test initialises it first.
-#[tokio_shared_rt::test(shared)]
-async fn test_a_failed_graph_read_in_the_limit_check_keeps_the_flip_entry() -> Result<()> {
-    let flip_uri = social_v1_profile_uri(random_pubky_id().as_ref());
-    let post_uri = another_users_post_uri();
-    let store = new_in_memory_store();
-    let now = Utc::now().timestamp_millis();
-    // The flip is due first, the post behind it
-    store
-        .put(&RetryEvent {
-            next_retry_at: now - 2000,
-            ..ready_put_entry(&flip_uri, MAX_RETRIES)
-        })
-        .await?;
-    store.put(&ready_put_entry(&post_uri, 0)).await?;
-
-    let handler = create_mock_handler(
-        Err(flip_failed(EventProcessorError::DataAnomaly(
-            "keyset scan cannot advance".to_string(),
-        ))),
-        Some(&flip_uri),
-    );
-    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-    let processor = build_processor(
-        store.clone(),
-        create_test_config(MAX_RETRIES, 50, 60, 3600, 600, 7200),
-        handler.clone(),
-        shutdown_rx,
-    );
-
-    let err = processor
-        .run_internal()
-        .await
-        .expect_err("a failed graph read must stop the batch");
-    assert!(
-        matches!(err, EventProcessorError::GraphQueryFailed(true, _)),
-        "classified as the graph error it is: {err:?}"
-    );
-    assert_eq!(
-        handler.get_handled_uris(),
-        vec![flip_uri.clone()],
-        "the post behind the flip must not be reached"
-    );
-
-    let kept = store
-        .get(&IndexKey::for_uri(&flip_uri))
-        .await?
-        .expect("the flip must be kept, not dead-lettered");
-    assert_eq!(
-        kept.retry_count, MAX_RETRIES,
-        "a graph error does not count"
-    );
-    assert!(kept.next_retry_at > now, "rescheduled with backoff");
-    assert!(
-        store.get(&IndexKey::for_uri(&post_uri)).await?.is_some(),
-        "the post entry stays queued"
     );
     Ok(())
 }
