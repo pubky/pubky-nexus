@@ -5,8 +5,9 @@ use crate::errors::EventProcessorError;
 use crate::events::{Event, ParseResult};
 use chrono::{DateTime, Utc};
 use nexus_common::config::EventRetryConfig;
+use nexus_common::models::homeserver::parse_hs_pubkey;
 use nexus_common::WatcherConfig;
-use pubky_social_specs::PubkyId;
+use pubky::PublicKey;
 use tokio::sync::watch::Receiver;
 use tracing::{debug, error, info, warn};
 
@@ -14,20 +15,22 @@ use super::store::{RedisRetryStore, RetryStore};
 use super::IndexKey;
 use super::RetryEvent;
 use super::RetryScheduler;
-use crate::events::{confirm_flip, is_flip, EventHandler, SkipReason};
-use crate::service::indexer::{run_on_own_task, RunError, RunOutcome};
+use crate::events::{confirm_flip, is_flip, Handler, SkipReason};
+use crate::service::indexer::{HsMapping, RunError, RunOutcome};
 use crate::service::SLOW_RUN_THRESHOLD;
+use pubky_social_specs::PubkyId;
+use pubky_watcher::run::run_on_own_task;
 
 /// Maximum number of retry events to fetch per batch to avoid memory spikes
 const RETRY_BATCH_SIZE: usize = 100;
 
 /// Processor for retrying events that failed due to missing dependencies.
 ///
-/// Not a [`TEventProcessor`](crate::service::indexer::TEventProcessor): one of those reads a
+/// Not a [`Run`](crate::service::indexer::Run): one of those reads a
 /// homeserver, while this retries the entries of every homeserver, each handled as read from
 /// its own origin homeserver.
 pub struct RetryProcessor {
-    pub event_handler: Arc<dyn EventHandler>,
+    pub event_handler: Arc<Handler>,
     pub shutdown_rx: Receiver<bool>,
     pub config: EventRetryConfig,
     /// Persistence backend for retry events. Production wiring uses
@@ -78,7 +81,7 @@ impl RetryProcessor {
     /// Creates a processor retrying events from the Redis queue through `event_handler`
     pub fn new(
         config: &WatcherConfig,
-        event_handler: Arc<dyn EventHandler>,
+        event_handler: Arc<Handler>,
         shutdown_rx: Receiver<bool>,
     ) -> Self {
         let store: Arc<dyn RetryStore> = Arc::new(RedisRetryStore::new());
@@ -109,7 +112,7 @@ impl RetryProcessor {
         // An entry that can't be retried is removed and the batch continues. The fetched
         // RetryEvent deserialized fine, so its nonce is trustworthy and the removal stays
         // conditional: a newer entry for the same URI must survive.
-        let (event, origin_homeserver_id) = match retry_target(&retry_event) {
+        let (event, origin_hs_pubkey) = match retry_target(&retry_event) {
             Ok(target) => target,
             Err(unretryable) => {
                 unretryable.log(index_key, &retry_event);
@@ -126,11 +129,7 @@ impl RetryProcessor {
         // PUT adds nothing, and a queued DEL, which fetches nothing, would remove what they
         // took along. The cost is a delete of something they did not take along: it is lost
         // with the entry.
-        if !self
-            .event_handler
-            .retries(&event, &origin_homeserver_id)
-            .await?
-        {
+        if !Self::retries(&event, &origin_hs_pubkey).await? {
             return self
                 .remove_if_current(index_key, retry_event.nonce, ev_uri)
                 .await;
@@ -144,7 +143,7 @@ impl RetryProcessor {
         // Call event_handler directly to get the actual error (bypassing handle_event/handle_error)
         let event_handle_res = self
             .event_handler
-            .handle(&event, &origin_homeserver_id)
+            .handle(&event, &origin_hs_pubkey)
             .await
             .inspect_err(|e| {
                 // In case of error, log it before the error itself is classified and handled
@@ -168,6 +167,27 @@ impl RetryProcessor {
             .await
     }
 
+    /// Whether `event`, queued for a retry after it was read from `origin_hs_pubkey`, is still
+    /// that homeserver's to deliver, from the user's stored mapping in the graph: see
+    /// [`HsMapping::retries_here`]. An entry can wait an hour between attempts, and by then
+    /// its user may be read on another homeserver.
+    async fn retries(
+        event: &Event,
+        origin_hs_pubkey: &PublicKey,
+    ) -> Result<bool, EventProcessorError> {
+        let user_id = event.target.user_id();
+        let origin_hs_id = PubkyId::from(origin_hs_pubkey.clone());
+        let mapping = HsMapping::stored(user_id, &origin_hs_id).await?;
+        let retries = HsMapping::retries_here(mapping.as_ref());
+        if !retries {
+            info!(
+                %user_id, ?mapping, origin_homeserver = %origin_hs_id, event.uri = %event.uri,
+                "User is mapped to another homeserver than the one this event was read from; not retrying it"
+            );
+        }
+        Ok(retries)
+    }
+
     /// Settles an entry whose retry failed with `error`: removes it, or reschedules it, as
     /// [`retry_outcome`] says. Returns the error when it stops the batch.
     async fn settle_failed_retry(
@@ -184,10 +204,6 @@ impl RetryProcessor {
         let (e, outcome) = retry_outcome(error, limit);
         match outcome {
             RetryOutcome::Drop => {
-                // Not worth retrying (ParseFailed, etc.) - dead-letter immediately. No flip is
-                // dead-lettered here: its step runs before the fetch and every failure of it is
-                // queued, so a `social/v1` profile PUT that is 404 or invalid is a `v1` user's
-                // own edit.
                 warn!("Event {ev_uri} threw an error not worth retrying, dead-lettering: {e}");
                 self.remove_if_current(index_key, retry_event.nonce, ev_uri)
                     .await?;
@@ -345,9 +361,10 @@ enum Unretryable {
     SkippedByDesign(SkipReason),
     /// Its address is not one Nexus recognises, for the reason given.
     UnrecognizedUri(String),
-    /// Its event type and URI don't make an event line.
+    /// Its URI names a `pubky.app` resource Nexus does not know.
     CorruptedLine,
-    /// Its origin homeserver is no public key, so the event line can't be stored with it.
+    /// Its origin homeserver is no public key, so the event line can't be stored with it nor
+    /// read from there.
     OriginNotAKey,
 }
 
@@ -380,8 +397,8 @@ fn event_line(retry_event: &RetryEvent) -> String {
 
 /// The event a queued entry asks to retry and the homeserver it was read from, whose key the
 /// event line is stored with, or why the entry can't be retried.
-fn retry_target(retry_event: &RetryEvent) -> Result<(Event, PubkyId), Unretryable> {
-    let event = match Event::parse_event(&event_line(retry_event)) {
+fn retry_target(retry_event: &RetryEvent) -> Result<(Event, PublicKey), Unretryable> {
+    let event = match Event::from_parts(retry_event.event_type, retry_event.event_uri.clone()) {
         Ok(ParseResult::Parsed(event)) => event,
         Ok(ParseResult::Skipped(reason)) => return Err(Unretryable::SkippedByDesign(reason)),
         Ok(ParseResult::UnrecognizedUri { reason, .. }) => {
@@ -389,9 +406,9 @@ fn retry_target(retry_event: &RetryEvent) -> Result<(Event, PubkyId), Unretryabl
         }
         Err(_) => return Err(Unretryable::CorruptedLine),
     };
-    let origin_homeserver_id = PubkyId::try_from(&retry_event.origin_homeserver_id)
+    let origin_hs_pubkey = parse_hs_pubkey(&retry_event.origin_homeserver_id)
         .map_err(|_| Unretryable::OriginNotAKey)?;
-    Ok((event, origin_homeserver_id))
+    Ok((event, origin_hs_pubkey))
 }
 
 /// Calculate exponential backoff
@@ -456,16 +473,16 @@ mod tests {
     use super::*;
     use crate::events::gate::flip_profile_uri;
     use crate::events::retry::store::InMemoryRetryStore;
-    use crate::events::EventType;
     use nexus_common::db::{exec_single_row, queries};
     use nexus_common::models::user::{Epoch, UserDetails};
     use nexus_common::types::DynError;
-    use nexus_common::utils::test_utils::random_pubky_id;
+    use nexus_common::utils::test_utils::{random_pubky_id, NOT_A_PUBLIC_KEY};
     use nexus_common::{StackConfig, StackManager};
+    use pubky_watcher::{EventHandler, EventType};
     use tokio::sync::watch;
 
     /// Valid post URI (z32 user id + pubky.app post path) so
-    /// `Event::parse_event` yields `ParseResult::Parsed` without any stack.
+    /// `Event::from_parts` yields `ParseResult::Parsed` without any stack.
     const URI: &str =
         "pubky://uo7jgkykft4885n8cruizwy6khw71mnu5pq3ay9i8pw1ymcn85ko/pub/pubky.app/posts/clobberpst";
     /// Origin homeserver of the test entries: a valid key, or the processor removes the entry.
@@ -480,11 +497,11 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl EventHandler for EnqueueNewerEventHandler {
+    impl EventHandler<Event, EventProcessorError> for EnqueueNewerEventHandler {
         async fn handle(
             &self,
             _event: &Event,
-            _homeserver_id: &PubkyId,
+            _hs_pubkey: &PublicKey,
         ) -> Result<(), EventProcessorError> {
             self.store.put(&self.newer).await?;
             Ok(())
@@ -493,9 +510,11 @@ mod tests {
 
     /// Lost-update clobber scenario end-to-end through the processor: the
     /// success-path removal of a fetched event must not delete the newer
-    /// entry that replaced it mid-flight.
-    #[tokio::test]
+    /// entry that replaced it mid-flight. The stack is for the processor's read of the user's
+    /// homeserver mapping, before it hands the entry to the handler.
+    #[tokio_shared_rt::test(shared)]
     async fn success_path_removal_does_not_clobber_event_enqueued_mid_flight() {
+        StackManager::setup(&StackConfig::default()).await.unwrap();
         let store: Arc<dyn RetryStore> = Arc::new(InMemoryRetryStore::new());
         let index_key = IndexKey::for_uri(URI);
         let now = Utc::now().timestamp_millis();
@@ -568,7 +587,7 @@ mod tests {
         let (event, origin) = retry_target(&entry(URI, HS)).expect("a sound entry is retried");
         assert_eq!(event.uri, URI);
         assert_eq!(event.event_type, EventType::Put);
-        assert_eq!(origin.as_ref(), HS);
+        assert_eq!(origin.z32(), HS);
 
         let mute = format!("pubky://{USER}/pub/pubky.app/mutes/{USER}");
         let cases = [
@@ -588,6 +607,15 @@ mod tests {
             ),
             (entry(URI, "test_hs"), Unretryable::OriginNotAKey),
             (entry(URI, ""), Unretryable::OriginNotAKey),
+            // A canonical id that is no public key: the homeserver can never deliver the line
+            (entry(URI, NOT_A_PUBLIC_KEY), Unretryable::OriginNotAKey),
+            (
+                RetryEvent {
+                    event_type: EventType::Del,
+                    ..entry(URI, NOT_A_PUBLIC_KEY)
+                },
+                Unretryable::OriginNotAKey,
+            ),
             // The line is judged first: a corrupted one is reported as such whatever its origin
             (
                 entry(&format!("pubky://{USER}/pub/pubky.app/foo/bar"), "test_hs"),
@@ -610,11 +638,11 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl EventHandler for FailingHandler {
+    impl EventHandler<Event, EventProcessorError> for FailingHandler {
         async fn handle(
             &self,
             _event: &Event,
-            _homeserver_id: &PubkyId,
+            _hs_pubkey: &PublicKey,
         ) -> Result<(), EventProcessorError> {
             Err(self.error.clone())
         }

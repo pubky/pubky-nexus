@@ -4,30 +4,29 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::db::{
-    exec_single_row, graph::Query, PubkyClientError, PubkyClientResult, RedisOps,
-};
+use nexus_common::db::{exec_single_row, graph::Query, RedisOps};
 use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
 use nexus_common::models::user::{
     set_user_homeserver, set_user_homeserver_stale, user_hs_cursor_key, Epoch,
-    PkdnsHomeserverResolver, PkdnsRecord, UserDetails, UserHsCursor,
+    PkdnsHomeserverResolver, PkdnsLookupError, PkdnsRecord, UserDetails, UserHsCursor,
 };
 use nexus_common::types::DynError;
-use nexus_common::utils::test_utils::random_pubky_id;
+use nexus_common::utils::test_utils::{random_pubky_id, NOT_A_PUBLIC_KEY};
 use nexus_common::WatcherConfig;
-use nexus_watcher::errors::EventProcessorError;
+use nexus_watcher::errors::{EventProcessorError, HsRequestError};
 use nexus_watcher::events::retry::{InitialBackoff, RetryScheduler};
-use nexus_watcher::events::EventHandler;
-use nexus_watcher::events::{Event, EventType};
-use nexus_watcher::homeserver::{HomeserverClient, HsError, HsErrorKind, HsStreamEvent};
-use nexus_watcher::service::indexer::{KeyBasedEventProcessor, RunError, TEventProcessor};
+use nexus_watcher::events::Event;
+use nexus_watcher::events::Handler;
+use nexus_watcher::service::indexer::{KeyBasedEventProcessor, Run, RunError};
 use nexus_watcher::service::runner::{UserNotFoundBackoff, UserResumePoints};
-use nexus_watcher::service::stats::ProcessorRunStatus;
-use nexus_watcher::service::{
-    KeyBasedEventProcessorRunner, TEventProcessorRunner, KEY_BASED_RUN_BUDGET,
-};
-use pubky::{Keypair, PubkyResource, PublicKey};
+use nexus_watcher::service::stats::TurnStatus;
+use nexus_watcher::service::{Cycle, KeyBasedEventProcessorRunner, KEY_BASED_RUN_BUDGET};
+use pubky::{EventCursor, Keypair, PubkyResource, PublicKey};
 use pubky_social_specs::PubkyId;
+use pubky_watcher::{
+    EventHandler, EventType, FeedReader, HsError, HsErrorKind, ResourceReader, StreamEvent,
+    StreamReader,
+};
 use tokio::sync::watch;
 
 use crate::service::utils::{
@@ -321,7 +320,8 @@ async fn key_based_processor_rejects_out_of_order_batch() -> Result<(), DynError
         .await
         .expect_err("out-of-order cursor must abort the homeserver run");
 
-    assert_internal_event_cursor_out_of_order(err);
+    // The second event is checked against the first one's cursor, not the stored one.
+    assert_internal_event_cursor_out_of_order(err, 1, 4);
 
     assert_eq!(handler.get_handle_count(), 0);
     assert_eq!(user_cursor(&user_id, &hs_id).await?, None);
@@ -392,7 +392,7 @@ async fn key_based_processor_does_not_rewind_stored_cursor() -> Result<(), DynEr
         .run()
         .await
         .expect_err("rewound cursor must abort the homeserver run");
-    assert_internal_event_cursor_out_of_order(err);
+    assert_internal_event_cursor_out_of_order(err, 9, 42);
 
     // The stale event must be rejected before the handler runs (not merely
     // ignored at cursor-write time), and the persisted cursor stays at 42.
@@ -429,7 +429,7 @@ async fn key_based_processor_rejects_cursor_equal_to_stored() -> Result<(), DynE
         .run()
         .await
         .expect_err("replayed boundary cursor must abort the homeserver run");
-    assert_internal_event_cursor_out_of_order(err);
+    assert_internal_event_cursor_out_of_order(err, 42, 42);
 
     // The boundary event must be rejected before the handler runs, and the
     // persisted cursor stays at 42.
@@ -469,11 +469,11 @@ struct CountingHandler {
 }
 
 #[async_trait::async_trait]
-impl EventHandler for CountingHandler {
+impl EventHandler<Event, EventProcessorError> for CountingHandler {
     async fn handle(
         &self,
         _event: &Event,
-        _homeserver_id: &PubkyId,
+        _hs_pubkey: &PublicKey,
     ) -> Result<(), EventProcessorError> {
         self.handled.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -491,7 +491,7 @@ async fn key_based_processor_stops_at_its_budget() -> Result<(), DynError> {
     let hs_id = homeserver.id.to_string();
     let user_a_id = create_user_on_homeserver(&homeserver).await?;
     let user_b_id = create_user_on_homeserver(&homeserver).await?;
-    let batch = |user_id: &str| -> Result<Vec<HsStreamEvent>, DynError> {
+    let batch = |user_id: &str| -> Result<Vec<StreamEvent>, DynError> {
         (1..=10)
             .map(|cursor| stream_event(cursor, user_id, "/pub/pubky.app/profile.json"))
             .collect()
@@ -613,7 +613,7 @@ async fn key_based_runs_resume_where_the_last_run_stopped() -> Result<(), DynErr
 async fn key_based_runner_backs_off_homeserver_after_spent_budget() -> Result<(), DynError> {
     setup().await?;
 
-    let (_hs_keypair, homeserver) = create_homeserver().await?;
+    let (hs_keypair, homeserver) = create_homeserver().await?;
     let hs_id = homeserver.id.to_string();
     let user_a_id = create_user_on_homeserver(&homeserver).await?;
     let user_b_id = create_user_on_homeserver(&homeserver).await?;
@@ -624,17 +624,80 @@ async fn key_based_runner_backs_off_homeserver_after_spent_budget() -> Result<()
     let mut runner = runner(source);
     runner.budget = Duration::ZERO;
 
-    let stats = runner.run().await?.0;
+    let stats = runner.run().await?.into_stats();
 
     let run = stats
-        .stats
+        .turns
         .iter()
-        .find(|run| run.hs_id == hs_id)
+        .find(|run| run.hs_pubkey == hs_keypair.public_key())
         .expect("the homeserver was run");
-    assert_eq!(run.status, ProcessorRunStatus::BudgetSpent);
+    assert_eq!(run.status, TurnStatus::BudgetSpent);
     assert!(runner.backoff.should_skip(&hs_id));
 
     Ok(())
+}
+
+/// Verifies a homeserver id in the graph that is not the canonical text of a public key gets
+/// no turn: one that is no key, the primary homeserver's key spelled `pk:<z32>`, and another
+/// key spelled with non-zero pad bits. A valid homeserver beside them still gets its turn.
+#[tokio_shared_rt::test(shared)]
+async fn key_based_runner_gives_no_turn_to_a_homeserver_id_that_is_no_canonical_key(
+) -> Result<(), DynError> {
+    setup().await?;
+
+    let (hs_keypair, homeserver) = create_homeserver().await?;
+    create_user_on_homeserver(&homeserver).await?;
+    let mut runner = runner(Arc::new(MockHomeserverClient::default()));
+    let primary_hs_pubkey = Keypair::random().public_key();
+    runner.primary_homeserver = PubkyId::from(primary_hs_pubkey.clone());
+    let other_hs_pubkey = Keypair::random().public_key();
+    let hs_ids = vec![
+        NOT_A_PUBLIC_KEY.to_string(),
+        format!("pk:{}", primary_hs_pubkey.z32()),
+        with_pad_bits_set(&other_hs_pubkey.z32()),
+    ];
+    for hs_id in &hs_ids {
+        create_user_hosted_by(hs_id).await?;
+    }
+
+    let result = runner.run().await;
+    exec_single_row(
+        Query::new(
+            "delete_homeservers_that_are_no_canonical_key",
+            "MATCH (hs:Homeserver) WHERE hs.id IN $ids DETACH DELETE hs",
+        )
+        .param("ids", hs_ids),
+    )
+    .await?;
+    let stats = result?.into_stats();
+
+    assert!(
+        stats
+            .turns
+            .iter()
+            .all(|turn| turn.hs_pubkey != primary_hs_pubkey && turn.hs_pubkey != other_hs_pubkey),
+        "an id that is not the canonical text of a key must get no turn"
+    );
+    let turn = stats
+        .turns
+        .iter()
+        .find(|turn| turn.hs_pubkey == hs_keypair.public_key())
+        .expect("the valid homeserver was run");
+    assert_eq!(turn.status, TurnStatus::Ok);
+
+    Ok(())
+}
+
+/// `z32`, the canonical text of a key, with the 4 pad bits of its last character set: the
+/// same key to a lenient parser, but not the canonical text.
+fn with_pad_bits_set(z32: &str) -> String {
+    let (head, last) = z32.split_at(z32.len() - 1);
+    let last = match last {
+        "y" => "b",
+        "o" => "t",
+        other => panic!("the last character of a canonical key is y or o, not {other}"),
+    };
+    format!("{head}{last}")
 }
 
 /// Verifies homeserver transport failures abort before fetching subsequent users.
@@ -1066,29 +1129,33 @@ struct MappingChangesDuringFetch {
 
 #[async_trait::async_trait]
 impl PkdnsHomeserverResolver for MappingChangesDuringFetch {
-    async fn resolve_record(&self, user_pk: &PublicKey) -> PubkyClientResult<PkdnsRecord> {
+    async fn resolve_record(&self, user_pk: &PublicKey) -> Result<PkdnsRecord, PkdnsLookupError> {
         self.inner.resolve_record(user_pk).await
     }
 }
 
 #[async_trait::async_trait]
-impl HomeserverClient for MappingChangesDuringFetch {
-    async fn poll_events(
+impl FeedReader for MappingChangesDuringFetch {
+    async fn read_feed(
         &self,
-        hs: &PubkyId,
-        cursor: u64,
+        hs: &PublicKey,
+        cursor: EventCursor,
         limit: u16,
     ) -> Result<Vec<String>, HsError> {
-        self.inner.poll_events(hs, cursor, limit).await
+        self.inner.read_feed(hs, cursor, limit).await
     }
+}
 
-    async fn user_events(
+#[async_trait::async_trait]
+impl StreamReader for MappingChangesDuringFetch {
+    async fn read_stream(
         &self,
-        hs: &PubkyId,
+        hs: &PublicKey,
         user: &PublicKey,
-        cursor: u64,
+        cursor: EventCursor,
         limit: u16,
-    ) -> Result<Vec<HsStreamEvent>, HsError> {
+        path: &str,
+    ) -> Result<Vec<StreamEvent>, HsError> {
         let user_id = user.z32();
         match self.change {
             MappingChange::MarkedStale => set_user_homeserver_stale(&user_id, true, None).await,
@@ -1097,23 +1164,30 @@ impl HomeserverClient for MappingChangesDuringFetch {
             }
         }
         .expect("the mapping changes");
-        self.inner.user_events(hs, user, cursor, limit).await
+        self.inner.read_stream(hs, user, cursor, limit, path).await
     }
+}
 
-    async fn get_resource(
+#[async_trait::async_trait]
+impl ResourceReader for MappingChangesDuringFetch {
+    async fn read_resource(
         &self,
-        hs: &PubkyId,
+        hs: &PublicKey,
         resource: &PubkyResource,
     ) -> Result<Vec<u8>, HsError> {
-        self.inner.get_resource(hs, resource).await
+        self.inner.read_resource(hs, resource).await
     }
 
-    async fn get_blob(
+    async fn read_blob(
         &self,
-        hs: Option<&PubkyId>,
+        hs: &PublicKey,
         resource: &PubkyResource,
     ) -> Result<Vec<u8>, HsError> {
-        self.inner.get_blob(hs, resource).await
+        self.inner.read_blob(hs, resource).await
+    }
+
+    async fn read_blob_by_record(&self, resource: &PubkyResource) -> Result<Vec<u8>, HsError> {
+        self.inner.read_blob_by_record(resource).await
     }
 }
 
@@ -1191,6 +1265,11 @@ async fn create_homeserver() -> Result<(Keypair, Homeserver), DynError> {
 }
 
 async fn create_user_on_homeserver(homeserver: &Homeserver) -> Result<String, DynError> {
+    create_user_hosted_by(&homeserver.id).await
+}
+
+/// Creates a user hosted by the homeserver whose graph id is `hs_id`, any text.
+async fn create_user_hosted_by(hs_id: &str) -> Result<String, DynError> {
     let user_id = random_pubky_id();
     let user = UserDetails {
         id: user_id.clone(),
@@ -1205,7 +1284,7 @@ async fn create_user_on_homeserver(homeserver: &Homeserver) -> Result<String, Dy
     };
 
     user.put_to_graph().await?;
-    set_user_homeserver(&user_id, &homeserver.id).await?;
+    set_user_homeserver(&user_id, hs_id).await?;
 
     Ok(user_id.to_string())
 }
@@ -1232,13 +1311,13 @@ async fn user_cursor(user_id: &str, hs_id: &str) -> Result<Option<isize>, DynErr
     Ok(UserHsCursor::check_sorted_set_member(None, &user_hs_cursor_key(user_id), &[hs_id]).await?)
 }
 
-fn stream_event(cursor: u64, user_id: &str, path: &str) -> Result<HsStreamEvent, DynError> {
+fn stream_event(cursor: u64, user_id: &str, path: &str) -> Result<StreamEvent, DynError> {
     let user_pk: PublicKey = user_id.parse()?;
 
-    Ok(HsStreamEvent::new(
+    Ok(StreamEvent::new(
         EventType::Del,
         &PubkyResource::new(user_pk, path)?,
-        cursor,
+        EventCursor::new(cursor),
     ))
 }
 
@@ -1261,7 +1340,7 @@ fn event_stream_5xx() -> HsErrorKind {
 
 /// A 5xx on a request other than the event stream, e.g. a file fetch
 fn server_error_5xx() -> EventProcessorError {
-    PubkyClientError::ServerError5xx {
+    HsRequestError::ServerError5xx {
         message: "File request failed with status 500".into(),
     }
     .into()
@@ -1269,7 +1348,7 @@ fn server_error_5xx() -> EventProcessorError {
 
 /// Non-transport error type, that happens to have a transport-error-like error message
 fn retryable_client_error() -> EventProcessorError {
-    PubkyClientError::RequestFailed {
+    HsRequestError::RequestFailed {
         message: "connection refused".into(),
     }
     .into()
@@ -1297,7 +1376,7 @@ fn runner(source: Arc<MockHomeserverClient>) -> KeyBasedEventProcessorRunner {
 
 fn processor(
     homeserver: Homeserver,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     source: Arc<MockHomeserverClient>,
 ) -> Arc<KeyBasedEventProcessor> {
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1316,7 +1395,7 @@ fn processor(
 /// the per-run processors a test rebuilds (mirroring the long-lived runner backoff).
 fn processor_with_backoff(
     homeserver: Homeserver,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     source: Arc<MockHomeserverClient>,
     user_not_found_backoff: Arc<UserNotFoundBackoff>,
 ) -> Arc<KeyBasedEventProcessor> {
@@ -1334,7 +1413,7 @@ fn processor_with_backoff(
 
 fn processor_with_limit(
     homeserver: Homeserver,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     source: Arc<MockHomeserverClient>,
     limit: u16,
 ) -> Arc<KeyBasedEventProcessor> {
@@ -1352,7 +1431,7 @@ fn processor_with_limit(
 
 fn processor_with_shutdown(
     homeserver: Homeserver,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     source: Arc<MockHomeserverClient>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Arc<KeyBasedEventProcessor> {
@@ -1369,7 +1448,7 @@ fn processor_with_shutdown(
 
 fn processor_with_budget(
     homeserver: Homeserver,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     source: Arc<MockHomeserverClient>,
     budget: Duration,
 ) -> KeyBasedEventProcessor {
@@ -1390,7 +1469,7 @@ fn processor_with_budget(
 
 fn processor_with_options(
     homeserver: Homeserver,
-    handler: Arc<dyn EventHandler>,
+    handler: Arc<Handler>,
     source: Arc<MockHomeserverClient>,
     limit: u16,
     shutdown_rx: watch::Receiver<bool>,
@@ -1398,7 +1477,8 @@ fn processor_with_options(
     hs_blacklist: HsBlacklist,
 ) -> KeyBasedEventProcessor {
     KeyBasedEventProcessor {
-        homeserver_id: homeserver.id,
+        hs_pubkey: homeserver.id.to_public_key().expect("a homeserver key"),
+        hs_id: homeserver.id,
         limit,
         event_handler: handler,
         client: source,
@@ -1461,9 +1541,19 @@ fn assert_internal_hs_rate_limit_exhausted(err: RunError) {
     }
 }
 
-fn assert_internal_event_cursor_out_of_order(err: RunError) {
+/// Asserts `err` is an `EventCursorOutOfOrder` for the homeserver's `cursor`, at or below
+/// `cursor_floor`.
+fn assert_internal_event_cursor_out_of_order(err: RunError, cursor: u64, cursor_floor: u64) {
     match err {
-        RunError::Internal(EventProcessorError::EventCursorOutOfOrder { .. }) => {}
+        RunError::Internal(EventProcessorError::EventCursorOutOfOrder {
+            cursor: got_cursor,
+            cursor_floor: got_cursor_floor,
+            ..
+        }) => assert_eq!(
+            (got_cursor, got_cursor_floor),
+            (cursor, cursor_floor),
+            "(cursor, cursor_floor)"
+        ),
         other => panic!("expected internal EventCursorOutOfOrder error, got {other:?}"),
     }
 }
@@ -1491,11 +1581,11 @@ impl ShutdownOnFirstHandle {
 }
 
 #[async_trait::async_trait]
-impl EventHandler for ShutdownOnFirstHandle {
+impl EventHandler<Event, EventProcessorError> for ShutdownOnFirstHandle {
     async fn handle(
         &self,
         _event: &Event,
-        _homeserver_id: &PubkyId,
+        _hs_pubkey: &PublicKey,
     ) -> Result<(), EventProcessorError> {
         if self.handle_count.fetch_add(1, Ordering::SeqCst) == 0 {
             let _ = self.shutdown_tx.send(true);

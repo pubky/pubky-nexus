@@ -258,7 +258,7 @@ impl RetryStore for InMemoryRetryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::EventType;
+    use pubky_watcher::EventType;
 
     const URI: &str = "pubky://test_user/pub/pubky.app/posts/0000000001";
 

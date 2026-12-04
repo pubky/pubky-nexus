@@ -460,7 +460,7 @@ async fn test_failed_migration_leaves_v0_and_the_retry_finishes_it() -> Result<(
     // The retry, once the row reads again
     restore_post_indexed_at(&author_id, &second_id, indexed_at).await?;
     let event_handler = test.event_processor_runner.event_handler.clone();
-    retrieve_and_handle_event_line(&line, &test.homeserver_id, event_handler).await?;
+    retrieve_and_handle_event_line(&line, &test.hs_pubkey, event_handler).await?;
 
     assert_flipped(&author_id).await;
     assert!(event_line_stored(&line, &test.homeserver_id).await?);

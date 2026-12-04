@@ -2,23 +2,24 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use chrono::Utc;
-use nexus_common::db::{exec_single_row, queries, PubkyClientError};
+use nexus_common::db::{exec_single_row, queries};
 use nexus_common::models::event::EventLine;
 use nexus_common::models::homeserver::Homeserver;
 use nexus_common::models::user::{Epoch, UserDetails};
 use nexus_common::utils::test_utils::{default_ingestor_tests, random_pk, random_pubky_id};
 use nexus_common::WatcherConfig;
-use nexus_watcher::errors::EventProcessorError;
+use nexus_watcher::errors::{EventProcessorError, HsRequestError};
 use nexus_watcher::events::retry::{IndexKey, InitialBackoff, RetryScheduler, RetryStore};
-use nexus_watcher::events::{DefaultEventHandler, Event, EventHandler, ParseResult};
-use nexus_watcher::homeserver::HsErrorKind;
-use nexus_watcher::service::{HsEventProcessor, RunError, TEventProcessor};
-use pubky::Keypair;
+use nexus_watcher::events::{DefaultEventHandler, Event, Handler};
+use nexus_watcher::service::{HsEventProcessor, Run, RunError};
+use pubky::{Keypair, PublicKey};
 use pubky_social_specs::legacy_v0::traits::{HashId, TimestampId};
 use pubky_social_specs::legacy_v0::{
     blob_uri_builder, file_uri_builder, post_uri_builder, PubkyAppBlob, PubkyAppFile, PubkyAppUser,
 };
 use pubky_social_specs::PubkyId;
+use pubky_watcher::run::{EventLineOutcome, FromEventLine};
+use pubky_watcher::{EventHandler, HsErrorKind};
 use tokio::sync::watch;
 
 use crate::event_processor::utils::default_moderation_tests;
@@ -82,7 +83,7 @@ async fn create_user_hosted_on(user_id: &str, hs_id: Option<&str>) {
 /// calling `process_event_lines` directly with constructed event lines.
 fn build_processor(
     store: Arc<dyn RetryStore>,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Arc<HsEventProcessor> {
     build_processor_with_client(
@@ -97,7 +98,7 @@ fn build_processor(
 fn build_processor_with_client(
     client: MockHomeserverClient,
     store: Arc<dyn RetryStore>,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Arc<HsEventProcessor> {
     let retry_scheduler = Arc::new(RetryScheduler::new(
@@ -108,12 +109,15 @@ fn build_processor_with_client(
         },
     ));
     let hs_id = PubkyId::try_from(TEST_HS_ID).expect("Valid test Pubky ID");
+    let client = Arc::new(client);
 
     Arc::new(HsEventProcessor {
         homeserver: Homeserver::new(hs_id),
+        hs_pubkey: PublicKey::try_from_z32(TEST_HS_ID).expect("Valid test homeserver key"),
         limit: 100,
         event_handler,
-        client: Arc::new(client),
+        client: client.clone(),
+        resolver: client,
         shutdown_rx,
         retry_scheduler,
         hs_mapping_cache: Default::default(),
@@ -129,7 +133,7 @@ fn build_processor_with_client(
 async fn build_processor_at_cursor(
     cursor: u64,
     store: Arc<dyn RetryStore>,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<Arc<HsEventProcessor>> {
     build_processor_at_cursor_with_client(
@@ -147,11 +151,15 @@ async fn build_processor_at_cursor_with_client(
     cursor: u64,
     client: MockHomeserverClient,
     store: Arc<dyn RetryStore>,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<Arc<HsEventProcessor>> {
-    let hs_id = random_pubky_id();
-    let homeserver = Homeserver { id: hs_id, cursor };
+    let hs_pubkey = random_pk();
+    let homeserver = Homeserver {
+        id: PubkyId::from(hs_pubkey.clone()),
+        cursor,
+    };
+    let client = Arc::new(client);
     homeserver.put_to_index().await?;
 
     let retry_scheduler = Arc::new(RetryScheduler::new(
@@ -164,9 +172,11 @@ async fn build_processor_at_cursor_with_client(
 
     Ok(Arc::new(HsEventProcessor {
         homeserver,
+        hs_pubkey,
         limit: 100,
         event_handler,
-        client: Arc::new(client),
+        client: client.clone(),
+        resolver: client,
         shutdown_rx,
         retry_scheduler,
         hs_mapping_cache: Default::default(),
@@ -178,15 +188,17 @@ async fn build_processor_at_cursor_with_client(
 /// the queue the scheduler writes.
 fn processor_with_client(
     homeserver: Homeserver,
-    event_handler: Arc<dyn EventHandler>,
+    event_handler: Arc<Handler>,
     client: Arc<MockHomeserverClient>,
     store: Arc<dyn RetryStore>,
 ) -> Arc<HsEventProcessor> {
     Arc::new(HsEventProcessor {
+        hs_pubkey: homeserver.id.to_public_key().expect("a homeserver key"),
         homeserver,
         limit: 100,
         event_handler,
-        client,
+        client: client.clone(),
+        resolver: client,
         shutdown_rx: watch::channel(false).1,
         retry_scheduler: Arc::new(RetryScheduler::new(
             store,
@@ -1055,7 +1067,7 @@ async fn test_run_polls_and_fetches_through_the_client() -> Result<()> {
     );
     let files = tempfile::TempDir::new()?;
     let store = new_in_memory_store();
-    let event_handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+    let event_handler: Arc<Handler> = Arc::new(DefaultEventHandler::new(
         default_moderation_tests(),
         default_ingestor_tests(),
         client.clone(),
@@ -1063,8 +1075,9 @@ async fn test_run_polls_and_fetches_through_the_client() -> Result<()> {
         store.clone(),
     ));
 
+    let hs_pubkey = random_pk();
     let homeserver = Homeserver {
-        id: random_pubky_id(),
+        id: PubkyId::from(hs_pubkey.clone()),
         cursor: 0,
     };
     homeserver.put_to_index().await?;
@@ -1077,7 +1090,8 @@ async fn test_run_polls_and_fetches_through_the_client() -> Result<()> {
     let cursor = stored_cursor(&hs_id).await?;
     // Uncapped: the shared event log is append-only and unbounded.
     let (event_lines, _) = EventLine::get_from_index(None, usize::MAX).await?;
-    retrieve_and_handle_event_line(&format!("DEL {profile_uri}"), &hs_id, event_handler).await?;
+    retrieve_and_handle_event_line(&format!("DEL {profile_uri}"), &hs_pubkey, event_handler)
+        .await?;
 
     let stored_line = EventLine::new(&format!("PUT {profile_uri}"), &hs_id);
     assert!(
@@ -1100,7 +1114,7 @@ async fn test_run_polls_and_fetches_through_the_client() -> Result<()> {
 }
 
 /// The handler [`DefaultEventHandler::from_config`] builds resolves users' homeservers
-/// through its client: a file whose source user the client resolves to a blacklisted
+/// through its resolver: a file whose source user the client resolves to a blacklisted
 /// homeserver is refused, without any network.
 #[tokio_shared_rt::test(shared)]
 async fn test_handler_from_config_resolves_homeservers_through_its_client() -> Result<()> {
@@ -1129,15 +1143,13 @@ async fn test_handler_from_config_resolves_homeservers_through_its_client() -> R
     config.stack.net.external_hs_pk_blacklist = vec![blacklisted_hs.clone()];
     let files = tempfile::TempDir::new()?;
     config.stack.files_path = files.path().to_path_buf();
-    let handler = DefaultEventHandler::from_config(&config, client);
+    let handler = DefaultEventHandler::from_config(&config, client.clone(), client);
 
-    let ParseResult::Parsed(event) = Event::parse_event(&format!("PUT {file_uri}"))? else {
+    let EventLineOutcome::Parsed(event) = Event::from_event_line(&format!("PUT {file_uri}"))?
+    else {
         panic!("the file event should parse");
     };
-    let err = handler
-        .handle(&event, &random_pubky_id())
-        .await
-        .unwrap_err();
+    let err = handler.handle(&event, &random_pk()).await.unwrap_err();
 
     assert!(
         matches!(&err, EventProcessorError::HsBlacklisted { hs_id } if *hs_id == blacklisted_hs.to_string()),
@@ -1201,8 +1213,9 @@ async fn test_failed_poll_keeps_the_cursor() -> Result<()> {
     assert!(
         matches!(
             &err,
-            RunError::Internal(EventProcessorError::PubkyClientError(e))
-                if matches!(e.as_ref(), PubkyClientError::ServerError5xx { .. })
+            RunError::Internal(EventProcessorError::HsRequest(
+                HsRequestError::ServerError5xx { .. }
+            ))
         ),
         "{err:?}"
     );

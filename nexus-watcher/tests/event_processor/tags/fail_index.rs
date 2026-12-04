@@ -3,7 +3,7 @@ use crate::event_processor::utils::watcher::{
 };
 use anyhow::{anyhow, Result};
 use chrono::Utc;
-use nexus_watcher::service::TEventProcessorRunner;
+use nexus_watcher::service::Cycle;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::{
     post_uri_builder, traits::HashId, PubkyAppPost, PubkyAppTag, PubkyAppUser,
@@ -50,11 +50,11 @@ async fn test_homeserver_tag_cannot_add_while_index() -> Result<()> {
 
     test.put(&shadow_user_kp, &tag_path, &tag).await?;
 
-    // Full URI required by Event::parse_event
+    // Full URI required by Event::from_event_line
     let tag_event = format!("PUT pubky://{shadow_user_id}/pub/pubky.app/tags/{tag_id}");
 
     let event_handler = test.event_processor_runner.event_handler.clone();
-    let sync_fail = retrieve_and_handle_event_line(&tag_event, &test.homeserver_id, event_handler)
+    let sync_fail = retrieve_and_handle_event_line(&tag_event, &test.hs_pubkey, event_handler)
         .await
         .map_err(|e| error!("SYNC ERROR: {:?}", e))
         .is_err();
@@ -66,7 +66,7 @@ async fn test_homeserver_tag_cannot_add_while_index() -> Result<()> {
 
     // Sync all pending events so shadow_user is now in the graph
     test.event_processor_runner
-        .build(test.homeserver_id.as_ref())
+        .build_run(&test.event_processor_runner.primary_hs_pubkey)
         .await
         .map_err(|e| anyhow!(e))?
         .run()
@@ -97,7 +97,7 @@ async fn test_homeserver_tag_cannot_add_while_index() -> Result<()> {
     let tag_event = format!("PUT pubky://{shadow_user_id}/pub/pubky.app/tags/{post_tag_id}");
 
     let event_handler = test.event_processor_runner.event_handler.clone();
-    let sync_fail = retrieve_and_handle_event_line(&tag_event, &test.homeserver_id, event_handler)
+    let sync_fail = retrieve_and_handle_event_line(&tag_event, &test.hs_pubkey, event_handler)
         .await
         .map_err(|e| error!("SYNC ERROR: {:?}", e))
         .is_err();

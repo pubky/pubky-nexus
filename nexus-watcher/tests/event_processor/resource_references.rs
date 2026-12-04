@@ -90,7 +90,7 @@ async fn replies_embeds_and_collections_share_resources_and_replay_keys() -> Res
     PostDetails::remove_from_index_multiple_json(&[&[author.as_str(), id.as_str()]]).await?;
     retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{path}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         test.event_processor_runner.event_handler.clone(),
     )
     .await?;
@@ -135,7 +135,7 @@ async fn replies_embeds_and_collections_share_resources_and_replay_keys() -> Res
         test.put(&key, &version, &body).await?;
         let err = retrieve_and_handle_event_line(
             &format!("PUT pubky://{author}{version}"),
-            &test.homeserver_id,
+            &test.hs_pubkey,
             handler.clone(),
         )
         .await
@@ -375,7 +375,7 @@ async fn an_external_reply_parent_is_fixed_once_reconciled() -> Result<()> {
     .await?;
     let err = retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{version}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler.clone(),
     )
     .await
@@ -429,7 +429,7 @@ async fn an_external_reply_parent_is_fixed_once_reconciled() -> Result<()> {
     let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
     retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{path}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler.clone(),
     )
     .await?;
@@ -450,7 +450,7 @@ async fn an_external_reply_parent_is_fixed_once_reconciled() -> Result<()> {
     .await?;
     let err = retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{moved}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler.clone(),
     )
     .await
@@ -502,7 +502,7 @@ async fn a_new_reply_to_a_url_stays_out_of_the_root_lists_when_its_references_fa
     fail_references(ReferenceFault::BeforeStage, &author, true);
     let failed = retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{path}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler.clone(),
     )
     .await;
@@ -517,7 +517,7 @@ async fn a_new_reply_to_a_url_stays_out_of_the_root_lists_when_its_references_fa
 
     retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{path}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler.clone(),
     )
     .await?;
@@ -531,7 +531,7 @@ async fn a_new_reply_to_a_url_stays_out_of_the_root_lists_when_its_references_fa
         format!("DEL pubky://{author}{path}"),
         format!("DEL pubky://{author}{profile}"),
     ] {
-        retrieve_and_handle_event_line(&line, &test.homeserver_id, handler.clone()).await?;
+        retrieve_and_handle_event_line(&line, &test.hs_pubkey, handler.clone()).await?;
     }
     Ok(())
 }
@@ -555,11 +555,11 @@ async fn a_put_that_stops_after_its_references_is_finished_by_its_retry_or_its_d
     super::utils::watcher::rank_user(&author).await?;
     test = test.remove_event_processing().await;
     let handler = test.event_processor_runner.event_handler.clone();
-    let homeserver_id = test.homeserver_id.clone();
+    let hs_pubkey = test.hs_pubkey.clone();
     let handle = |line: String| {
         let handler = handler.clone();
-        let homeserver_id = homeserver_id.clone();
-        async move { retrieve_and_handle_event_line(&line, &homeserver_id, handler).await }
+        let hs_pubkey = hs_pubkey.clone();
+        async move { retrieve_and_handle_event_line(&line, &hs_pubkey, handler).await }
     };
     let target = format!("https://example.com/stopped-after-references/{author}");
     let mut posts = Vec::new();
@@ -574,7 +574,7 @@ async fn a_put_that_stops_after_its_references_is_finished_by_its_retry_or_its_d
         .await?;
         retrieve_and_handle_event_line(
             &format!("PUT pubky://{author}{path}"),
-            &test.homeserver_id,
+            &test.hs_pubkey,
             test.event_processor_runner.event_handler.clone(),
         )
         .await?;
@@ -711,7 +711,7 @@ async fn graph_commit_before_append_replays_put_and_a_delete_retry_replays_del()
     let handler = test.event_processor_runner.event_handler.clone();
     retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{version}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler.clone(),
     )
     .await?;
@@ -740,13 +740,13 @@ async fn graph_commit_before_append_replays_put_and_a_delete_retry_replays_del()
     // Its retry appends them again and deletes the post; a replay finds nothing to retract
     retrieve_and_handle_event_line(
         &format!("DEL pubky://{author}{version}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler.clone(),
     )
     .await?;
     retrieve_and_handle_event_line(
         &format!("DEL pubky://{author}{version}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler,
     )
     .await?;
@@ -852,7 +852,7 @@ async fn version_files_of_one_post_naming_the_same_targets_append_nothing() -> R
         for path in [&a, &b] {
             retrieve_and_handle_event_line(
                 &format!("PUT pubky://{author}{path}"),
-                &test.homeserver_id,
+                &test.hs_pubkey,
                 handler.clone(),
             )
             .await?;
@@ -935,7 +935,7 @@ async fn a_social_post_del_that_finds_no_post_is_acknowledged_and_not_stored() -
 
     // Never indexed
     let (_, since) = EventLine::get_from_index(None, usize::MAX).await?;
-    retrieve_and_handle_event_line(&del(&path), &test.homeserver_id, handler.clone()).await?;
+    retrieve_and_handle_event_line(&del(&path), &test.hs_pubkey, handler.clone()).await?;
     assert!(PostDetails::get_from_graph(&author, &id).await?.is_none());
     assert!(!stored_since(since).await?.contains(&del(&path)));
 
@@ -944,14 +944,14 @@ async fn a_social_post_del_that_finds_no_post_is_acknowledged_and_not_stored() -
         .await?;
     retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{path}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler.clone(),
     )
     .await?;
     let (_, since) = EventLine::get_from_index(None, usize::MAX).await?;
-    retrieve_and_handle_event_line(&del(&path), &test.homeserver_id, handler.clone()).await?;
+    retrieve_and_handle_event_line(&del(&path), &test.hs_pubkey, handler.clone()).await?;
     assert!(PostDetails::get_from_graph(&author, &id).await?.is_none());
-    retrieve_and_handle_event_line(&del(&edit), &test.homeserver_id, handler.clone()).await?;
+    retrieve_and_handle_event_line(&del(&edit), &test.hs_pubkey, handler.clone()).await?;
     let stored = stored_since(since).await?;
     assert!(stored.contains(&del(&path)), "the deleting DEL is stored");
     assert!(
@@ -961,7 +961,7 @@ async fn a_social_post_del_that_finds_no_post_is_acknowledged_and_not_stored() -
 
     retrieve_and_handle_event_line(
         &format!("DEL pubky://{author}{profile}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler,
     )
     .await?;
@@ -997,7 +997,7 @@ async fn put_after_an_interrupted_delete_publishes_its_references_again() -> Res
 
     retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{path}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         test.event_processor_runner.event_handler.clone(),
     )
     .await?;
@@ -1019,16 +1019,14 @@ async fn put_after_an_interrupted_delete_publishes_its_references_again() -> Res
     Ok(())
 }
 
-/// Handles `line`, read from `homeserver_id`, on its own task, as the live runners and the retry
+/// Handles `line`, read from `hs_pubkey`, on its own task, as the live runners and the retry
 /// processor do.
 fn spawn_event_line(
     line: String,
-    homeserver_id: pubky_social_specs::PubkyId,
-    handler: std::sync::Arc<dyn nexus_watcher::events::EventHandler>,
+    hs_pubkey: pubky::PublicKey,
+    handler: std::sync::Arc<nexus_watcher::events::Handler>,
 ) -> tokio::task::JoinHandle<Result<(), nexus_watcher::EventProcessorError>> {
-    tokio::spawn(
-        async move { retrieve_and_handle_event_line(&line, &homeserver_id, handler).await },
-    )
+    tokio::spawn(async move { retrieve_and_handle_event_line(&line, &hs_pubkey, handler).await })
 }
 
 /// Live events and retries of one post run in parallel. A PUT can read the outbox a lost append
@@ -1090,7 +1088,7 @@ async fn concurrent_delete_is_not_overtaken_by_an_outbox_append() -> Result<()> 
     let (reached, release) = pause_references(ReferencePause::Flush, &author);
     let put = spawn_event_line(
         format!("PUT pubky://{author}{newer}"),
-        test.homeserver_id.clone(),
+        test.hs_pubkey.clone(),
         handler.clone(),
     );
     // The PUT read the outbox, and has not appended it nor staged its own references.
@@ -1099,7 +1097,7 @@ async fn concurrent_delete_is_not_overtaken_by_an_outbox_append() -> Result<()> 
         .map_err(|_| anyhow::anyhow!("the PUT never reached the outbox append"))??;
     let mut del = spawn_event_line(
         format!("DEL pubky://{author}{newer}"),
-        test.homeserver_id.clone(),
+        test.hs_pubkey.clone(),
         handler,
     );
     // Unordered, the DEL runs to its end while the PUT is held.
@@ -1146,7 +1144,7 @@ async fn concurrent_delete_is_not_overtaken_by_an_outbox_append() -> Result<()> 
     test.del(&key, &profile).await?;
     retrieve_and_handle_event_line(
         &format!("DEL pubky://{author}{profile}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         test.event_processor_runner.event_handler.clone(),
     )
     .await?;
@@ -1191,7 +1189,7 @@ async fn older_version_does_not_replace_a_newer_versions_references() -> Result<
     let (reached, release) = pause_references(ReferencePause::Stage, &author);
     let old_put = spawn_event_line(
         format!("PUT pubky://{author}{older}"),
-        test.homeserver_id.clone(),
+        test.hs_pubkey.clone(),
         handler.clone(),
     );
     // The older version's post write is done, its references are not.
@@ -1200,7 +1198,7 @@ async fn older_version_does_not_replace_a_newer_versions_references() -> Result<
         .map_err(|_| anyhow::anyhow!("the older PUT never reached its references"))??;
     let mut new_put = spawn_event_line(
         format!("PUT pubky://{author}{newer}"),
-        test.homeserver_id.clone(),
+        test.hs_pubkey.clone(),
         handler,
     );
     // Unordered, the newer PUT runs to its end while the older one is held.
@@ -1282,7 +1280,7 @@ async fn newer_version_waits_for_the_post_lock_before_its_post_write() -> Result
     let (reached, release) = pause_references(ReferencePause::Stage, &author);
     let old_put = spawn_event_line(
         format!("PUT pubky://{author}{older}"),
-        test.homeserver_id.clone(),
+        test.hs_pubkey.clone(),
         handler.clone(),
     );
     tokio::time::timeout(Duration::from_secs(30), reached)
@@ -1291,7 +1289,7 @@ async fn newer_version_waits_for_the_post_lock_before_its_post_write() -> Result
     assert_eq!(content().await?, "older words");
     let mut new_put = spawn_event_line(
         format!("PUT pubky://{author}{newer}"),
-        test.homeserver_id.clone(),
+        test.hs_pubkey.clone(),
         handler,
     );
     let early = tokio::time::timeout(Duration::from_secs(3), &mut new_put).await;
@@ -1413,7 +1411,7 @@ async fn tombstones_keep_external_edges_and_retract_them_once() -> Result<()> {
     test.del(&key, &child).await?;
     retrieve_and_handle_event_line(
         &format!("DEL pubky://{author}{path}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         test.event_processor_runner.event_handler.clone(),
     )
     .await?;
@@ -1494,7 +1492,7 @@ async fn hard_delete_of_a_tombstoned_external_reply_leaves_author_replies() -> R
     test.del(&key, &child).await?;
     retrieve_and_handle_event_line(
         &format!("DEL pubky://{author}{path}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         test.event_processor_runner.event_handler.clone(),
     )
     .await?;
@@ -1627,7 +1625,7 @@ async fn tombstoned_reply_with_an_external_embed_keeps_its_hard_delete_gate() ->
     test.del(&key, &child).await?;
     retrieve_and_handle_event_line(
         &format!("DEL pubky://{author}{path}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         test.event_processor_runner.event_handler.clone(),
     )
     .await?;
@@ -1993,7 +1991,7 @@ async fn a_tombstone_is_off_every_count_and_a_put_brings_its_references_back() -
     test.del(&key, &path).await?;
     retrieve_and_handle_event_line(
         &format!("DEL pubky://{author}{collection}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         test.event_processor_runner.event_handler.clone(),
     )
     .await?;
@@ -2033,7 +2031,7 @@ async fn a_put_after_a_delete_that_stopped_after_its_append_puts_the_references_
     .await?;
     retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{path}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler.clone(),
     )
     .await?;
@@ -2042,7 +2040,7 @@ async fn a_put_after_a_delete_that_stopped_after_its_append_puts_the_references_
     fail_feed_dels_after_append(&author, true);
     let failed = retrieve_and_handle_event_line(
         &format!("DEL pubky://{author}{path}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler.clone(),
     )
     .await;
@@ -2051,7 +2049,7 @@ async fn a_put_after_a_delete_that_stopped_after_its_append_puts_the_references_
     assert!(PostDetails::get_from_graph(&author, &id).await?.is_some());
     retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{path}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler.clone(),
     )
     .await?;
@@ -2067,7 +2065,7 @@ async fn a_put_after_a_delete_that_stopped_after_its_append_puts_the_references_
         format!("DEL pubky://{author}{path}"),
         format!("DEL pubky://{author}{profile}"),
     ] {
-        retrieve_and_handle_event_line(&line, &test.homeserver_id, handler.clone()).await?;
+        retrieve_and_handle_event_line(&line, &test.hs_pubkey, handler.clone()).await?;
     }
     Ok(())
 }
@@ -2098,7 +2096,7 @@ async fn a_retried_edit_that_dropped_the_last_embed_reads_the_relationships_back
     .await?;
     retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{path}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler.clone(),
     )
     .await?;
@@ -2119,7 +2117,7 @@ async fn a_retried_edit_that_dropped_the_last_embed_reads_the_relationships_back
     fail_references(ReferenceFault::AfterSync, &author, true);
     let failed = retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{edit}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler.clone(),
     )
     .await;
@@ -2128,7 +2126,7 @@ async fn a_retried_edit_that_dropped_the_last_embed_reads_the_relationships_back
     assert_eq!(cached().await?.as_deref(), Some(embedded.as_str()), "stale");
     retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{edit}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler.clone(),
     )
     .await?;
@@ -2142,7 +2140,7 @@ async fn a_retried_edit_that_dropped_the_last_embed_reads_the_relationships_back
         format!("DEL pubky://{author}{edit}"),
         format!("DEL pubky://{author}{profile}"),
     ] {
-        retrieve_and_handle_event_line(&line, &test.homeserver_id, handler.clone()).await?;
+        retrieve_and_handle_event_line(&line, &test.hs_pubkey, handler.clone()).await?;
     }
     Ok(())
 }
@@ -2162,11 +2160,11 @@ async fn a_put_that_stops_between_the_root_list_writes_is_finished_by_its_retry(
     super::utils::watcher::rank_user(&author).await?;
     test = test.remove_event_processing().await;
     let handler = test.event_processor_runner.event_handler.clone();
-    let homeserver_id = test.homeserver_id.clone();
+    let hs_pubkey = test.hs_pubkey.clone();
     let handle = |line: String| {
         let handler = handler.clone();
-        let homeserver_id = homeserver_id.clone();
-        async move { retrieve_and_handle_event_line(&line, &homeserver_id, handler).await }
+        let hs_pubkey = hs_pubkey.clone();
+        async move { retrieve_and_handle_event_line(&line, &hs_pubkey, handler).await }
     };
     let id = generate_post_id();
     let path: ResourcePath = format!("/pub/social/v1/posts/{id}/{id}.json").parse()?;
@@ -2307,11 +2305,11 @@ async fn an_unreadable_outbox_blocks_no_put_delete_or_takedown_of_its_post() -> 
     assert_eq!(reference_counts(&rid).await?, (2, 0, 0));
     test = test.remove_event_processing().await;
     let handler = test.event_processor_runner.event_handler.clone();
-    let homeserver_id = test.homeserver_id.clone();
+    let hs_pubkey = test.hs_pubkey.clone();
     let handle = |line: String| {
         let handler = handler.clone();
-        let homeserver_id = homeserver_id.clone();
-        async move { retrieve_and_handle_event_line(&line, &homeserver_id, handler).await }
+        let hs_pubkey = hs_pubkey.clone();
+        async move { retrieve_and_handle_event_line(&line, &hs_pubkey, handler).await }
     };
 
     // A PUT (here a replay) clears it and keeps the post's references
@@ -2622,7 +2620,7 @@ async fn a_deleted_posts_view_names_no_relationships() -> Result<()> {
     for (case, id, path, ..) in deleted.iter().filter(|post| post.3 != Keeper::Mention) {
         retrieve_and_handle_event_line(
             &format!("DEL pubky://{author}{path}"),
-            &test.homeserver_id,
+            &test.hs_pubkey,
             test.event_processor_runner.event_handler.clone(),
         )
         .await?;
@@ -2702,7 +2700,7 @@ async fn a_put_between_a_half_done_delete_and_its_retry_runs_no_step_twice() -> 
     fail_references(ReferenceFault::BeforeDetailsDelete, &author, true);
     let stopped = retrieve_and_handle_event_line(
         &format!("DEL pubky://{author}{path}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler.clone(),
     )
     .await;
@@ -2723,7 +2721,7 @@ async fn a_put_between_a_half_done_delete_and_its_retry_runs_no_step_twice() -> 
     test.put(&author_kp, &path, &reply).await?;
     retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{path}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler.clone(),
     )
     .await?;
@@ -2734,7 +2732,7 @@ async fn a_put_between_a_half_done_delete_and_its_retry_runs_no_step_twice() -> 
     // The retry finishes the delete and runs none of those steps again
     retrieve_and_handle_event_line(
         &format!("DEL pubky://{author}{path}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler.clone(),
     )
     .await?;
@@ -2750,7 +2748,7 @@ async fn a_put_between_a_half_done_delete_and_its_retry_runs_no_step_twice() -> 
     test.del(&parent_kp, &root_path).await?;
     retrieve_and_handle_event_line(
         &format!("DEL pubky://{parent_author}{root_path}"),
-        &test.homeserver_id,
+        &test.hs_pubkey,
         handler.clone(),
     )
     .await?;
@@ -2758,7 +2756,7 @@ async fn a_put_between_a_half_done_delete_and_its_retry_runs_no_step_twice() -> 
         test.cleanup_user(kp).await?;
         retrieve_and_handle_event_line(
             &format!("DEL pubky://{user}/pub/pubky.app/profile.json"),
-            &test.homeserver_id,
+            &test.hs_pubkey,
             handler.clone(),
         )
         .await?;

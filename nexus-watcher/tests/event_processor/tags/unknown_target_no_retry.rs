@@ -52,7 +52,7 @@ async fn test_tag_unknown_target_is_not_retried() -> Result<()> {
 
     let tag_event = format!("PUT pubky://{user_id}/pub/pubky.app/tags/{tag_id}");
     let event_handler = test.event_processor_runner.event_handler.clone();
-    let err = retrieve_and_handle_event_line(&tag_event, &test.homeserver_id, event_handler)
+    let err = retrieve_and_handle_event_line(&tag_event, &test.hs_pubkey, event_handler)
         .await
         .expect_err("tag with an unknown target must be rejected");
 
@@ -106,7 +106,7 @@ async fn test_tag_on_follow_mute_or_tag_is_not_retried() -> Result<()> {
 
         let tag_event = format!("PUT pubky://{user_id}{tag_path}");
         let event_handler = test.event_processor_runner.event_handler.clone();
-        let err = retrieve_and_handle_event_line(&tag_event, &test.homeserver_id, event_handler)
+        let err = retrieve_and_handle_event_line(&tag_event, &test.hs_pubkey, event_handler)
             .await
             .expect_err("a tag on a social kind Nexus doesn't tag must be rejected");
 
@@ -168,10 +168,9 @@ async fn test_tag_del_of_a_resource_without_uri_is_not_retried() -> Result<()> {
     let (_, _, start) = ResourceChange::get_from_index(0, 0).await?;
     let tag_event = format!("DEL pubky://{user_id}{tag_path}");
     let event_handler = test.event_processor_runner.event_handler.clone();
-    let err =
-        retrieve_and_handle_event_line(&tag_event, &test.homeserver_id, event_handler.clone())
-            .await
-            .expect_err("a tag DEL of a Resource with no uri must fail");
+    let err = retrieve_and_handle_event_line(&tag_event, &test.hs_pubkey, event_handler.clone())
+        .await
+        .expect_err("a tag DEL of a Resource with no uri must fail");
 
     assert!(
         matches!(err, EventProcessorError::DataAnomaly(_)),
@@ -197,7 +196,7 @@ async fn test_tag_del_of_a_resource_without_uri_is_not_retried() -> Result<()> {
     // Cleanup: give the Resource its uri back so the DEL removes the edge and the Resource
     let (normalized, _) = normalize_uri(&target).expect("the target normalizes");
     exec_single_row(set_uri(Some(normalized))).await?;
-    retrieve_and_handle_event_line(&tag_event, &test.homeserver_id, event_handler).await?;
+    retrieve_and_handle_event_line(&tag_event, &test.hs_pubkey, event_handler).await?;
     assert!(!resource_exists_in_graph(&resource_id).await?);
     test.cleanup_user(&keypair).await?;
 
