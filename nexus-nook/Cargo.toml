@@ -1,0 +1,25 @@
+[package]
+name = "nexus-nook"
+version = "0.1.0"
+edition = "2021"
+description = "Nook: an indexer with no database that writes each user's index into their own homeserver"
+homepage = "https://github.com/pubky/pubky-nexus"
+repository = "https://github.com/pubky/pubky-nexus"
+license = "MIT"
+
+# No Neo4j, Redis or nexus-common here: the Nook keeps no database (docs/nook.md).
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+pubky = { workspace = true }
+pubky-common = "0.18.0"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+toml = "1.0.7"
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+pubky-testnet = { workspace = true }
+tokio-shared-rt = { workspace = true }

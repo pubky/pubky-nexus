@@ -6,6 +6,7 @@ members = [
     "nexus-common",
     "nexus-watcher",
     "nexusd",
+    "nexus-nook",
     "examples",
 ]
 
@@ -43,3 +44,15 @@ tracing-test = "0.2"
 url = "2"
 utoipa = "5.5.0"
 futures = "0.3"
+
+# The Nook needs the homeserver inbox, which only pubky-homeserver#890 has. Until it is released, the SDK
+# and its test crates come from the `nook-hs` branch (made from #890), pinned to one commit. Same 0.18.0
+# version as crates.io, so the rest of the workspace builds against it unchanged. See docs/nook.md.
+[patch.crates-io]
+pubky = { git = "https://github.com/pubky/pubky-homeserver", rev = "f5ed6cb2f8bd0a6b61941eaecba3d886d58acb9d" }
+pubky-common = { git = "https://github.com/pubky/pubky-homeserver", rev = "f5ed6cb2f8bd0a6b61941eaecba3d886d58acb9d" }
+pubky-homeserver = { git = "https://github.com/pubky/pubky-homeserver", rev = "f5ed6cb2f8bd0a6b61941eaecba3d886d58acb9d" }
+pubky-testnet = { git = "https://github.com/pubky/pubky-homeserver", rev = "f5ed6cb2f8bd0a6b61941eaecba3d886d58acb9d" }
+pubky_test_utils = { git = "https://github.com/pubky/pubky-homeserver", rev = "f5ed6cb2f8bd0a6b61941eaecba3d886d58acb9d" }
+pubky_test_utils_drop_db_helper = { git = "https://github.com/pubky/pubky-homeserver", rev = "f5ed6cb2f8bd0a6b61941eaecba3d886d58acb9d" }
+pubky_test_utils_macro = { git = "https://github.com/pubky/pubky-homeserver", rev = "f5ed6cb2f8bd0a6b61941eaecba3d886d58acb9d" }

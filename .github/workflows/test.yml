@@ -101,6 +101,10 @@ jobs:
       - name: Run WATCHER integration tests
         run: cargo nextest run -p nexus-watcher --no-fail-fast
 
+      # No Neo4j or Redis: the Nook's startup test runs a testnet homeserver on the same Postgres
+      - name: Run NOOK tests
+        run: cargo nextest run -p nexus-nook --no-fail-fast
+
       # Runs last: the trust recompute writes a `trust` property across all
       # :User nodes, so keep it after the suites that assert on graph state.
       # Requires the GDS plugin in the neo4j image (pre-built above).
