@@ -1,0 +1,32 @@
+[package]
+name = "nexus-hs-reader"
+version = "0.1.0"
+edition = "2021"
+description = "Reads users' events from Pubky homeservers with no database, for the Nexus watcher and the Nook"
+homepage = "https://github.com/pubky/pubky-nexus"
+repository = "https://github.com/pubky/pubky-nexus"
+license = "MIT"
+
+# No Neo4j, Redis or nexus-common here: the Nook keeps no database (docs/nook.md).
+[dependencies]
+async-trait = { workspace = true }
+bytes = "1"
+futures = { workspace = true }
+hex = { workspace = true }
+opentelemetry = { workspace = true }
+pubky = { workspace = true }
+pubky-social-specs = { workspace = true }
+reqwest = { version = "0.13", default-features = false, features = ["stream"] }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+http = "1"
+pubky-testnet = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tokio-shared-rt = { workspace = true }
+tracing-test = { workspace = true }

@@ -24,10 +24,9 @@ pub const DEFAULT_HS_RESOLVER_INTERVAL_MS: u64 = 10_000;
 pub const DEFAULT_HS_RESOLVER_TTL: u64 = 3_600_000;
 /// Default for [WatcherConfig::retry_processor_interval_ms]
 pub const DEFAULT_RETRY_PROCESSOR_INTERVAL_MS: u64 = 10_000;
-/// Default for [WatcherConfig::initial_backoff_secs]
-pub const DEFAULT_INITIAL_BACKOFF_SECS: u64 = 60;
-/// Default for [WatcherConfig::max_backoff_secs]
-pub const DEFAULT_MAX_BACKOFF_SECS: u64 = 3_600;
+/// Defaults for [WatcherConfig::initial_backoff_secs] and [WatcherConfig::max_backoff_secs], shared
+/// with the Nook through `nexus-hs-reader`.
+pub use nexus_hs_reader::{DEFAULT_INITIAL_BACKOFF_SECS, DEFAULT_MAX_BACKOFF_SECS};
 
 /// Extra-safety check: Upper bound for [WatcherConfig::events_limit]
 pub const MAX_EVENTS_LIMIT: u16 = 1_000;
@@ -269,4 +268,20 @@ fn default_retry_processor_interval_ms() -> u64 {
 
 fn default_max_file_size() -> u64 {
     DEFAULT_MAX_FILE_SIZE
+}
+
+impl nexus_hs_reader::BackoffConfig for WatcherConfig {
+    fn initial_backoff_secs(&self) -> u64 {
+        self.initial_backoff_secs
+    }
+
+    fn max_backoff_secs(&self) -> u64 {
+        self.max_backoff_secs
+    }
+}
+
+impl nexus_hs_reader::homeserver::ClientConfig for WatcherConfig {
+    fn max_file_size(&self) -> u64 {
+        self.max_file_size
+    }
 }

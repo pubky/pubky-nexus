@@ -50,7 +50,7 @@ impl UserResumePoints {
 
 #[cfg(test)]
 mod tests {
-    use nexus_common::utils::test_utils::random_pk;
+    use crate::test_utils::random_pk;
 
     use super::*;
 

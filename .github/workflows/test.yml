@@ -101,6 +101,10 @@ jobs:
       - name: Run WATCHER integration tests
         run: cargo nextest run -p nexus-watcher --no-fail-fast
 
+      # No Neo4j or Redis: the grouped-read test runs a testnet homeserver on the same Postgres
+      - name: Run HS READER tests
+        run: cargo nextest run -p nexus-hs-reader --no-fail-fast
+
       # No Neo4j or Redis: the Nook's startup test runs a testnet homeserver on the same Postgres
       - name: Run NOOK tests
         run: cargo nextest run -p nexus-nook --no-fail-fast

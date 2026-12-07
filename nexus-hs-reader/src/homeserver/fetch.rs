@@ -6,7 +6,7 @@ use super::HsErrorKind;
 pub(crate) const MAX_ERROR_BODY: usize = 4 * 1024;
 
 /// Max bytes for a JSON resource descriptor (user, post, tag, file meta, etc).
-pub(crate) const MAX_RESOURCE_SIZE: usize = 2 * 1024 * 1024;
+pub const MAX_RESOURCE_SIZE: usize = 2 * 1024 * 1024;
 
 /// Max bytes for a homeserver `/events` response body.
 /// Worst case: 1 000 events × 4 160 bytes/line ≈ 4 MiB; 5 MiB gives headroom.
