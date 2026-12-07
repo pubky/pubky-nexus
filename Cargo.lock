@@ -4163,7 +4163,8 @@ dependencies = [
 [[package]]
 name = "pubky-social-specs"
 version = "1.0.0"
-source = "git+https://github.com/pubky/pubky-social-specs?rev=36f1073a4e5a7ab09fe8e75983730d5ae36bee3b#36f1073a4e5a7ab09fe8e75983730d5ae36bee3b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "80ae38a39952adb021b745037c7f4ac908c3aada67fdb56742648318e0685ecf"
 dependencies = [
  "base32",
  "base64 0.22.1",
