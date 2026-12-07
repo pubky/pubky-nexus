@@ -22,7 +22,7 @@ pub struct Loaded {
 }
 
 /// Every user's index, and who is in whose circle.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct IndexStore {
     hops: u64,
     users: HashMap<String, Loaded>,
@@ -30,12 +30,25 @@ pub struct IndexStore {
     reverse: HashMap<String, BTreeSet<String>>,
 }
 
+impl Default for IndexStore {
+    /// Circles of [`DEFAULT_HOPS`].
+    fn default() -> Self {
+        Self::new(DEFAULT_HOPS)
+    }
+}
+
 impl IndexStore {
     pub fn new(hops: u64) -> Self {
         Self {
             hops,
-            ..Self::default()
+            users: HashMap::new(),
+            reverse: HashMap::new(),
         }
+    }
+
+    /// How many hops circles reach.
+    pub fn hops(&self) -> u64 {
+        self.hops
     }
 
     /// Holds `index` for its seed, replacing what was held, and works its circle out again.

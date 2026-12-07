@@ -512,3 +512,78 @@ async fn keeps_the_reverse_map_in_step_with_every_circle() {
     assert!(users_of(&store, &carol).is_empty());
     assert_eq!(store.people().collect::<Vec<_>>(), [alice.as_str()]);
 }
+
+/// A file that contradicts an event a later file superseded is still refused whole: files are checked against every
+/// run applied before them, not only each path's winner.
+#[tokio::test]
+async fn refuses_a_file_contradicting_an_event_a_later_file_superseded() {
+    let (seed, hs, b, c) = (key(), key(), key(), key());
+    let files = MemoryFiles::default();
+    let at = |cursor: u64, hash: &str| Entry::Record {
+        path: format!("{FOLLOWS_PREFIX}{b}.json"),
+        cursor: Cursor(cursor),
+        hash: Some(hash.into()),
+    };
+    put(
+        &files,
+        &hot(),
+        &file(
+            &seed,
+            hot_part(4, &[0]),
+            "app",
+            vec![graph(&seed, &hs, 0, 10, vec![at(3, "h1")])],
+        ),
+    );
+    // The pack writes the path again at 8, which wins over hot's entry at 3.
+    put(
+        &files,
+        &full_path(&pack_path(&folder(), 4, 0)),
+        &file(
+            &seed,
+            Part::Pack {
+                shards: 4,
+                bucket: 0,
+            },
+            "app",
+            vec![graph(&seed, &hs, 0, 10, vec![at(8, "h8")])],
+        ),
+    );
+    // The delta disagrees with hot about the event at 3, and brings another scope with it.
+    put(
+        &files,
+        &delta("liar"),
+        &file(
+            &seed,
+            delta_part(),
+            "liar",
+            vec![
+                graph(&seed, &hs, 0, 10, vec![at(3, "h2")]),
+                graph(&b, &hs, 0, 5, vec![follow(&c, 4)]),
+            ],
+        ),
+    );
+
+    let (index, report) = UserIndex::load(&files, &seed).await;
+    assert_eq!(
+        report.applied,
+        [hot(), full_path(&pack_path(&folder(), 4, 0))]
+    );
+    assert_eq!(report.refused.len(), 1, "{report:?}");
+    assert_eq!(report.refused[0].0, delta("liar"));
+    assert!(
+        index.follows_of(&b).is_empty(),
+        "the refused delta's other run stays out"
+    );
+    assert_eq!(index.follows_of(&seed), [b.as_str()]);
+    // Once loaded, each scope is compacted to one run per contiguous range.
+    assert_eq!(index.scopes.values().map(Vec::len).collect::<Vec<_>>(), [1]);
+}
+
+#[test]
+fn a_default_store_reaches_two_hops() {
+    assert_eq!(
+        IndexStore::default().hops(),
+        nexus_nook::store::DEFAULT_HOPS
+    );
+    assert_eq!(IndexStore::default().hops(), IndexStore::new(2).hops());
+}

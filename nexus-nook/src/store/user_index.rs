@@ -136,11 +136,23 @@ impl UserIndex {
                 report.pending.push(deltas);
             }
         }
+        index.compact();
         debug!(seed, ?report, "Saved index loaded");
         (index, report)
     }
 
-    /// Merges a file's runs into the index, or refuses the whole file if any scope's runs would contradict.
+    /// Compacts each scope's runs, once every file is applied, to one run per contiguous range.
+    fn compact(&mut self) {
+        for runs in self.scopes.values_mut() {
+            // Every scope's runs merged when their files were applied, so compacting them cannot fail.
+            if let Ok(compacted) = compact_runs(runs) {
+                *runs = compacted;
+            }
+        }
+    }
+
+    /// Adds a file's runs to the index, or refuses the whole file if any scope's runs would contradict any run
+    /// applied before it. Runs stay as the files had them until [`UserIndex::compact`].
     fn apply(&mut self, path: String, file: IndexFile, report: &mut LoadReport) {
         let mut incoming: BTreeMap<ScopeKey, Vec<Run>> = BTreeMap::new();
         for run in file.runs {
@@ -150,8 +162,10 @@ impl UserIndex {
         for (key, runs) in incoming {
             let mut all = self.scopes.get(&key).cloned().unwrap_or_default();
             all.extend(runs);
-            match compact_runs(&all) {
-                Ok(runs) => merged.push((key, runs)),
+            // Checked against every run applied so far, not their compaction: compacting keeps only each path's
+            // winner, and a later file could then contradict an event a newer entry superseded.
+            match merge_runs(&all) {
+                Ok(_) => merged.push((key, all)),
                 Err(error) => {
                     report.refused.push((path, error.to_string()));
                     return;
