@@ -52,7 +52,9 @@ pub enum PubkyClientError {
 impl From<pubky::Error> for PubkyClientError {
     fn from(err: pubky::Error) -> Self {
         match err {
-            pubky::Error::Request(RequestError::Server { status, message }) => match status {
+            pubky::Error::Request(RequestError::Server {
+                status, message, ..
+            }) => match status {
                 StatusCode::NOT_FOUND => Self::NotFound404 { message },
                 StatusCode::TOO_MANY_REQUESTS => Self::TooManyRequests429 { message },
                 s if s.is_server_error() => Self::ServerError5xx { message },
@@ -70,6 +72,10 @@ impl From<pubky::Error> for PubkyClientError {
             pubky::Error::Request(
                 RequestError::Validation { message } | RequestError::DecodeJson { message },
             ) => Self::RequestFailed { message },
+            // Raised only past a client-side byte limit, and Nexus sets none.
+            pubky::Error::Request(e @ RequestError::Oversized { .. }) => Self::RequestFailed {
+                message: e.to_string(),
+            },
 
             pubky::Error::Pkarr(e) => e.into(),
             pubky::Error::Authentication(e) => e.into(),
