@@ -2310,6 +2310,12 @@ mod tests {
     use TelemetryValue::{Int, Str};
 
     fn build_query(source: StreamSource) -> Query {
+        build_query_with(source, true)
+    }
+
+    /// `own_posts` picks the shape: `true` for the reach feeds, `false` for
+    /// the reach-filtered tag search.
+    fn build_query_with(source: StreamSource, own_posts: bool) -> Query {
         post_stream(
             source,
             StreamSorting::Timeline,
@@ -2321,7 +2327,7 @@ mod tests {
             },
             None,
             None,
-            true,
+            own_posts,
         )
         .unwrap()
     }
@@ -2409,10 +2415,6 @@ mod tests {
             "ORDER BY total_engagement DESC",
         ];
         assert_in_order(&cypher, &clauses);
-    }
-
-    fn build(source: StreamSource) -> String {
-        build_query(source).to_cypher_populated()
     }
 
     #[test]
@@ -2560,11 +2562,15 @@ mod tests {
     /// A CALL subquery runs once per incoming row (the planner cannot hoist it)
     /// and a variable-length traversal yields one row per path, so either one
     /// placed after the posts MATCH multiplies into posts-times-reach work.
+    ///
+    /// Both shapes are checked: the reach feeds (`own_posts`), where
+    /// `collect(DISTINCT ..)` already dedupes, and the tag search, where
+    /// `WITH DISTINCT author` is the only thing collapsing per-path rows.
     #[test]
     fn wot_sources_bind_authors_before_posts() {
         let observer = || "obs".to_string();
         let tags = || vec!["bitcoin".to_string()];
-        for source in [
+        for (source, own_posts) in [
             StreamSource::Wot {
                 observer_id: observer(),
                 depth: WotDepth::default(),
@@ -2579,8 +2585,11 @@ mod tests {
                 trust: DomainTrust::Network(WotDepth::default()),
                 domain_tags: tags(),
             },
-        ] {
-            let cypher = build(source);
+        ]
+        .into_iter()
+        .flat_map(|source| [(source.clone(), true), (source, false)])
+        {
+            let cypher = build_query_with(source, own_posts).to_cypher_populated();
             let dedup = cypher
                 .find("WITH DISTINCT author")
                 .expect("wot sources dedupe authors");

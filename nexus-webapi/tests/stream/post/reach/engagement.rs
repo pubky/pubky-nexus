@@ -203,8 +203,9 @@ async fn test_stream_posts_by_engagement_reach_followers_with_tag_start_skip_and
         None,
         Some(1),
         Some(1),
-        // 00000039YD9CY, 00000039YD9CE and 00000039YD9C0 tie at engagement 2;
-        // the `p.id` tiebreaker (descending) puts 00000039YD9CY first.
+        // Under the start cursor 00000039YD9DA, 00000039YD9CY, 00000039YD9CE and
+        // 00000039YD9C0 all tie at engagement 2; the `p.id` tiebreaker (descending)
+        // orders them that way, and skip=1 drops 00000039YD9DA.
         &["00000039YD9CY"],
     )
     .await

@@ -4,7 +4,7 @@ use crate::{
         utils::{ids_in, verify_post_list},
         AMSTERDAM, BOGOTA, ROOT_PATH, TAG_LABEL_2,
     },
-    utils::get_request,
+    utils::{get_request, search_reach::STRANGER},
 };
 use anyhow::Result;
 
@@ -36,6 +36,30 @@ async fn test_stream_posts_following_includes_observer_in_matching_window() -> R
         );
     }
 
+    Ok(())
+}
+
+/// Redis path with an empty reach: reach_stranger (search-reach.cypher)
+/// follows nobody and has no followers, yet each reach feed still carries
+/// their own posts.
+#[tokio_shared_rt::test(shared)]
+async fn test_stream_posts_empty_reach_still_returns_own_posts() -> Result<()> {
+    for source in ["following", "followers", "friends"] {
+        let path = format!(
+            "{ROOT_PATH}?observer_id={STRANGER}&source={source}&viewer_id={STRANGER}&limit=10"
+        );
+        let body = get_request(&path).await?;
+        assert_eq!(
+            ids_in(&body),
+            [
+                "SRCHPOSTSTR04",
+                "SRCHPOSTSTR03",
+                "SRCHPOSTSTR02",
+                "SRCHPOSTSTR01"
+            ],
+            "source={source}"
+        );
+    }
     Ok(())
 }
 
