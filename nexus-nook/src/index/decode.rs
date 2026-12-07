@@ -15,6 +15,9 @@ use super::{
 /// The most JSON one file may expand to, so a small gzip cannot fill memory. The app keeps a whole folder within 200
 /// MB, and pointers-only folders within 8 MB.
 const MAX_JSON_BYTES: u64 = 256 * 1024 * 1024;
+/// The most bytes the entries' full paths may add up to. Each run's prefix is copied into every entry's path, so
+/// a small file with a long prefix could otherwise expand far past [`MAX_JSON_BYTES`].
+const MAX_PATH_BYTES: usize = MAX_JSON_BYTES as usize;
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 const RECORD: f64 = 0.0;
 const TOMBSTONE: f64 = 1.0;
@@ -242,6 +245,7 @@ fn homeservers(value: &Value, keys: &Keys) -> Result<Vec<HomeserverRow>> {
 
 fn runs(value: &Value, keys: &Keys) -> Result<Vec<Run>> {
     let mut runs = Vec::new();
+    let mut path_bytes = 0;
     for (i, value) in array(value, "runs")?.iter().enumerate() {
         let what = format!("run {i}");
         let fields = tuple(value, &[7], &what)?;
@@ -256,7 +260,12 @@ fn runs(value: &Value, keys: &Keys) -> Result<Vec<Run>> {
             .iter()
             .enumerate()
         {
-            entries.push(entry(item, prefix, &format!("{what} entry {j}"))?);
+            entries.push(entry(
+                item,
+                prefix,
+                &mut path_bytes,
+                &format!("{what} entry {j}"),
+            )?);
         }
         let run = Run {
             author,
@@ -277,9 +286,17 @@ fn runs(value: &Value, keys: &Keys) -> Result<Vec<Run>> {
 
 /// `[path, cursor, 1]` a tombstone; `[path, cursor, 0]`, `[path, cursor, 0, hash]` or `[path, cursor, 0, hash | null,
 /// data]` a record, whose data is dropped.
-fn entry(value: &Value, prefix: &str, at: &str) -> Result<Entry> {
+/// `path_bytes` counts the full paths so far, refused past [`MAX_PATH_BYTES`] before the path is built.
+fn entry(value: &Value, prefix: &str, path_bytes: &mut usize, at: &str) -> Result<Entry> {
     let fields = tuple(value, &[3, 4, 5], at)?;
-    let path = format!("{prefix}{}", string(&fields[0], &format!("{at} path"))?);
+    let suffix = string(&fields[0], &format!("{at} path"))?;
+    *path_bytes += prefix.len() + suffix.len();
+    if *path_bytes > MAX_PATH_BYTES {
+        return fail(format!(
+            "the entries' paths add up to more than {MAX_PATH_BYTES} bytes"
+        ));
+    }
+    let path = format!("{prefix}{suffix}");
     let cursor = cursor(&fields[1], &format!("{at} cursor"))?;
     if is_number(&fields[2], TOMBSTONE) && fields.len() == 3 {
         return Ok(Entry::Tombstone { path, cursor });

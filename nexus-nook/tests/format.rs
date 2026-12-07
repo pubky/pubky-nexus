@@ -331,3 +331,27 @@ fn refuses_to_write_a_file_it_could_not_read() {
     file.window_days = f64::NAN;
     assert!(encode(&file).is_err());
 }
+
+/// A run's prefix is copied into every entry's path: a small file whose full paths add up past the limit is refused
+/// before they are built.
+#[test]
+fn refuses_a_file_whose_full_paths_add_up_past_the_limit() {
+    let prefix = "p".repeat(1 << 20);
+    let entries: Vec<Value> = (1..=300)
+        .map(|i| json!([format!("{i:04}"), i.to_string(), 0]))
+        .collect();
+    let mut value = fixed();
+    value[10][0] = json!([0, 1, "graph", "0", "1000", prefix, entries]);
+    let bytes = gzip_json(&value);
+    assert!(bytes.len() < 1 << 20, "{} bytes", bytes.len());
+
+    let result = decode(&bytes);
+    assert!(
+        matches!(&result, Err(IndexFileError::Malformed(m)) if m.contains("paths add up")),
+        "{result:?}"
+    );
+
+    // The same run with fewer entries stays under the limit and reads.
+    value[10][0][6] = json!(entries[..10]);
+    assert!(decode(&gzip_json(&value)).is_ok());
+}

@@ -113,14 +113,14 @@ fn assert_one_scope(runs: &[Run]) -> Result<()> {
     Ok(())
 }
 
-/// Entries at the same path and cursor are the same event, so they must agree.
+/// Entries at the same path and cursor are the same event, so they must agree. Each copy is compared with a copy
+/// that has a hash once one is seen, so copies with two different hashes are refused whatever the order of the runs.
+/// (pubky-app's `merge.ts` compares with the first copy only, which lets a copy without a hash first hide them.)
 fn assert_consistent_events(runs: &[Run]) -> Result<()> {
     let mut seen: HashMap<(Cursor, &str), &Entry> = HashMap::new();
     for entry in runs.iter().flat_map(|run| &run.entries) {
-        match seen.get(&(entry.cursor(), entry.path())) {
-            None => {
-                seen.insert((entry.cursor(), entry.path()), entry);
-            }
+        let key = (entry.cursor(), entry.path());
+        match seen.get(&key) {
             Some(other) if !same_event(other, entry) => {
                 return Err(InvalidIndexInput(format!(
                     "runs disagree about {} at cursor {}",
@@ -128,10 +128,17 @@ fn assert_consistent_events(runs: &[Run]) -> Result<()> {
                     entry.cursor()
                 )));
             }
-            Some(_) => {}
+            Some(other) if has_hash(other) || !has_hash(entry) => {}
+            _ => {
+                seen.insert(key, entry);
+            }
         }
     }
     Ok(())
+}
+
+fn has_hash(entry: &Entry) -> bool {
+    matches!(entry, Entry::Record { hash: Some(_), .. })
 }
 
 /// Merges runs of one scope, in any order: per path the entry with the highest cursor wins. Only winners inside the
@@ -382,6 +389,29 @@ mod tests {
         assert!(
             merge_runs(&[run_of(4, 10, vec![rec("a", 5)]), run_of(4, 10, vec![other])]).is_err()
         );
+    }
+
+    #[test]
+    fn refuses_two_hashes_of_one_event_behind_a_copy_without_one_in_every_order() {
+        let copy = |hash: Option<&str>| {
+            run_of(
+                4,
+                10,
+                vec![Entry::Record {
+                    path: "a".into(),
+                    cursor: Cursor(5),
+                    hash: hash.map(Into::into),
+                }],
+            )
+        };
+        let runs = [copy(None), copy(Some("h1")), copy(Some("h2"))];
+        for order in permutations(&runs) {
+            assert!(merge_runs(&order).is_err());
+        }
+        let agreeing = [copy(None), copy(Some("h1")), copy(Some("h1"))];
+        for order in permutations(&agreeing) {
+            assert!(merge_runs(&order).is_ok());
+        }
     }
 
     #[test]
