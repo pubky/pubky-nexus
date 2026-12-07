@@ -74,9 +74,11 @@ The Nook writes Chris's version 6 format, unchanged, specified in pubky-app's `d
 
 ## What it takes from Nexus
 
-- `HomeserverClient` and `HsStreamEvent` for `/events-stream`. The key-based loop around them keeps cursors in Redis and
-  finds homeservers in the graph, so the Nook has its own loop.
-- The user and homeserver backoff logic.
+- The key-based reader in `nexus-hs-reader`, a crate with no database that the watcher reads through too:
+  `HomeserverClient` and `HsStreamEvent` for `/events-stream`, a grouped read of up to 50 users per request, the
+  key-based loop, and the user and homeserver backoffs. The loop's three lookups (who a homeserver serves, where each
+  user resumes, whether a user is still read there) are traits: the watcher answers them from Neo4j and Redis, the Nook
+  from its users' index files.
 - `pubky-social-specs`, to tell a follow, reply, mention or tag from its path.
 - The `[stack.net]` config and testnet wiring.
 

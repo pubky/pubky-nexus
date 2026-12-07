@@ -11,6 +11,7 @@ license = "MIT"
 test-utils = []
 
 [dependencies]
+nexus-hs-reader = { path = "../nexus-hs-reader" }
 async-trait = { workspace = true }
 blake3 = { workspace = true }
 hex = { workspace = true }

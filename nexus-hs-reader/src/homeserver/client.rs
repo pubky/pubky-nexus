@@ -3,9 +3,6 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use futures::{FutureExt, Stream, StreamExt};
-use nexus_common::db::PubkyClientResult;
-use nexus_common::models::user::{pkdns_record_of, PkdnsHomeserverResolver, PkdnsRecord};
-use nexus_common::WatcherConfig;
 use opentelemetry::metrics::Counter;
 use opentelemetry::{global, KeyValue};
 use pubky::{EventCursor, Method, Pubky, PubkyResource, PublicKey};
@@ -17,8 +14,9 @@ use super::fetch::{
     fetch_capped, read_stream_capped, MAX_ERROR_BODY, MAX_EVENTS_BODY, MAX_RESOURCE_SIZE,
 };
 use super::{HsError, HsErrorKind, HsOp};
-use crate::events::EventType;
-use crate::METER_NAME;
+use crate::client_error::PubkyClientResult;
+use crate::pkdns::{pkdns_record_of, PkdnsHomeserverResolver, PkdnsRecord};
+use crate::{EventType, METER_NAME};
 
 /// Waits between the retries of a rate-limited `/events-stream` request.
 const USER_EVENTS_429_BACKOFF_SECS: [u64; 3] = [1, 2, 3];
@@ -98,6 +96,23 @@ pub trait HomeserverClient: PkdnsHomeserverResolver + Send + Sync + 'static {
         limit: u16,
     ) -> Result<Vec<HsStreamEvent>, HsError>;
 
+    /// The events of up to [`MAX_GROUPED_USERS`] users on `hs`, each from their own cursor, in one
+    /// `/events-stream?user=<pk>:<cursor>&...` request, not live. `limit` caps the events of the
+    /// whole request, not of each user, and they come in cursor order across the users, so each
+    /// user's events are complete up to the last cursor returned. A user `hs` does not know fails
+    /// the whole request with a 404, so then each user is read alone, with their own result. A
+    /// rate-limited request is retried.
+    ///
+    /// By default each user is read alone with [`HomeserverClient::user_events`].
+    async fn user_events_grouped(
+        &self,
+        hs: &PubkyId,
+        users: &[(PublicKey, u64)],
+        limit: u16,
+    ) -> Result<GroupedEvents, HsError> {
+        Ok(each_alone(self, hs, users, limit).await)
+    }
+
     /// The JSON resource at `resource`, capped at [`MAX_RESOURCE_SIZE`], read from `hs`, the
     /// homeserver whose stream delivered its event.
     async fn get_resource(
@@ -115,6 +130,46 @@ pub trait HomeserverClient: PkdnsHomeserverResolver + Send + Sync + 'static {
     ) -> Result<Vec<u8>, HsError>;
 }
 
+/// The most users one `/events-stream` request names, the homeserver's and the SDK's limit.
+pub const MAX_GROUPED_USERS: usize = 50;
+
+/// One user's part of a grouped read: their events, or why they could not be read alone.
+pub type UserRead = (PublicKey, Result<Vec<HsStreamEvent>, HsError>);
+
+/// What [`HomeserverClient::user_events_grouped`] read.
+#[derive(Debug)]
+pub struct GroupedEvents {
+    /// Per user asked, in the order asked.
+    pub users: Vec<UserRead>,
+    /// Whether a read returned all `limit` allowed, so more events may be waiting.
+    pub full: bool,
+}
+
+/// Reads each of `users` alone, each with their own result.
+async fn each_alone<C: HomeserverClient + ?Sized>(
+    client: &C,
+    hs: &PubkyId,
+    users: &[(PublicKey, u64)],
+    limit: u16,
+) -> GroupedEvents {
+    let mut read = Vec::with_capacity(users.len());
+    let mut full = false;
+    for (user, cursor) in users {
+        let events = client.user_events(hs, user, *cursor, limit).await;
+        full |= events
+            .as_ref()
+            .is_ok_and(|events| events.len() == usize::from(limit));
+        read.push((user.clone(), events));
+    }
+    GroupedEvents { users: read, full }
+}
+
+/// Where a [`PubkyHomeserverClient`] takes its limits from: the watcher's config, or the Nook's.
+pub trait ClientConfig {
+    /// The largest blob [`HomeserverClient::get_blob`] reads, in bytes.
+    fn max_file_size(&self) -> u64;
+}
+
 /// [`HomeserverClient`] over the Pubky SDK.
 pub struct PubkyHomeserverClient {
     pubky: Arc<Pubky>,
@@ -130,8 +185,8 @@ impl PubkyHomeserverClient {
     }
 
     /// Builds a client over `pubky`, with the file size limit of `config`.
-    pub fn from_config(pubky: Arc<Pubky>, config: &WatcherConfig) -> Self {
-        Self::new(pubky, config.max_file_size)
+    pub fn from_config(pubky: Arc<Pubky>, config: &impl ClientConfig) -> Self {
+        Self::new(pubky, config.max_file_size())
     }
 
     /// The GET of `resource` on `hs`, or on the homeserver its owner publishes when `hs` is
@@ -181,12 +236,11 @@ impl PubkyHomeserverClient {
         successful(response).await
     }
 
-    /// One `/events-stream` request, without retries.
-    async fn fetch_user_events(
+    /// One `/events-stream` request for `users`, each from their cursor, without retries.
+    async fn fetch_events(
         &self,
         hs: &PubkyId,
-        user: &PublicKey,
-        cursor: u64,
+        users: &[(PublicKey, u64)],
         limit: u16,
     ) -> Result<Vec<HsStreamEvent>, HsErrorKind> {
         let hs_pk = hs.to_public_key().map_err(HsErrorKind::malformed)?;
@@ -195,7 +249,12 @@ impl PubkyHomeserverClient {
         let mut stream = self
             .pubky
             .event_stream_for(&hs_pk)
-            .add_users(vec![(user, Some(EventCursor::new(cursor)))])
+            .add_users(
+                users
+                    .iter()
+                    .map(|(user, cursor)| (user, Some(EventCursor::new(*cursor))))
+                    .collect::<Vec<_>>(),
+            )
             .map_err(HsErrorKind::from_sdk)?
             .limit(limit)
             .path("/pub/")
@@ -204,8 +263,34 @@ impl PubkyHomeserverClient {
             .map_err(HsErrorKind::from_sdk)
             .inspect_err(|e| error!(error = %e, "Failed to subscribe to event stream"))?;
 
-        read_user_events(&mut stream, limit, hs, user).await
+        let asked = match users {
+            [(user, _)] => user.z32(),
+            _ => format!("{} users", users.len()),
+        };
+        read_user_events(&mut stream, limit, hs, &asked).await
     }
+}
+
+/// Splits the events of a grouped read among the users asked, in the order asked. An event of a
+/// user not asked for fails the read: the homeserver answered another question.
+fn split_by_user(
+    users: &[(PublicKey, u64)],
+    events: Vec<HsStreamEvent>,
+) -> Result<Vec<UserRead>, HsErrorKind> {
+    let mut read: Vec<UserRead> = users
+        .iter()
+        .map(|(user, _)| (user.clone(), Ok(Vec::new())))
+        .collect();
+    for event in events {
+        let Some((_, Ok(theirs))) = read.iter_mut().find(|(user, _)| user == event.owner()) else {
+            return Err(HsErrorKind::malformed(format!(
+                "the event stream sent an event of {}, not asked for",
+                event.owner().z32()
+            )));
+        };
+        theirs.push(event);
+    }
+    Ok(read)
 }
 
 /// Reads at most `limit` events of an `/events-stream` response. A homeserver that holds
@@ -217,7 +302,7 @@ async fn read_user_events<S>(
     stream: &mut S,
     limit: u16,
     hs: &PubkyId,
-    user: &PublicKey,
+    asked: &str,
 ) -> Result<Vec<HsStreamEvent>, HsErrorKind>
 where
     S: Stream<Item = pubky::Result<pubky::Event>> + Unpin,
@@ -237,7 +322,7 @@ where
         events.len() == limit && matches!(stream.next().now_or_never(), Some(Some(Ok(_))));
     if sent_more {
         error!(
-            user_pk = %user.z32(),
+            user_pk = %asked,
             hs_pk = %hs,
             limit,
             "Event stream returned more than the requested limit; ignoring the excess"
@@ -273,7 +358,40 @@ impl HomeserverClient for PubkyHomeserverClient {
         cursor: u64,
         limit: u16,
     ) -> Result<Vec<HsStreamEvent>, HsError> {
-        user_events_with(hs, user, || self.fetch_user_events(hs, user, cursor, limit)).await
+        let asked = [(user.clone(), cursor)];
+        user_events_with(hs, user, || self.fetch_events(hs, &asked, limit)).await
+    }
+
+    async fn user_events_grouped(
+        &self,
+        hs: &PubkyId,
+        users: &[(PublicKey, u64)],
+        limit: u16,
+    ) -> Result<GroupedEvents, HsError> {
+        let Some((first, _)) = users.first() else {
+            return Ok(GroupedEvents {
+                users: Vec::new(),
+                full: false,
+            });
+        };
+        if users.len() > MAX_GROUPED_USERS {
+            let kind = HsErrorKind::malformed(format!(
+                "{} users in one event stream request, at most {MAX_GROUPED_USERS}",
+                users.len()
+            ));
+            return Err(HsError::new(hs, HsOp::UserEvents, kind));
+        }
+        let read = retry_rate_limited(first, || self.fetch_events(hs, users, limit)).await;
+        match read {
+            Ok(events) => {
+                let full = events.len() == usize::from(limit);
+                let users = split_by_user(users, events)
+                    .map_err(|kind| HsError::new(hs, HsOp::UserEvents, kind))?;
+                Ok(GroupedEvents { users, full })
+            }
+            Err(HsErrorKind::NotFound(_)) => Ok(each_alone(self, hs, users, limit).await),
+            Err(kind) => Err(HsError::new(hs, HsOp::UserEvents, kind)),
+        }
     }
 
     async fn get_resource(
@@ -803,7 +921,7 @@ mod tests {
 
         let events = tokio::time::timeout(
             Duration::from_secs(1),
-            read_user_events(&mut stream, 2, &hs_id(), &user),
+            read_user_events(&mut stream, 2, &hs_id(), &user.z32()),
         )
         .await
         .expect("the read must end at the limit")
@@ -822,7 +940,7 @@ mod tests {
         let user = pubky::Keypair::random().public_key();
         let mut stream = futures::stream::iter([stream_event(1), stream_event(2)]);
 
-        let events = read_user_events(&mut stream, 2, &hs_id(), &user)
+        let events = read_user_events(&mut stream, 2, &hs_id(), &user.z32())
             .await
             .unwrap();
 
@@ -838,7 +956,7 @@ mod tests {
         let user = pubky::Keypair::random().public_key();
         let mut stream = futures::stream::iter([stream_event(1), stream_event(2), stream_event(3)]);
 
-        let events = read_user_events(&mut stream, 2, &hs_id(), &user)
+        let events = read_user_events(&mut stream, 2, &hs_id(), &user.z32())
             .await
             .unwrap();
 
@@ -857,7 +975,7 @@ mod tests {
         let user = pubky::Keypair::random().public_key();
         let mut stream = futures::stream::iter([stream_event(1), Err(error)]);
 
-        let kind = read_user_events(&mut stream, 10, &hs_id(), &user)
+        let kind = read_user_events(&mut stream, 10, &hs_id(), &user.z32())
             .await
             .unwrap_err();
 
@@ -866,10 +984,11 @@ mod tests {
 
     // --- user_events_with ---
 
-    /// A 5xx or a transport failure on the `/events-stream` request stops the homeserver's
-    /// run, unlike the same failure on a file fetch.
+    /// A 5xx or a transport failure on the `/events-stream` request is labelled as the stream
+    /// request's, which is what stops the homeserver's run (see the watcher's
+    /// `EventProcessorError::from(HsError)`), unlike the same failure on a file fetch.
     #[tokio::test]
-    async fn user_event_stream_failures_stop_the_run() {
+    async fn user_event_stream_failures_are_labelled_as_the_stream_request() {
         let user = pubky::Keypair::random().public_key();
         for kind in [
             HsErrorKind::ServerError(530, "".into()),
@@ -882,16 +1001,14 @@ mod tests {
             .await
             .unwrap_err();
 
-            let error = crate::errors::EventProcessorError::from(error);
+            assert_eq!(error.op, HsOp::UserEvents, "{error:?}");
             assert!(
                 matches!(
-                    error,
-                    crate::errors::EventProcessorError::HsEventsStreamServerError(_)
-                        | crate::errors::EventProcessorError::HsEventsStreamTransportFailed(_)
+                    error.kind,
+                    HsErrorKind::ServerError(530, _) | HsErrorKind::Transport(_)
                 ),
                 "{error:?}"
             );
-            assert!(error.should_not_retry_now(), "{error:?}");
         }
     }
 
@@ -920,26 +1037,20 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(calls.load(Ordering::SeqCst), 4);
-        let error = crate::errors::EventProcessorError::from(error);
+        assert_eq!(error.op, HsOp::UserEvents);
         assert!(
-            matches!(
-                error,
-                crate::errors::EventProcessorError::HsEventsStreamRateLimitExhausted
-            ),
+            matches!(error.kind, HsErrorKind::RateLimited(_)),
             "{error:?}"
         );
-        assert!(error.should_not_retry_now());
     }
 
     // --- get_resource_with / get_blob_with ---
 
     /// A 5xx or a transport failure fetching a resource or a blob, which any user can point
-    /// at any host, stays one event's failure and does not stop the run.
+    /// at any host, is labelled as that fetch's, with the key asked, which keeps it one event's
+    /// failure (see the watcher's `EventProcessorError::from(HsError)`).
     #[tokio::test]
-    async fn resource_and_blob_failures_stay_per_event() {
-        use crate::errors::EventProcessorError;
-        use nexus_common::db::PubkyClientError;
-
+    async fn resource_and_blob_failures_are_labelled_as_the_fetch() {
         let failures = || {
             [
                 HsErrorKind::ServerError(500, "".into()),
@@ -951,35 +1062,35 @@ mod tests {
         let unused_cap = 1024;
         let mut errors = Vec::new();
         for kind in failures() {
-            errors.push(get_resource_with(&hs_id(), async { Err(kind) }).await);
+            errors.push((
+                HsOp::GetResource,
+                get_resource_with(&hs_id(), async { Err(kind) }).await,
+            ));
         }
         for kind in failures() {
-            errors.push(get_blob_with(&hs_id(), unused_cap, async { Err(kind) }).await);
+            errors.push((
+                HsOp::GetBlob,
+                get_blob_with(&hs_id(), unused_cap, async { Err(kind) }).await,
+            ));
         }
 
-        for error in errors {
+        for (op, error) in errors {
             let error = error.unwrap_err();
             assert_eq!(error.hs, HS_ID, "labelled with the key asked: {error:?}");
-            let error = EventProcessorError::from(error);
+            assert_eq!(error.op, op, "{error:?}");
             assert!(
                 matches!(
-                    &error,
-                    EventProcessorError::PubkyClientError(e) if matches!(
-                        e.as_ref(),
-                        PubkyClientError::ServerError5xx { .. } | PubkyClientError::RequestFailed { .. }
-                    )
+                    error.kind,
+                    HsErrorKind::ServerError(500, _) | HsErrorKind::Transport(_)
                 ),
                 "{error:?}"
             );
-            assert!(!error.should_not_retry_now(), "{error:?}");
         }
     }
 
     /// A JSON resource is read up to [`MAX_RESOURCE_SIZE`] bytes and no further.
     #[tokio::test]
     async fn resources_are_capped_at_max_resource_size() {
-        use crate::errors::EventProcessorError;
-
         let at_cap = response(200, vec![0u8; MAX_RESOURCE_SIZE]);
         let body = get_resource_with(&hs_id(), async { Ok(at_cap) })
             .await
@@ -990,9 +1101,8 @@ mod tests {
         let error = get_resource_with(&hs_id(), async { Ok(over_cap) })
             .await
             .unwrap_err();
-        let error = EventProcessorError::from(error);
         assert!(
-            matches!(error, EventProcessorError::FetchSizeExceeded(_, max) if max == MAX_RESOURCE_SIZE as u64),
+            matches!(error.kind, HsErrorKind::TooLarge { max, .. } if max == MAX_RESOURCE_SIZE as u64),
             "{error:?}"
         );
     }
