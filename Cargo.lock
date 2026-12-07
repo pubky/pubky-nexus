@@ -3085,12 +3085,16 @@ name = "nexus-nook"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
+ "flate2",
  "pubky",
  "pubky-common",
  "pubky-testnet",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-shared-rt",
  "toml",

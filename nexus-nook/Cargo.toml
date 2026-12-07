@@ -10,11 +10,15 @@ license = "MIT"
 # No Neo4j, Redis or nexus-common here: the Nook keeps no database (docs/nook.md).
 [dependencies]
 anyhow = { workspace = true }
+base64 = "0.22"
 clap = { workspace = true, features = ["derive"] }
+flate2 = "1"
 pubky = { workspace = true }
 pubky-common = "0.18.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10"
+thiserror = { workspace = true }
 tokio = { workspace = true }
 toml = "1.0.7"
 tracing = { workspace = true }

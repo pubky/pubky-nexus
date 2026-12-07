@@ -4,11 +4,12 @@
 //! saved index format pubky-app reads (version 6). It keeps no database: no Neo4j, no Redis, no content.
 //! See `docs/nook.md`.
 //!
-//! This is the skeleton: the Nook starts, joins the network and checks the homeserver it is given. Reading
-//! and writing indexes come in the next stages.
+//! So far the Nook starts, joins the network and checks the homeserver it is given, and reads and writes the index
+//! format ([`index`]). Loading and writing users' folders come in the next stages.
 
 pub mod config;
 pub mod homeserver;
+pub mod index;
 
 pub use config::Config;
 
