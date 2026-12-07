@@ -751,7 +751,6 @@ async fn test_resource_changes_delete_ignores_a_bad_stored_address() -> Result<(
     let tag = PubkyAppTag::new(target.clone(), "steps".into());
     let path = format!("/pub/pubky.app/tags/{}", tag.create_id());
     let storage: ResourcePath = path.parse()?;
-    let tag_uri = format!("pubky://{author}{path}");
     test.put(&key, &storage, &tag).await?;
     let other = Keypair::random().public_key().to_z32();
     exec_single_row(
@@ -768,12 +767,7 @@ async fn test_resource_changes_delete_ignores_a_bad_stored_address() -> Result<(
     )
     .await?;
 
-    retrieve_and_handle_event_line(
-        &format!("DEL {tag_uri}"),
-        &test.homeserver_id,
-        test.event_processor_runner.event_handler.clone(),
-    )
-    .await?;
+    test.del_and_handle(&key, &storage).await??;
     assert_eq!(resource_tag_edge(&author, &target).await?, None);
     let lines = authored_since(&author, start).await?;
     let del = lines.last().expect("the delete publishes its del");

@@ -168,10 +168,10 @@ async fn test_tag_del_of_a_resource_without_uri_is_not_retried() -> Result<()> {
     let (_, _, start) = ResourceChange::get_from_index(0, 0).await?;
     let tag_event = format!("DEL pubky://{user_id}{tag_path}");
     let event_handler = test.event_processor_runner.event_handler.clone();
-    let err =
-        retrieve_and_handle_event_line(&tag_event, &test.homeserver_id, event_handler.clone())
-            .await
-            .expect_err("a tag DEL of a Resource with no uri must fail");
+    let err = test
+        .del_and_handle(&keypair, &tag_path)
+        .await?
+        .expect_err("a tag DEL of a Resource with no uri must fail");
 
     assert!(
         matches!(err, EventProcessorError::DataAnomaly(_)),

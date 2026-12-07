@@ -45,10 +45,13 @@ async fn test_user_events_come_from_the_homeserver_after_the_cursor() -> Result<
         .await?;
 
     // The key now names the other homeserver, so the usual cleanup helper would delete the
-    // profile there, where it never was. Undo `create_user` through the DEL handler instead.
+    // profile there, where it never was. Undo `create_user` as the admin and through the DEL
+    // handler instead.
     unrank_user(&user_id).await?;
+    let profile_path = "/pub/pubky.app/profile.json";
+    test.del_as_admin(&user_id, &profile_path.parse()?).await?;
     retrieve_and_handle_event_line(
-        &format!("DEL pubky://{user_id}/pub/pubky.app/profile.json"),
+        &format!("DEL pubky://{user_id}{profile_path}"),
         &test.homeserver_id,
         test.event_processor_runner.event_handler.clone(),
     )

@@ -264,6 +264,37 @@ async fn test_v1_file_over_the_resource_cap_is_stored() -> Result<()> {
     cleanup_v1_user(&mut test, &user_kp, &user_id).await
 }
 
+/// A v1 file larger than the 2 MB cap is on its path all the same. Its owner deletes it and
+/// uploads it again, and the watcher reads both events after the second: the DEL finds the
+/// file there, is not applied, and stores no line.
+#[tokio_shared_rt::test(shared)]
+async fn test_v1_file_over_the_resource_cap_that_is_back_keeps_its_del_unapplied() -> Result<()> {
+    let mut test = WatcherTest::setup(None).await?;
+    let (user_kp, user_id) = v1_user(&mut test, "Watcher:V1File:LargeBack").await?;
+    // Over the resource cap, with content that is not one repeated byte.
+    let bytes: Vec<u8> = (0..(2 * 1024 * 1024 + 8192))
+        .map(|i| (i % 241) as u8)
+        .collect();
+    let file = V1File::new(bytes, "bin");
+    file.put(&mut test, &user_kp).await?;
+    assert_stored(&test, &user_id, &file).await?;
+
+    test.ensure_event_processing = false;
+    file.del(&mut test, &user_kp).await?;
+    file.upload(&mut test, &user_kp).await?;
+    test.ensure_event_processing = true;
+    test.ensure_event_processing_complete().await?;
+
+    assert_stored(&test, &user_id, &file).await?;
+    assert!(
+        !event_line_stored(&format!("DEL {}", file.uri(&user_id)), &test.homeserver_id).await?,
+        "a DEL that is not applied stores no line"
+    );
+
+    file.del(&mut test, &user_kp).await?;
+    cleanup_v1_user(&mut test, &user_kp, &user_id).await
+}
+
 /// A v1 file over the file cap is dropped as `FetchSizeExceeded`: nothing on disk, and no retry
 /// entry, through the handler and through the processor alike.
 #[tokio_shared_rt::test(shared)]

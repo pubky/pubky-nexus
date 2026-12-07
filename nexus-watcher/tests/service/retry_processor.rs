@@ -19,6 +19,7 @@ use chrono::Utc;
 use nexus_common::config::EventRetryConfig;
 use nexus_common::db::kv::RedisOps;
 use nexus_common::db::{exec_single_row, queries};
+use nexus_common::models::event::EventLine;
 use nexus_common::models::file::FileDetails;
 use nexus_common::models::homeserver::Homeserver;
 use nexus_common::models::post::{PostCounts, PostDetails};
@@ -456,6 +457,8 @@ struct MappedUsersPost {
     event_uri: String,
     store: Arc<dyn RetryStore>,
     processor: Arc<RetryProcessor>,
+    /// A processor over the same queue whose homeserver holds the post no more.
+    once_gone: Arc<RetryProcessor>,
     _files: tempfile::TempDir,
     _shutdown_tx: watch::Sender<bool>,
 }
@@ -488,6 +491,12 @@ impl MappedUsersPost {
             store.clone(),
             create_test_config(10, 50, 60, 3600, 60, 3600),
             default_handler(client, &files, store.clone()),
+            shutdown_rx.clone(),
+        );
+        let once_gone = build_processor(
+            store.clone(),
+            create_test_config(10, 50, 60, 3600, 60, 3600),
+            default_handler(MockHomeserverClient::default(), &files, store.clone()),
             shutdown_rx,
         );
 
@@ -497,6 +506,7 @@ impl MappedUsersPost {
             event_uri,
             store,
             processor,
+            once_gone,
             _files: files,
             _shutdown_tx: shutdown_tx,
         })
@@ -504,6 +514,23 @@ impl MappedUsersPost {
 
     /// Queues one ready entry for the post, read from `origin`, and runs a retry pass.
     async fn retry(&self, event_type: EventType, origin: &PubkyId) -> Result<()> {
+        self.retry_through(&self.processor, event_type, origin)
+            .await
+    }
+
+    /// [`Self::retry`] of the post's DEL once `origin` holds the post no more. While it held
+    /// the post a retried DEL would be left unapplied whatever the user's mapping.
+    async fn retry_del_once_gone(&self, origin: &PubkyId) -> Result<()> {
+        self.retry_through(&self.once_gone, EventType::Del, origin)
+            .await
+    }
+
+    async fn retry_through(
+        &self,
+        processor: &Arc<RetryProcessor>,
+        event_type: EventType,
+        origin: &PubkyId,
+    ) -> Result<()> {
         self.store
             .put(&RetryEvent {
                 event_type,
@@ -511,7 +538,7 @@ impl MappedUsersPost {
                 ..ready_put_entry(&self.event_uri, 0)
             })
             .await?;
-        self.processor.clone().run_internal().await?;
+        processor.clone().run_internal().await?;
         Ok(())
     }
 
@@ -550,10 +577,11 @@ async fn test_retry_of_a_user_mapped_to_another_homeserver_is_removed_and_nothin
     Ok(())
 }
 
-/// A DEL fetches nothing, so a queued one removed the item whatever the user's new
-/// homeserver holds, what they took along included. It is removed with the entry instead
-/// and the post stays indexed. The cost: a delete of something they did not take along is
-/// lost, and that item stays indexed like anything else left on the old homeserver.
+/// A DEL asks only the homeserver it was read from, so a queued one of an item gone from
+/// there removed the item whatever the user's new homeserver holds, what they took along
+/// included. It is removed with the entry instead and the post stays indexed. The cost: a
+/// delete of something they did not take along is lost, and that item stays indexed like
+/// anything else left on the old homeserver.
 #[tokio_shared_rt::test(shared)]
 async fn test_retry_of_a_del_of_a_user_mapped_to_another_homeserver_is_removed_and_the_post_stays_indexed(
 ) -> Result<()> {
@@ -562,7 +590,7 @@ async fn test_retry_of_a_del_of_a_user_mapped_to_another_homeserver_is_removed_a
     post.retry(EventType::Put, &origin).await?;
 
     set_user_homeserver(&post.user_id, &elsewhere).await?;
-    post.retry(EventType::Del, &origin).await?;
+    post.retry_del_once_gone(&origin).await?;
 
     assert_eq!(
         post.outcome().await?,
@@ -3466,16 +3494,30 @@ async fn test_pubky_app_del_of_a_v0_user_without_a_queued_flip_is_handled() -> R
     UserDetails::from_pubky(user.clone()).put_to_graph().await?;
 
     let (post, post_id, post_uri) = pubky_app_post(&user_id, "Retry:Defer:NoFlip");
-    let client = Arc::new(
-        MockHomeserverClient::default()
-            .with_lines(batch([
-                format!("PUT {post_uri}"),
-                format!("DEL {post_uri}"),
-            ]))
-            .with_resource(&post_uri, serde_json::to_vec(&post)?),
-    );
     let store = new_in_memory_store();
     let files = tempfile::TempDir::new()?;
+    // The user's post, indexed while the homeserver held it
+    let holding_the_post = default_handler(
+        MockHomeserverClient::default().with_resource(&post_uri, serde_json::to_vec(&post)?),
+        &files,
+        store.clone(),
+    );
+    retrieve_and_handle_event_line(
+        &format!("PUT {post_uri}"),
+        &test_homeserver_id(),
+        holding_the_post,
+    )
+    .await?;
+    assert!(
+        PostDetails::get_from_graph(&user_id, &post_id)
+            .await?
+            .is_some(),
+        "the post must be indexed before its DEL"
+    );
+    // Its DEL, read from a homeserver that holds the post no more: one that still held it
+    // would have the DEL acknowledged and not applied
+    let client =
+        Arc::new(MockHomeserverClient::default().with_lines(batch([format!("DEL {post_uri}")])));
     let handler = default_handler(client.clone(), &files, store.clone());
     let runner = primary_runner(client, handler, store.clone()).await?;
 
@@ -3495,6 +3537,157 @@ async fn test_pubky_app_del_of_a_v0_user_without_a_queued_flip_is_handled() -> R
         "nothing is queued"
     );
 
+    exec_single_row(queries::del::delete_user(&user_id)).await?;
+    Ok(())
+}
+
+/// A DEL of a path that holds an object on the homeserver that delivered it is handled as the
+/// PUT of that object: the post is kept, and the DEL's line is not stored. When no PUT indexes
+/// what is there (nothing, an invalid object, one over the resource cap, one the homeserver
+/// refuses to serve) the DEL is applied and its line stored. A homeserver that cannot say
+/// fails the event, and the post is kept.
+#[tokio_shared_rt::test(shared)]
+async fn test_del_is_applied_unless_a_put_indexes_what_its_path_holds() -> Result<()> {
+    setup().await?;
+    // What the homeserver answers for the path: a body, a failure, or nothing there
+    type Answer = Option<Result<Vec<u8>, HsErrorKind>>;
+    const CONTENT: &str = "Retry:DelOfHeldPath";
+    let (handled, failed, kept, deleted) = (true, false, true, false);
+    let the_post = serde_json::to_vec(&pubky_app_post("", CONTENT).0)?;
+    let too_large = HsErrorKind::TooLarge { got: 2, max: 1 };
+    let refused = HsErrorKind::Rejected(403, "forbidden".to_string());
+    let unavailable = HsErrorKind::ServerError(503, "unavailable".to_string());
+    let cases: [(&str, Answer, bool, bool); 6] = [
+        ("the post", Some(Ok(the_post)), handled, kept),
+        (
+            "an invalid object",
+            Some(Ok(b"{}".to_vec())),
+            handled,
+            deleted,
+        ),
+        (
+            "an object over the cap",
+            Some(Err(too_large)),
+            handled,
+            deleted,
+        ),
+        ("a refusal", Some(Err(refused)), handled, deleted),
+        ("no answer", Some(Err(unavailable)), failed, kept),
+        ("nothing", None, handled, deleted),
+    ];
+
+    for (held, answer, is_handled, is_kept) in cases {
+        let user = random_pubky_id();
+        let user_id = user.to_string();
+        UserDetails::from_pubky(user.clone()).put_to_graph().await?;
+        let (post, post_id, post_uri) = pubky_app_post(&user_id, CONTENT);
+        let store = new_in_memory_store();
+        let files = tempfile::TempDir::new()?;
+        let holding_the_post = default_handler(
+            MockHomeserverClient::default().with_resource(&post_uri, serde_json::to_vec(&post)?),
+            &files,
+            store.clone(),
+        );
+        let hs_id = test_homeserver_id();
+        retrieve_and_handle_event_line(&format!("PUT {post_uri}"), &hs_id, holding_the_post)
+            .await?;
+
+        let client = match answer {
+            Some(Ok(body)) => MockHomeserverClient::default().with_resource(&post_uri, body),
+            Some(Err(kind)) => MockHomeserverClient::default().with_resource_error(&post_uri, kind),
+            None => MockHomeserverClient::default(),
+        };
+        let client = Arc::new(client);
+        let handler = default_handler(client.clone(), &files, store);
+        let del = format!("DEL {post_uri}");
+        let result = retrieve_and_handle_event_line(&del, &hs_id, handler).await;
+
+        assert_eq!(result.is_ok(), is_handled, "{held}: {result:?}");
+        let post_kept = PostDetails::get_from_graph(&user_id, &post_id)
+            .await?
+            .is_some();
+        assert_eq!(post_kept, is_kept, "{held}");
+        let fetches = client.fetched_from().await;
+        let from_the_deliverer = (Some(hs_id.to_string()), post_uri.clone());
+        assert!(
+            !fetches.is_empty() && fetches.iter().all(|fetch| *fetch == from_the_deliverer),
+            "{held}: asked of the homeserver that delivered the DEL, got {fetches:?}"
+        );
+        let (lines, _) = EventLine::get_from_index(None, usize::MAX).await?;
+        let stored_line = EventLine::new(&del, &hs_id);
+        let line_stored = lines.iter().any(|line| line == stored_line.as_str());
+        let applied = is_handled && !is_kept;
+        assert_eq!(
+            line_stored, applied,
+            "{held}: only an applied DEL is stored"
+        );
+
+        exec_single_row(queries::del::delete_post(&user_id, &post_id)).await?;
+        exec_single_row(queries::del::delete_user(&user_id)).await?;
+    }
+    Ok(())
+}
+
+/// The path of a DEL holds an object whose PUT fails with an error an event is tried again
+/// for: a file whose blob the homeserver cannot serve right now. The DEL fails the same way,
+/// the file stays indexed, and no line is stored.
+#[tokio_shared_rt::test(shared)]
+async fn test_del_fails_while_the_put_of_what_its_path_holds_is_tried_again() -> Result<()> {
+    setup().await?;
+    let user = random_pubky_id();
+    let user_id = user.to_string();
+    UserDetails::from_pubky(user).put_to_graph().await?;
+    let blob = PubkyAppBlob::new(format!("Retry:DelOfHeldFile:{user_id}").into_bytes());
+    let blob_uri = blob_uri_builder(user_id.clone(), blob.create_id());
+    let file = PubkyAppFile {
+        name: "held.png".to_string(),
+        content_type: "image/png".to_string(),
+        src: blob_uri.clone(),
+        size: blob.0.len(),
+        created_at: Utc::now().timestamp_millis(),
+    };
+    let file_id = file.create_id();
+    let file_uri = v0_file_uri_builder(user_id.clone(), file_id.clone());
+    let record = serde_json::to_vec(&file)?;
+    let store = new_in_memory_store();
+    let files = tempfile::TempDir::new()?;
+    let hs_id = test_homeserver_id();
+    let holding_the_file = default_handler(
+        MockHomeserverClient::default()
+            .with_resource(&file_uri, record.clone())
+            .with_resource(&blob_uri, blob.0.clone()),
+        &files,
+        store.clone(),
+    );
+    retrieve_and_handle_event_line(&format!("PUT {file_uri}"), &hs_id, holding_the_file).await?;
+
+    let unavailable = HsErrorKind::ServerError(503, "unavailable".to_string());
+    let without_the_blob = default_handler(
+        MockHomeserverClient::default()
+            .with_resource(&file_uri, record)
+            .with_resource_error(&blob_uri, unavailable),
+        &files,
+        store,
+    );
+    let del = format!("DEL {file_uri}");
+    let error = retrieve_and_handle_event_line(&del, &hs_id, without_the_blob)
+        .await
+        .expect_err("the PUT of the file cannot be finished now");
+
+    assert!(
+        RetryScheduler::should_enqueue_related_event(&error),
+        "{error:?}"
+    );
+    let indexed = FileDetails::get_by_ids(&[&[user_id.as_str(), file_id.as_str()]])
+        .await?
+        .pop()
+        .flatten();
+    assert!(indexed.is_some(), "the file stays indexed");
+    let (lines, _) = EventLine::get_from_index(None, usize::MAX).await?;
+    let stored_line = EventLine::new(&del, &hs_id);
+    assert!(!lines.iter().any(|line| line == stored_line.as_str()));
+
+    exec_single_row(queries::del::delete_file(&user_id, &file_id)).await?;
     exec_single_row(queries::del::delete_user(&user_id)).await?;
     Ok(())
 }
