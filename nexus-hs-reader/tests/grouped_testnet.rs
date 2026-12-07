@@ -29,7 +29,11 @@ async fn reads_up_to_fifty_users_in_one_request() -> anyhow::Result<()> {
         let signer = pubky.signer(Keypair::random());
         signer.signup(&homeserver, None).await?;
         users.push(signer.public_key());
-        sessions.push(signer.signin(ClientId::new("nexus-hs-reader.test")?).await?);
+        sessions.push(
+            signer
+                .signin(ClientId::new("nexus-hs-reader.test")?)
+                .await?,
+        );
     }
     for round in 0..3 {
         for session in &sessions {
