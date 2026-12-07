@@ -207,11 +207,21 @@ impl UserIndex {
     }
 
     /// Every scope of `author` in `group`, on any homeserver.
+    ///
+    /// Scopes sort by author first, so one author's scopes sit together: a range from the smallest key of `author`
+    /// finds them without scanning the others.
     pub fn scopes_of(&self, author: &str, group: &str) -> impl Iterator<Item = &ScopeKey> {
-        let (author, group) = (author.to_owned(), group.to_owned());
+        let first = ScopeKey {
+            author: author.to_owned(),
+            homeserver: String::new(),
+            group: String::new(),
+        };
+        let group = group.to_owned();
         self.scopes
-            .keys()
-            .filter(move |key| key.author == author && key.group == group)
+            .range(first.clone()..)
+            .map(|(key, _)| key)
+            .take_while(move |key| key.author == first.author)
+            .filter(move |key| key.group == group)
     }
 }
 

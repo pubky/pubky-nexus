@@ -1,7 +1,7 @@
 //! Circles: who a user's index covers, from the follow records in it (pubky-app's crawl, `nextHop` and `linksOf`).
 //! Hop 0 is the user, hop 1 the users they follow, hop 2 the users those follow, up to the hops asked for.
 
-use std::collections::BTreeMap;
+use std::collections::{btree_map, BTreeMap};
 
 use pubky::PublicKey;
 
@@ -63,9 +63,9 @@ impl UserIndex {
             let mut next = Vec::new();
             for user in &frontier {
                 for followee in self.follows_of(user) {
-                    if !circle.contains_key(&followee) {
-                        circle.insert(followee.clone(), hop);
-                        next.push(followee);
+                    if let btree_map::Entry::Vacant(slot) = circle.entry(followee) {
+                        next.push(slot.key().clone());
+                        slot.insert(hop);
                     }
                 }
             }

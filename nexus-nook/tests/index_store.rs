@@ -587,3 +587,41 @@ fn a_default_store_reaches_two_hops() {
     );
     assert_eq!(IndexStore::default().hops(), IndexStore::new(2).hops());
 }
+
+/// An author's scopes are found among other authors' sorted before and after them, on every homeserver and in the
+/// group asked for only.
+#[tokio::test]
+async fn finds_an_authors_scopes_among_everyone_elses() {
+    let (seed, hs1, hs2) = (key(), key(), key());
+    let mut authors: Vec<String> = (0..5).map(|_| key()).collect();
+    authors.sort();
+    let middle = authors[2].clone();
+    let mut runs: Vec<Run> = authors
+        .iter()
+        .flat_map(|author| {
+            [
+                graph(author, &hs1, 0, 5, vec![]),
+                graph(author, &hs2, 0, 5, vec![]),
+            ]
+        })
+        .collect();
+    let mut activity = graph(&middle, &hs1, 0, 5, vec![]);
+    activity.group = "activity".into();
+    runs.push(activity);
+    let files = MemoryFiles::default();
+    put(&files, &hot(), &file(&seed, hot_part(0, &[]), "app", runs));
+    let (index, _) = UserIndex::load(&files, &seed).await;
+
+    let found: Vec<(&str, &str)> = index
+        .scopes_of(&middle, "graph")
+        .map(|key| (key.author.as_str(), key.homeserver.as_str()))
+        .collect();
+    let mut expected = vec![
+        (middle.as_str(), hs1.as_str()),
+        (middle.as_str(), hs2.as_str()),
+    ];
+    expected.sort();
+    assert_eq!(found, expected);
+    assert_eq!(index.scopes_of(&middle, "activity").count(), 1);
+    assert_eq!(index.scopes_of(&seed, "graph").count(), 0);
+}
