@@ -10,6 +10,7 @@ license = "MIT"
 # No Neo4j, Redis or nexus-common here: the Nook keeps no database (docs/nook.md).
 [dependencies]
 anyhow = { workspace = true }
+async-trait = { workspace = true }
 base64 = "0.22"
 clap = { workspace = true, features = ["derive"] }
 flate2 = "1"

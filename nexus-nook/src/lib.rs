@@ -5,11 +5,13 @@
 //! See `docs/nook.md`.
 //!
 //! So far the Nook starts, joins the network and checks the homeserver it is given, and reads and writes the index
-//! format ([`index`]). Loading and writing users' folders come in the next stages.
+//! format ([`index`]), and loads users' indexes into memory with their circles ([`store`]). Reading the event stream and
+//! writing users' folders come in the next stages.
 
 pub mod config;
 pub mod homeserver;
 pub mod index;
+pub mod store;
 
 pub use config::Config;
 
