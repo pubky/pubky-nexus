@@ -14,7 +14,7 @@ use nexus_common::types::DynError;
 use pubky::{Keypair, PublicKey};
 use pubky_social_specs::PubkyId;
 use pubky_testnet::pubky_homeserver::{
-    ConfigToml, GlobPattern, HttpMethod, LimitKeyType, MockDataDir, PathLimit,
+    ConfigToml, GlobPattern, HttpMethod, LimitKeyType, PathLimit,
 };
 
 /// A user's events come from the homeserver they are asked of, not the one their PKARR
@@ -66,8 +66,8 @@ async fn test_user_events_come_from_the_homeserver_after_the_cursor() -> Result<
 async fn homeserver_allowing_one_stream_request_a_second(
     test: &mut WatcherTest,
 ) -> Result<PublicKey, DynError> {
-    // No database URL: `MockDataDir` takes the stack's test database from
-    // `TEST_PUBKY_CONNECTION_STRING`, as the testnet does for its own homeservers.
+    // No database URL: the testnet gives the homeserver a throwaway database on the
+    // stack's Postgres, from `TEST_PUBKY_CONNECTION_STRING`, as it does for its own.
     let mut config = ConfigToml::default_test_config();
     config.drive.rate_limits.push(PathLimit {
         path: GlobPattern::new("/events-stream"),
@@ -77,10 +77,9 @@ async fn homeserver_allowing_one_stream_request_a_second(
         burst: None,
         whitelist: vec![],
     });
-    let mock_dir = MockDataDir::new(config, Some(Keypair::random()))?;
     let homeserver = test
         .testnet
-        .create_homeserver_app_with_mock(mock_dir)
+        .create_homeserver_with(config, Keypair::random())
         .await?;
     Ok(homeserver.public_key())
 }

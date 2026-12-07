@@ -103,20 +103,22 @@ impl HsErrorKind {
     /// classifies it.
     ///
     /// A status lands by its code and a transport failure stays one. A validation, JSON
-    /// decode or PKARR failure, which that conversion makes a retried `RequestFailed`
-    /// (`PkarrFailed` for PKARR), is an [`HsErrorKind::Sdk`] failure, treated the same
-    /// way. An error building the request (`Parse`, `Build`, `Authentication`) is
-    /// malformed, and permanent. So is a failed grant credential refresh
-    /// (`CredentialRefresh`): only a signed-in client refreshes one, and Nexus signs in
-    /// only in tests.
+    /// decode, oversized-answer or PKARR failure, which that conversion makes a retried
+    /// `RequestFailed` (`PkarrFailed` for PKARR), is an [`HsErrorKind::Sdk`] failure,
+    /// treated the same way. An error building the request (`Parse`, `Build`,
+    /// `Authentication`) is malformed, and permanent. So is a failed grant credential
+    /// refresh (`CredentialRefresh`): only a signed-in client refreshes one, and Nexus
+    /// signs in only in tests.
     pub fn from_sdk(error: pubky::Error) -> Self {
         match error {
-            pubky::Error::Request(RequestError::Server { status, message }) => {
-                Self::from_status(status, message.as_bytes())
-            }
+            pubky::Error::Request(RequestError::Server {
+                status, message, ..
+            }) => Self::from_status(status, message.as_bytes()),
             pubky::Error::Request(RequestError::Transport(e)) => Self::from_reqwest(&e),
             pubky::Error::Request(
-                RequestError::Validation { .. } | RequestError::DecodeJson { .. },
+                RequestError::Validation { .. }
+                | RequestError::DecodeJson { .. }
+                | RequestError::Oversized { .. },
             )
             | pubky::Error::Pkarr(_) => Self::Sdk(capped(error)),
             pubky::Error::Parse(_)
@@ -177,6 +179,7 @@ mod tests {
             HsErrorKind::from_sdk(pubky::Error::from(RequestError::Server {
                 status: StatusCode::from_u16(status).unwrap(),
                 message: "nope".into(),
+                retry_after: None,
             }))
         };
         assert!(matches!(server(404), HsErrorKind::NotFound(_)));
@@ -238,6 +241,7 @@ mod tests {
         let sdk_status = HsErrorKind::from_sdk(pubky::Error::from(RequestError::Server {
             status: StatusCode::BAD_GATEWAY,
             message: huge.clone(),
+            retry_after: None,
         }));
         let sdk = HsErrorKind::from_sdk(pubky::Error::from(RequestError::Validation {
             message: huge.clone(),
@@ -262,6 +266,7 @@ mod tests {
             pubky::Error::from(RequestError::Server {
                 status: StatusCode::from_u16(status).unwrap(),
                 message: "nope".into(),
+                retry_after: None,
             })
         };
         // Two of each, the SDK's error not being `Clone`.
