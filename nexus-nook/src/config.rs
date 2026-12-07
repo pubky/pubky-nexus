@@ -6,6 +6,8 @@ use anyhow::{bail, Context};
 use pubky::PublicKey;
 use serde::Deserialize;
 
+use crate::index::is_writer_id;
+
 /// What the Nook needs to start.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,14 +68,6 @@ impl Config {
         self.homeserver_key()?;
         Ok(())
     }
-}
-
-/// Whether `id` may name a writer in the saved index format: 1 to 64 of `A-Z a-z 0-9 _ -`.
-pub fn is_writer_id(id: &str) -> bool {
-    (1..=64).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 #[cfg(test)]
