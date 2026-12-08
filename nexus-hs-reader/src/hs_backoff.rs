@@ -2,8 +2,18 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use nexus_common::WatcherConfig;
 use tracing::info;
+
+/// Default for the first backoff window of a failing homeserver.
+pub const DEFAULT_INITIAL_BACKOFF_SECS: u64 = 60;
+/// Default for the longest backoff window of a failing homeserver.
+pub const DEFAULT_MAX_BACKOFF_SECS: u64 = 3_600;
+
+/// Where a [`HomeserverBackoff`] takes its windows from, as the watcher's config.
+pub trait BackoffConfig {
+    fn initial_backoff_secs(&self) -> u64;
+    fn max_backoff_secs(&self) -> u64;
+}
 
 struct BackoffState {
     next_backoff_secs: u64,
@@ -32,8 +42,8 @@ impl HomeserverBackoff {
     }
 
     /// The backoff `config` sets: `initial_backoff_secs` doubling up to `max_backoff_secs`.
-    pub fn from_config(config: &WatcherConfig) -> Self {
-        Self::new(config.initial_backoff_secs, config.max_backoff_secs)
+    pub fn from_config(config: &impl BackoffConfig) -> Self {
+        Self::new(config.initial_backoff_secs(), config.max_backoff_secs())
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, HashMap<String, BackoffState>> {
@@ -75,14 +85,13 @@ impl HomeserverBackoff {
 
 impl Default for HomeserverBackoff {
     fn default() -> Self {
-        use nexus_common::{DEFAULT_INITIAL_BACKOFF_SECS, DEFAULT_MAX_BACKOFF_SECS};
         Self::new(DEFAULT_INITIAL_BACKOFF_SECS, DEFAULT_MAX_BACKOFF_SECS)
     }
 }
 
-#[cfg(test)]
 impl HomeserverBackoff {
-    pub(crate) fn next_backoff_secs_for(&self, hs_id: &str) -> Option<u64> {
+    /// The window the next failure of `hs_id` opens, `None` while it has no failure on record.
+    pub fn next_backoff_secs_for(&self, hs_id: &str) -> Option<u64> {
         self.state().get(hs_id).map(|bs| bs.next_backoff_secs)
     }
 }
@@ -93,12 +102,16 @@ mod tests {
 
     #[test]
     fn from_config_uses_the_configured_backoff() {
-        let config = WatcherConfig {
-            initial_backoff_secs: 2,
-            max_backoff_secs: 16,
-            ..WatcherConfig::default()
-        };
-        let backoff = HomeserverBackoff::from_config(&config);
+        struct Config;
+        impl BackoffConfig for Config {
+            fn initial_backoff_secs(&self) -> u64 {
+                2
+            }
+            fn max_backoff_secs(&self) -> u64 {
+                16
+            }
+        }
+        let backoff = HomeserverBackoff::from_config(&Config);
 
         backoff.record_failure("hs1");
         assert_eq!(backoff.next_backoff_secs_for("hs1"), Some(4));

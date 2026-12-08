@@ -1,10 +1,11 @@
 //! Every call the watcher makes to a homeserver, and every lookup of the homeserver a user
 //! publishes, goes through [`HomeserverClient`], built once and shared by all the watcher's
-//! loops.
+//! loops. The client lives in `nexus-hs-reader`, which has no database; it labels each failure,
+//! and the watcher decides what the failure stops (`EventProcessorError::from(HsError)`).
 
-mod client;
-mod error;
-mod fetch;
+pub use nexus_hs_reader::homeserver::{
+    HomeserverClient, HsError, HsErrorKind, HsOp, HsStreamEvent, PubkyHomeserverClient,
+};
 
-pub use client::{HomeserverClient, HsStreamEvent, PubkyHomeserverClient};
-pub use error::{HsError, HsErrorKind, HsOp};
+#[cfg(test)]
+mod classification;

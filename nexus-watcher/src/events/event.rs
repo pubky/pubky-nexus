@@ -6,34 +6,10 @@ use crate::errors::EventProcessorError;
 use crate::homeserver::HsStreamEvent;
 use nexus_common::models::event::EventLine;
 use pubky_social_specs::PubkyId;
-use serde::{Deserialize, Serialize};
-use std::fmt;
 use tracing::{debug, warn};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub enum EventType {
-    Put,
-    Del,
-}
-
-impl From<pubky::EventType> for EventType {
-    fn from(value: pubky::EventType) -> Self {
-        match value {
-            pubky::EventType::Put { .. } => Self::Put,
-            pubky::EventType::Delete => Self::Del,
-        }
-    }
-}
-
-impl fmt::Display for EventType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let upper_case_str = match self {
-            EventType::Put => "PUT",
-            EventType::Del => "DEL",
-        };
-        write!(f, "{upper_case_str}")
-    }
-}
+/// What an event did to its path. Shared with the homeserver client in `nexus-hs-reader`.
+pub use nexus_hs_reader::EventType;
 
 /// Result of parsing an event line from a homeserver.
 #[allow(clippy::large_enum_variant)]

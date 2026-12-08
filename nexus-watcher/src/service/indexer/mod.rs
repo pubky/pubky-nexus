@@ -15,16 +15,8 @@ use crate::service::SLOW_RUN_THRESHOLD;
 use pubky_social_specs::PubkyId;
 use tracing::{debug, error, trace, warn, Instrument};
 
-/// How a run of an event processor ended when it did not fail.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunOutcome {
-    /// The run ended without failing or spending its budget: it did the work it found, or
-    /// stopped early for shutdown.
-    Completed,
-    /// The run stopped at its budget with work left, keeping the cursors it reached. Not an
-    /// event failure: nothing is retried. See [`KeyBasedEventProcessor::budget`].
-    BudgetSpent,
-}
+/// How a run ended. Shared with the key-based loop in `nexus-hs-reader`.
+pub use nexus_hs_reader::key_based::RunOutcome;
 
 /// Possible error types of an event processor run
 #[derive(Debug)]
