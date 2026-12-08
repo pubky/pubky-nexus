@@ -1,10 +1,10 @@
-use super::utils::test_reach_filter_with_posts;
+use super::utils::{assert_excludes_author, test_reach_filter_with_posts};
 use crate::{
     stream::post::{
         utils::{ids_in, verify_post_list},
         AMSTERDAM, BOGOTA, ROOT_PATH, TAG_LABEL_2,
     },
-    utils::{get_request, search_reach::STRANGER},
+    utils::get_request,
 };
 use anyhow::Result;
 
@@ -15,51 +15,27 @@ const START_TIME: usize = 1980477299321;
 const END_TIME: usize = 1980477299312;
 
 #[tokio_shared_rt::test(shared)]
-async fn test_stream_posts_following_includes_observer_in_matching_window() -> Result<()> {
-    // This window holds Amsterdam's own 00000039YD99Y / 00000039YD9B2 and posts
-    // by users she follows. A reach feed always carries the observer's own
-    // posts, so both groups come back.
+async fn test_stream_posts_following_excludes_observer_in_matching_window() -> Result<()> {
+    // This window contains Amsterdam's 00000039YD99Y / 00000039YD9B2 posts and
+    // posts by followed users. Before the fix, the observer injection returned
+    // both groups; now only followed-user posts remain.
     let path = format!(
         "{ROOT_PATH}?observer_id={AMSTERDAM}&source=following&viewer_id={AMSTERDAM}&start=1720000000000&end=1690000000000&limit=50"
     );
     let body = get_request(&path).await?;
     let ids = ids_in(&body);
 
+    assert_excludes_author(&body, AMSTERDAM, "following");
     assert!(
         ids.iter().any(|id| id == "00000039YD9C0"),
-        "the window must retain a known followed-user post, got {ids:?}"
+        "the regression window must retain a known followed-user post, got {ids:?}"
     );
-    for own in ["00000039YD99Y", "00000039YD9B2"] {
-        assert!(
-            ids.iter().any(|id| id == own),
-            "the following feed must include Amsterdam's own {own}, got {ids:?}"
-        );
-    }
+    assert!(
+        !ids.iter()
+            .any(|id| matches!(id.as_str(), "00000039YD99Y" | "00000039YD9B2")),
+        "the regression window must exclude Amsterdam's posts, got {ids:?}"
+    );
 
-    Ok(())
-}
-
-/// Redis path with an empty reach: reach_stranger (search-reach.cypher)
-/// follows nobody and has no followers, yet each reach feed still carries
-/// their own posts.
-#[tokio_shared_rt::test(shared)]
-async fn test_stream_posts_empty_reach_still_returns_own_posts() -> Result<()> {
-    for source in ["following", "followers", "friends"] {
-        let path = format!(
-            "{ROOT_PATH}?observer_id={STRANGER}&source={source}&viewer_id={STRANGER}&limit=10"
-        );
-        let body = get_request(&path).await?;
-        assert_eq!(
-            ids_in(&body),
-            [
-                "SRCHPOSTSTR04",
-                "SRCHPOSTSTR03",
-                "SRCHPOSTSTR02",
-                "SRCHPOSTSTR01"
-            ],
-            "source={source}"
-        );
-    }
     Ok(())
 }
 
@@ -115,11 +91,7 @@ async fn test_stream_posts_followers_with_start() -> Result<()> {
 
     assert!(body.is_array());
 
-    // Bogota's own 00000039YD9CE sits in the window: the feed carries it.
-    verify_post_list(
-        vec!["00000039YD9CE", "00000039YD9CY", "00000039YD9DA"],
-        body,
-    );
+    verify_post_list(vec!["00000039YD9CY", "00000039YD9DA"], body);
 
     Ok(())
 }
@@ -133,7 +105,7 @@ async fn test_stream_posts_followers_with_start_and_end() -> Result<()> {
 
     assert!(body.is_array());
 
-    verify_post_list(vec!["00000039YD9CE", "00000039YD9CY"], body);
+    verify_post_list(vec!["00000039YD9CY"], body);
 
     Ok(())
 }
@@ -148,16 +120,7 @@ async fn test_stream_posts_friend_with_start() -> Result<()> {
 
     assert!(body.is_array());
 
-    // Eixample's own 4ZCW1TGL5BKG7 and 7VNK1TGW5BKG1 are part of its friends feed.
-    verify_post_list(
-        vec![
-            "4ZCW1TGL5BKG7",
-            "00000039YD9CY",
-            "00000039YD9DA",
-            "7VNK1TGW5BKG1",
-        ],
-        body,
-    );
+    verify_post_list(vec!["00000039YD9CY", "00000039YD9DA"], body);
 
     Ok(())
 }
@@ -172,7 +135,7 @@ async fn test_stream_posts_friend_with_start_and_end() -> Result<()> {
 
     assert!(body.is_array());
 
-    verify_post_list(vec!["4ZCW1TGL5BKG7", "00000039YD9CY"], body);
+    verify_post_list(vec!["00000039YD9CY"], body);
 
     Ok(())
 }
@@ -182,6 +145,10 @@ async fn test_stream_posts_friend_with_start_and_end() -> Result<()> {
 // ##### REACH: FOLLOWING ####
 
 // Post order by timeline
+pub const POST_TA_ING: &str = "00000039YD9BM";
+pub const POST_TB_ING: &str = "00000039YD9C0";
+pub const POST_TC_ING: &str = "00000039YD9CE";
+pub const POST_TD_ING: &str = "00000039YD9DP";
 
 const START_TIMELINE: &str = "1729308318220";
 const END_TIMELINE: &str = "1693824190130";
@@ -197,14 +164,7 @@ async fn test_stream_posts_by_timeline_reach_following_with_tag() -> Result<()> 
         None,
         None,
         None,
-        &[
-            "00000039YD9BM",
-            "00000039YD9B2",
-            "00000039YD99Y",
-            "00000039YD9C0",
-            "00000039YD9CE",
-            "00000039YD9DP",
-        ],
+        &[POST_TA_ING, POST_TB_ING, POST_TC_ING, POST_TD_ING],
     )
     .await
 }
@@ -220,13 +180,7 @@ async fn test_stream_posts_by_timeline_reach_following_with_tag_and_start() -> R
         None,
         None,
         None,
-        &[
-            "00000039YD9B2",
-            "00000039YD99Y",
-            "00000039YD9C0",
-            "00000039YD9CE",
-            "00000039YD9DP",
-        ],
+        &[POST_TB_ING, POST_TC_ING, POST_TD_ING],
     )
     .await
 }
@@ -242,7 +196,7 @@ async fn test_stream_posts_by_timeline_reach_following_with_tag_start_and_skip()
         None,
         Some(2),
         None,
-        &["00000039YD9C0", "00000039YD9CE", "00000039YD9DP"],
+        &[POST_TD_ING],
     )
     .await
 }
@@ -259,7 +213,7 @@ async fn test_stream_posts_by_timeline_reach_following_with_tag_start_skip_and_l
         None,
         Some(1),
         Some(1),
-        &["00000039YD99Y"],
+        &[POST_TC_ING],
     )
     .await
 }
@@ -275,12 +229,7 @@ async fn test_stream_posts_by_timeline_reach_following_with_tag_and_end() -> Res
         Some(END_TIMELINE),
         None,
         None,
-        &[
-            "00000039YD9BM",
-            "00000039YD9B2",
-            "00000039YD99Y",
-            "00000039YD9C0",
-        ],
+        &[POST_TA_ING, POST_TB_ING],
     )
     .await
 }
@@ -296,7 +245,7 @@ async fn test_stream_posts_by_timeline_reach_following_with_tag_start_and_end() 
         Some(END_TIMELINE),
         None,
         None,
-        &["00000039YD9B2", "00000039YD99Y", "00000039YD9C0"],
+        &[POST_TB_ING],
     )
     .await
 }
@@ -304,6 +253,10 @@ async fn test_stream_posts_by_timeline_reach_following_with_tag_start_and_end() 
 // ##### REACH: FOLLOWERS ####
 
 // Post order by timeline
+pub const POST_TA_ER: &str = "00000039YD9B2";
+pub const POST_TB_ER: &str = "00000039YD99Y";
+pub const POST_TC_ER: &str = "00000039YD9CY";
+pub const POST_TD_ER: &str = "00000039YD9DA";
 
 const START_TIMELINE_ER: &str = "1709308315950";
 const END_TIMELINE_ER: &str = "1693823567900";
@@ -319,15 +272,7 @@ async fn test_stream_posts_by_timeline_reach_followers_with_tag() -> Result<()> 
         None,
         None,
         None,
-        &[
-            "00000039YD9BM",
-            "00000039YD9B2",
-            "00000039YD99Y",
-            "00000039YD9C0",
-            "00000039YD9CE",
-            "00000039YD9CY",
-            "00000039YD9DA",
-        ],
+        &[POST_TA_ER, POST_TB_ER, POST_TC_ER, POST_TD_ER],
     )
     .await
 }
@@ -343,13 +288,7 @@ async fn test_stream_posts_by_timeline_reach_followers_with_tag_and_start() -> R
         None,
         None,
         None,
-        &[
-            "00000039YD99Y",
-            "00000039YD9C0",
-            "00000039YD9CE",
-            "00000039YD9CY",
-            "00000039YD9DA",
-        ],
+        &[POST_TB_ER, POST_TC_ER, POST_TD_ER],
     )
     .await
 }
@@ -365,7 +304,7 @@ async fn test_stream_posts_by_timeline_reach_followers_with_tag_start_and_skip()
         None,
         Some(2),
         None,
-        &["00000039YD9CE", "00000039YD9CY", "00000039YD9DA"],
+        &[POST_TD_ER],
     )
     .await
 }
@@ -382,7 +321,7 @@ async fn test_stream_posts_by_timeline_reach_followers_with_tag_start_skip_and_l
         None,
         Some(1),
         Some(1),
-        &["00000039YD9C0"],
+        &[POST_TC_ER],
     )
     .await
 }
@@ -398,13 +337,7 @@ async fn test_stream_posts_by_timeline_reach_followers_with_tag_and_end() -> Res
         Some(END_TIMELINE_ER),
         None,
         None,
-        &[
-            "00000039YD9BM",
-            "00000039YD9B2",
-            "00000039YD99Y",
-            "00000039YD9C0",
-            "00000039YD9CE",
-        ],
+        &[POST_TA_ER, POST_TB_ER],
     )
     .await
 }
@@ -420,7 +353,7 @@ async fn test_stream_posts_by_timeline_reach_followers_with_tag_start_and_end() 
         Some(END_TIMELINE_ER),
         None,
         None,
-        &["00000039YD99Y", "00000039YD9C0", "00000039YD9CE"],
+        &[POST_TB_ER],
     )
     .await
 }
@@ -433,14 +366,18 @@ pub const POST_TB_FR: &str = "00000039YD9DA";
 const SELF_FOLLOW_GRAPH_TAG: &str = "reach-self-follow";
 
 #[tokio_shared_rt::test(shared)]
-async fn test_stream_posts_by_timeline_reach_friends_includes_observer_once() -> Result<()> {
-    // Unique tag on Eixample's own long post. The observer's posts are part of
-    // the friends feed (graph path, tag filter), and the historical self-follow
-    // must not return the post twice.
+async fn test_stream_posts_by_timeline_reach_friends_excludes_observer() -> Result<()> {
+    // Unique tag on Eixample's long post. The self-follow would put that post
+    // in friends unless the observer is excluded. Empty is the expected result;
+    // `test_reach_filter_with_posts` requires a non-empty list.
     let path =
         format!("{ROOT_PATH}?observer_id={EIXAMPLE}&source=friends&tags={SELF_FOLLOW_GRAPH_TAG}");
     let body = get_request(&path).await?;
-    verify_post_list(vec!["4ZCW1TGL5BKG7"], body);
+    let posts = body.as_array().expect("Post stream should be an array");
+    assert!(
+        posts.is_empty(),
+        "eixample's self-follow must not surface its own tagged post in friends, got {posts:?}"
+    );
     Ok(())
 }
 

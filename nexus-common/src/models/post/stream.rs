@@ -337,11 +337,10 @@ impl PostStream {
         }
 
         let started = std::time::Instant::now();
-        let result: ModelResult<Vec<(String, f64)>> = Self::get_scored_from_graph(
-            source, sorting, order, &tags, pagination, None, None, false,
-        )
-        .await
-        .map_err(Into::into);
+        let result: ModelResult<Vec<(String, f64)>> =
+            Self::get_scored_from_graph(source, sorting, order, &tags, pagination, None, None)
+                .await
+                .map_err(Into::into);
 
         if let Some((source, depth)) = wot {
             super::metrics::record_wot_result(
@@ -553,14 +552,11 @@ impl PostStream {
         kind: Option<KindFilter>,
         trust_rule: Option<TrustRule<'_>>,
     ) -> GraphResult<PostKeyStream> {
-        Self::get_scored_from_graph(
-            source, sorting, order, tags, pagination, kind, trust_rule, true,
-        )
-        .await
-        .map(PostKeyStream::from_scored_entries)
+        Self::get_scored_from_graph(source, sorting, order, tags, pagination, kind, trust_rule)
+            .await
+            .map(PostKeyStream::from_scored_entries)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn get_scored_from_graph(
         source: StreamSource,
         sorting: StreamSorting,
@@ -569,12 +565,10 @@ impl PostStream {
         pagination: Pagination,
         kind: Option<KindFilter>,
         trust_rule: Option<TrustRule<'_>>,
-        own_posts: bool,
     ) -> GraphResult<Vec<(String, f64)>> {
         let graph = get_neo4j_graph()?;
-        let query = queries::get::post_stream(
-            source, sorting, order, tags, pagination, kind, trust_rule, own_posts,
-        )?;
+        let query =
+            queries::get::post_stream(source, sorting, order, tags, pagination, kind, trust_rule)?;
 
         // The 10-second budget covers execution AND row streaming: execute()
         // only submits the query and the heavy work (ORDER BY materializes at
@@ -712,9 +706,9 @@ impl PostStream {
         skip: Option<usize>,
         limit: Option<usize>,
     ) -> ModelResult<PostKeyStream> {
-        let custom_limit = Some(MAX_REACH_AUTHORS);
+        let custom_limit = Some(200);
         let observer_id = source.get_observer();
-        let reach = match &source {
+        let user_ids = match &source {
             StreamSource::Following { observer_id } => {
                 Following::get_by_id(observer_id, None, custom_limit)
                     .await?
@@ -734,8 +728,10 @@ impl PostStream {
                     .0
             }
             _ => vec![],
-        };
-        let user_ids = reach_feed_authors(observer_id, reach);
+        }
+        .into_iter()
+        .filter(|user_id| Some(user_id.as_str()) != observer_id)
+        .collect::<Vec<_>>();
 
         if !user_ids.is_empty() {
             let post_keys = Self::get_posts_for_user_ids(
@@ -789,8 +785,8 @@ impl PostStream {
         ))
     }
 
-    // Streams for followers / followings / friends are expensive, so the
-    // caller bounds `user_ids` (`reach_feed_authors`).
+    // Streams for followers / followings / friends are expensive.
+    // We are truncating to the first 200 user_ids. We could also random draw 200.
     // TODO rethink, we could also fallback to graph
     async fn get_posts_for_user_ids(
         user_ids: &[&str],
@@ -800,7 +796,13 @@ impl PostStream {
         skip: Option<usize>,
         limit: Option<usize>,
     ) -> ModelResult<Vec<(String, f64)>> {
-        let truncated_user_ids: Vec<String> = user_ids.iter().map(|s| s.to_string()).collect();
+        // Limit the number of user IDs to process to the first 200
+        let max_user_ids = 200;
+        let truncated_user_ids: Vec<String> = user_ids
+            .iter()
+            .take(max_user_ids)
+            .map(|s| s.to_string())
+            .collect();
 
         // Bounded to protect the pool; `buffered` keeps equal-score ties in input
         // order through the stable re-sort below; items owned so the future stays `Send`.
@@ -1059,26 +1061,6 @@ impl PostStream {
     }
 }
 
-/// Most authors a Redis reach feed reads posts from.
-const MAX_REACH_AUTHORS: usize = 200;
-
-/// The authors a Redis reach feed (`following`, `followers`, `friends`) reads:
-/// the observer first, then their reach without the observer, capped at
-/// `MAX_REACH_AUTHORS`. First in line so the cap never drops the observer's
-/// own posts, and present even when the reach is empty.
-fn reach_feed_authors(observer_id: Option<&str>, reach: Vec<String>) -> Vec<String> {
-    observer_id
-        .map(str::to_string)
-        .into_iter()
-        .chain(
-            reach
-                .into_iter()
-                .filter(|user_id| Some(user_id.as_str()) != observer_id),
-        )
-        .take(MAX_REACH_AUTHORS)
-        .collect()
-}
-
 /// Orders entries as one sorted set would: by score, ties by member, each
 /// member once.
 fn merge_scored(mut merged: Vec<(String, f64)>, order: &SortOrder) -> Vec<(String, f64)> {
@@ -1096,35 +1078,6 @@ fn merge_scored(mut merged: Vec<(String, f64)>, order: &SortOrder) -> Vec<(Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn users(n: usize) -> Vec<String> {
-        (0..n).map(|i| format!("u{i}")).collect()
-    }
-
-    #[test]
-    fn test_reach_feed_authors_puts_observer_first_within_the_cap() {
-        // A full reach: the observer still leads and the cap holds.
-        let authors = reach_feed_authors(Some("obs"), users(MAX_REACH_AUTHORS));
-        assert_eq!(authors.len(), MAX_REACH_AUTHORS);
-        assert_eq!(authors[0], "obs");
-        assert_eq!(authors[1], "u0");
-        assert_eq!(authors.last().map(String::as_str), Some("u198"));
-    }
-
-    #[test]
-    fn test_reach_feed_authors_keeps_observer_for_an_empty_reach() {
-        assert_eq!(reach_feed_authors(Some("obs"), vec![]), vec!["obs"]);
-    }
-
-    #[test]
-    fn test_reach_feed_authors_lists_observer_once() {
-        let reach = vec!["a".to_string(), "obs".to_string(), "b".to_string()];
-        assert_eq!(
-            reach_feed_authors(Some("obs"), reach),
-            vec!["obs", "a", "b"]
-        );
-        assert_eq!(reach_feed_authors(None, vec!["a".to_string()]), vec!["a"]);
-    }
 
     #[test]
     fn test_merge_scored_orders_like_one_sorted_set() {
