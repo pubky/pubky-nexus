@@ -17,8 +17,7 @@ use nexus_common::utils::test_utils::random_pubky_id;
 use nexus_common::WatcherConfig;
 use nexus_watcher::errors::EventProcessorError;
 use nexus_watcher::events::retry::{InitialBackoff, RetryScheduler};
-use nexus_watcher::events::EventHandler;
-use nexus_watcher::events::{Event, EventType};
+use nexus_watcher::events::{DefaultEventHandler, Event, EventHandler, EventType, ParseResult};
 use nexus_watcher::homeserver::{HomeserverClient, HsError, HsErrorKind, HsStreamEvent};
 use nexus_watcher::service::indexer::{KeyBasedEventProcessor, RunError, TEventProcessor};
 use nexus_watcher::service::runner::{UserNotFoundBackoff, UserResumePoints};
@@ -27,6 +26,10 @@ use nexus_watcher::service::{
     KeyBasedEventProcessorRunner, TEventProcessorRunner, KEY_BASED_RUN_BUDGET,
 };
 use pubky::{Keypair, PubkyResource, PublicKey};
+use pubky_social_specs::legacy_v0::traits::{HashId, TimestampId};
+use pubky_social_specs::legacy_v0::{
+    blob_uri_builder, file_uri_builder, PubkyAppBlob, PubkyAppFile,
+};
 use pubky_social_specs::PubkyId;
 use tokio::sync::watch;
 
@@ -1178,6 +1181,54 @@ async fn key_based_processor_leaves_events_of_a_user_bound_elsewhere_during_the_
     let (handled, cursor) = read_while_the_mapping_changes(MappingChange::BoundElsewhere).await?;
 
     assert_eq!((handled, cursor), (0, Some(10)));
+
+    Ok(())
+}
+
+/// The handler [`DefaultEventHandler::from_config`] builds resolves users' homeservers
+/// through its client: a file whose source user the client resolves to a blacklisted
+/// homeserver is refused, without any network.
+#[tokio_shared_rt::test(shared)]
+async fn test_handler_from_config_resolves_homeservers_through_its_client() -> Result<()> {
+    setup().await?;
+
+    let blacklisted_hs = random_pubky_id();
+    let source_user = Keypair::random();
+    let blob_uri = blob_uri_builder(
+        source_user.public_key().z32(),
+        PubkyAppBlob::new(b"blob".to_vec()).create_id(),
+    );
+    let file = PubkyAppFile {
+        name: "file".to_string(),
+        content_type: "text/plain".to_string(),
+        src: blob_uri,
+        size: 4,
+        created_at: Utc::now().timestamp_millis(),
+    };
+    let file_uri = file_uri_builder(random_pubky_id().to_string(), file.create_id());
+    let client = Arc::new(
+        MockHomeserverClient::default()
+            .with_homeserver_of(source_user, blacklisted_hs.clone())
+            .with_resource(&file_uri, serde_json::to_vec(&file)?),
+    );
+    let mut config = WatcherConfig::default();
+    config.stack.net.external_hs_pk_blacklist = vec![blacklisted_hs.clone()];
+    let files = tempfile::TempDir::new()?;
+    config.stack.files_path = files.path().to_path_buf();
+    let handler = DefaultEventHandler::from_config(&config, client);
+
+    let ParseResult::Parsed(event) = Event::parse_event(&format!("PUT {file_uri}"))? else {
+        panic!("the file event should parse");
+    };
+    let err = handler
+        .handle(&event, &random_pubky_id())
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&err, EventProcessorError::HsBlacklisted { hs_id } if *hs_id == blacklisted_hs.to_string()),
+        "{err:?}"
+    );
 
     Ok(())
 }

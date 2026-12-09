@@ -1,18 +1,13 @@
 use nexus_common::db::{fetch_row_from_graph, queries, GraphResult};
 
-/// A user's homeserver mapping, classified relative to a processor's HS: the
-/// `HOSTED_BY` edge, or the homeserver the user publishes while they have no edge.
+/// A user's homeserver mapping, the `HOSTED_BY` edge, classified relative to a
+/// processor's HS.
 ///
 /// The `stale` flag is only carried where it is meaningful: a stale mapping means
 /// the user's published HS has diverged from the stored one (see
 /// [`set_user_homeserver_stale`](nexus_common::db::queries::put::set_user_homeserver_stale)).
 #[derive(Clone, Debug, PartialEq)]
 pub enum HsMapping {
-    /// The user has no `HOSTED_BY` edge and the lookup found no published homeserver.
-    /// On pubky 0.9.3 a DHT or relay failure also surfaces as no homeserver, and a failed
-    /// lookup or an answer signed by another key counts the same, so this does not prove
-    /// the user publishes none.
-    Unresolved,
     /// The user is mapped to this processor's HS.
     Current { stale: bool },
     /// The user is mapped to a different HS.
@@ -96,7 +91,6 @@ mod tests {
             (Some(HsMapping::Current { stale: false }), true),
             (Some(HsMapping::Current { stale: true }), false),
             (Some(other), false),
-            (Some(HsMapping::Unresolved), false),
             (None, false),
         ];
 
@@ -113,7 +107,6 @@ mod tests {
         let cases = [
             (Some(HsMapping::Current { stale: false }), true),
             (Some(HsMapping::Current { stale: true }), true),
-            (Some(HsMapping::Unresolved), true),
             (None, true),
             (Some(other), false),
         ];

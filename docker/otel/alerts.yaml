@@ -22,12 +22,3 @@ groups:
         annotations:
           summary: "Nexus is reporting Neo4j query errors"
           description: "{{ $value | printf \"%.2f\" }} Neo4j query errors/s over the last 5 minutes."
-
-      - alert: NexusWatcherCursorStalled
-        expr: increase(watcher_primary_hs_cursor_stalled_total[15m]) > 0
-        for: 0m
-        labels:
-          severity: warning
-        annotations:
-          summary: "Nexus watcher cursor is stalled"
-          description: "The primary homeserver cursor did not advance during the last 15 minutes."
