@@ -237,7 +237,7 @@ crate's examples and tests only, until a second Indexer exists.
   is the shutdown signal in public signatures, and `Run::event_span` returns a
   `tracing::Span`.
 
-- **Dependencies:** `async-trait`, `bytes`, `futures`, `pubky` (0.18), `reqwest`, `thiserror`,
+- **Dependencies:** `async-trait`, `bytes`, `futures`, `pubky` (0.19), `reqwest`, `thiserror`,
   `tokio`, `tracing`. No feature flags. `#![warn(missing_docs)]` and
   `#![warn(missing_debug_implementations)]` hold for the whole crate.
 

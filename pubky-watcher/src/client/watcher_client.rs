@@ -27,10 +27,6 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// Waits between the retries of a rate-limited Read of an Event stream.
 const READ_STREAM_429_BACKOFF_SECS: [u64; 3] = [1, 2, 3];
 
-/// How the SDK's stream error starts when an Event is over [`MAX_STREAM_EVENT_SIZE`]: the
-/// SDK (`pubky` 0.18) gives that error no type of its own.
-const SDK_EVENT_TOO_LARGE: &str = "SSE event exceeds the configured limit";
-
 /// A Stream event: an Event read from an Event stream. Besides what every Event names, it
 /// carries its User pubkey and its own Cursor.
 /// Returned by [`StreamReader::read_stream`].
@@ -427,15 +423,13 @@ where
 
 /// Classifies an error an Event stream's response gave in place of an Event.
 fn stream_failure(error: pubky::Error) -> HsErrorKind {
-    match &error {
-        pubky::Error::Request(RequestError::Validation { message })
-            if message.starts_with(SDK_EVENT_TOO_LARGE) =>
-        {
+    match error {
+        pubky::Error::Request(RequestError::Oversized { limit, .. }) => {
             // The SDK stops reading at the cap, so the Event's size is only known to be over it
-            let max = MAX_STREAM_EVENT_SIZE as u64;
+            let max = limit as u64;
             HsErrorKind::TooLarge { got: max + 1, max }
         }
-        _ => HsErrorKind::transport(error),
+        error => HsErrorKind::transport(error),
     }
 }
 
@@ -1293,10 +1287,9 @@ mod tests {
     /// too large.
     #[tokio::test]
     async fn stream_event_over_the_size_cap_fails_the_read_as_too_large() {
-        let error = pubky::Error::from(RequestError::Validation {
-            message: format!(
-                "SSE event exceeds the configured limit of {MAX_STREAM_EVENT_SIZE} bytes"
-            ),
+        let error = pubky::Error::from(RequestError::Oversized {
+            limit: MAX_STREAM_EVENT_SIZE,
+            label: "SSE event".into(),
         });
         let user = pubky::Keypair::random().public_key();
         let mut stream = futures::stream::iter([stream_event(1), Err(error)]);
