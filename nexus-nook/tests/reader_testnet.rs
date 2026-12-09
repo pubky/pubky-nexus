@@ -13,7 +13,7 @@ use nexus_hs_reader::homeserver::{
 use nexus_hs_reader::pkdns::{PkdnsHomeserverResolver, PkdnsRecord};
 use nexus_hs_reader::{HomeserverBackoff, PubkyClientResult};
 use nexus_nook::index::Entry;
-use nexus_nook::reader::{NookReader, ReaderOptions, ACTIVITY_GROUP};
+use nexus_nook::reader::{NookReader, ReaderOptions, ACTIVITY_GROUP, SOCIAL_PATHS};
 use nexus_nook::store::{ScopeKey, UserIndex, FOLLOWS_PREFIX, GRAPH_GROUP};
 use pubky::{ClientId, Keypair, PubkyResource, PubkySession, PublicKey};
 use pubky_social_specs::{validate_timestamp_id_format, PubkyId};
@@ -51,6 +51,8 @@ fn post_path(micros: u64) -> String {
 struct Watched {
     inner: PubkyHomeserverClient,
     asked: Mutex<Vec<Vec<PublicKey>>>,
+    /// The paths each stream request asked for: `/pub/` for a read without a filter.
+    paths: Mutex<Vec<Vec<String>>>,
     down: AtomicBool,
 }
 
@@ -73,6 +75,7 @@ impl Watched {
 
     /// Every request since the last call, by the users it asked for.
     fn take_requests(&self) -> Vec<Vec<PublicKey>> {
+        self.paths.lock().unwrap().clear();
         std::mem::take(&mut *self.asked.lock().unwrap())
     }
 }
@@ -118,6 +121,7 @@ impl HomeserverClient for Watched {
             .lock()
             .unwrap()
             .push(users.iter().map(|(user, _)| user.clone()).collect());
+        self.paths.lock().unwrap().push(vec!["/pub/".into()]);
         self.inner.user_events_grouped(hs, users, limit).await
     }
 
@@ -134,6 +138,10 @@ impl HomeserverClient for Watched {
             .lock()
             .unwrap()
             .push(users.iter().map(|(user, _)| user.clone()).collect());
+        self.paths
+            .lock()
+            .unwrap()
+            .push(paths.iter().map(|path| path.to_string()).collect());
         self.inner
             .events_under(hs, users, paths, limit, reverse)
             .await
@@ -241,6 +249,7 @@ async fn reads_circle_members_once_backs_off_quiet_people_and_stopped_homeserver
     let watched = Arc::new(Watched {
         inner: PubkyHomeserverClient::new(Arc::new(pubky.clone()), 1024 * 1024),
         asked: Mutex::new(Vec::new()),
+        paths: Mutex::new(Vec::new()),
         down: AtomicBool::new(false),
     });
     let options = ReaderOptions {
@@ -318,6 +327,13 @@ async fn reads_circle_members_once_backs_off_quiet_people_and_stopped_homeserver
         "Carol asked for twice in a round: {asks:?}"
     );
     assert_eq!(asks.iter().sum::<usize>(), 1, "{asks:?}");
+    // The rounds ask homeservers only for what the indexes keep.
+    let filters = std::mem::take(&mut *watched.paths.lock().unwrap());
+    assert!(!filters.is_empty());
+    assert!(
+        filters.iter().all(|asked| asked.as_slice() == SOCIAL_PATHS),
+        "{filters:?}"
+    );
     for seed in [alice, bob] {
         let activity = live(&reader, seed, carol, &hs, ACTIVITY_GROUP);
         assert!(

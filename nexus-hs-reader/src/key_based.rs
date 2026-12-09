@@ -113,6 +113,10 @@ pub struct KeyBasedReader<E> {
     /// Skips users whose reads keep bringing nothing for more and more runs; `None` reads every
     /// user every run, as the watcher does.
     pub quiet: Option<Arc<QuietBackoff>>,
+    /// Reads only events under these paths (a trailing slash for a directory, else one file), so
+    /// the homeserver sends none the caller would drop; `None` reads everything under `/pub/`, as
+    /// the watcher does.
+    pub paths: Option<&'static [&'static str]>,
 }
 
 impl<E: ReadError> KeyBasedReader<E> {
@@ -185,10 +189,22 @@ impl<E: ReadError> KeyBasedReader<E> {
                 .map(|(_, user_pk, cursor)| ((*user_pk).clone(), cursor.id()))
                 .collect();
             let last = chunk.last().map_or(0, |(index, _, _)| *index);
-            let read = self
-                .client
-                .user_events_grouped(&self.homeserver_id, &asked, self.limit)
-                .await;
+            let read = match self.paths {
+                None => {
+                    self.client
+                        .user_events_grouped(&self.homeserver_id, &asked, self.limit)
+                        .await
+                }
+                Some(paths) => {
+                    let asked: Vec<(PublicKey, Option<u64>)> = asked
+                        .into_iter()
+                        .map(|(user, cursor)| (user, Some(cursor)))
+                        .collect();
+                    self.client
+                        .events_under(&self.homeserver_id, &asked, paths, self.limit, false)
+                        .await
+                }
+            };
             let read = match read {
                 Ok(read) => read,
                 Err(error) => {
@@ -347,10 +363,24 @@ impl<E: ReadError> KeyBasedReader<E> {
         cursor: EventCursor,
         deadline: Instant,
     ) -> Result<(), E> {
-        let stream_events = self
-            .client
-            .user_events(&self.homeserver_id, user_pk, cursor.id(), self.limit)
-            .await?;
+        let stream_events = match self.paths {
+            None => {
+                self.client
+                    .user_events(&self.homeserver_id, user_pk, cursor.id(), self.limit)
+                    .await?
+            }
+            Some(paths) => {
+                let asked = [(user_pk.clone(), Some(cursor.id()))];
+                let read = self
+                    .client
+                    .events_under(&self.homeserver_id, &asked, paths, self.limit, false)
+                    .await?;
+                match read.users.into_iter().next() {
+                    Some((_, events)) => events?,
+                    None => Vec::new(),
+                }
+            }
+        };
         self.process_fetched(user_pk, cursor, stream_events, true, deadline)
             .await
     }

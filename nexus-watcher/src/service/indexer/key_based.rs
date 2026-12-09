@@ -105,6 +105,7 @@ impl TEventProcessor for KeyBasedEventProcessor {
             budget: self.budget,
             grouped: false,
             quiet: None,
+            paths: None,
         };
         reader.run().await
     }

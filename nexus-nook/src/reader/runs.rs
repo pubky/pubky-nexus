@@ -16,6 +16,8 @@ pub const GRAPH_PATHS: [&str; 2] = [FOLLOWS_PREFIX, PROFILE_PATH];
 /// The social folder's group read from the window on: posts and tags.
 pub const ACTIVITY_PATHS: [&str; 2] = [POSTS_PREFIX, TAGS_PREFIX];
 pub const ACTIVITY_GROUP: &str = "activity";
+/// Every path the social folder indexes: what the reader asks homeservers for.
+pub const SOCIAL_PATHS: [&str; 4] = [FOLLOWS_PREFIX, PROFILE_PATH, POSTS_PREFIX, TAGS_PREFIX];
 
 const PROFILE_PATH: &str = "/pub/social/v1/profile.json";
 const POSTS_PREFIX: &str = "/pub/social/v1/posts/";

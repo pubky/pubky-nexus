@@ -32,7 +32,9 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
-pub use runs::{group_of, run_of, written_at_micros, ACTIVITY_GROUP, ACTIVITY_PATHS, GRAPH_PATHS};
+pub use runs::{
+    group_of, run_of, written_at_micros, ACTIVITY_GROUP, ACTIVITY_PATHS, GRAPH_PATHS, SOCIAL_PATHS,
+};
 
 use crate::index::merge::{compact_runs, coverage_of_runs};
 use crate::index::{Mark, Run};
@@ -229,6 +231,10 @@ impl State {
                 };
             }
         }
+        // Dropping a homeserver can bring a person's graph on another one into use, and its follows into circles.
+        // After the reset above, so what the reader held from the dropped homeserver is not attached again.
+        let seeds: Vec<String> = self.store.seeds().map(str::to_owned).collect();
+        self.grow(seeds);
     }
 }
 
@@ -543,6 +549,7 @@ impl NookReader {
                 budget: self.options.budget,
                 grouped: true,
                 quiet: Some(self.quiet.clone()),
+                paths: Some(&SOCIAL_PATHS),
             };
             tasks.spawn(async move { (homeserver, reader.run().await) });
         }
@@ -1387,6 +1394,44 @@ mod tests {
         assert!(
             circle.contains(&carol) && circle.contains(&dave),
             "{circle:?}"
+        );
+    }
+
+    /// Dropping the homeserver a person's graph was used from brings their graph on another homeserver into use: the
+    /// people it follows join the circle and are read.
+    #[tokio::test]
+    async fn a_dropped_homeserver_reads_the_people_behind_the_graph_left() {
+        let reader = reader(Scripted::new(TIMEOUT));
+        let (alice, carol, dave, erin) = (key(), key(), key(), key());
+        let (home, chosen, other) = (key(), key(), key());
+        let mut index = UserIndex::empty(&alice);
+        index
+            .add_runs(&[
+                follows(&alice, &home, 5, &[&carol]),
+                follows(&carol, &chosen, 5, &[&dave]),
+                follows(&carol, &other, 5, &[&erin]),
+            ])
+            .unwrap();
+        index.resolved.insert(
+            carol.clone(),
+            Resolved {
+                homeserver: chosen.clone(),
+                signed_at: 10,
+                resolved_at: 10,
+            },
+        );
+        reader.add_user(index).await;
+        assert!(circle(&reader, &alice).contains(&dave));
+
+        reader.state().forget_homeserver(&chosen);
+        let circle = circle(&reader, &alice);
+        assert!(
+            circle.contains(&erin) && !circle.contains(&dave),
+            "{circle:?}"
+        );
+        assert!(
+            reader.state().people.contains_key(&erin),
+            "a person who joins a circle is someone the reader reads"
         );
     }
 

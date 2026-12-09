@@ -81,15 +81,11 @@ impl IndexStore {
         Some(loaded.index)
     }
 
-    /// Drops from every index what it holds of `homeserver` (see [`UserIndex::drop_homeserver`]), and works the
-    /// circles out again.
+    /// Drops from every index what it holds of `homeserver` (see [`UserIndex::drop_homeserver`]). The circles are not
+    /// worked out again: see [`IndexStore::recircle`], whose gains the caller has to read.
     pub fn drop_homeserver(&mut self, homeserver: &str) {
-        let seeds: Vec<String> = self.users.keys().cloned().collect();
-        for seed in seeds {
-            if let Some(loaded) = self.users.get_mut(&seed) {
-                loaded.index.drop_homeserver(homeserver);
-            }
-            self.recircle(&seed);
+        for loaded in self.users.values_mut() {
+            loaded.index.drop_homeserver(homeserver);
         }
     }
 
