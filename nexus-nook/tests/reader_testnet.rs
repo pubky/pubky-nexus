@@ -33,6 +33,8 @@ fn timestamp_id(micros: u64) -> String {
     id
 }
 
+const PROFILE: &str = "/pub/social/v1/profile.json";
+
 fn now_micros() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -222,6 +224,7 @@ async fn reads_circle_members_once_backs_off_quiet_people_and_stopped_homeserver
     put(&sessions[0], &format!("{FOLLOWS_PREFIX}{carol}.json")).await?;
     put(&sessions[1], &format!("{FOLLOWS_PREFIX}{carol}.json")).await?;
     put(&sessions[2], &format!("{FOLLOWS_PREFIX}{dave}.json")).await?;
+    put(&sessions[2], PROFILE).await?;
 
     // Carol posted 40 days ago, inside the window, and wrote a tag; then deleted the newer post.
     let day = 86_400_000_000;
@@ -262,11 +265,16 @@ async fn reads_circle_members_once_backs_off_quiet_people_and_stopped_homeserver
         );
 
         let graph = live(&reader, seed, carol, &hs, GRAPH_GROUP);
-        assert_eq!(paths(&graph), [format!("{FOLLOWS_PREFIX}{dave}.json")]);
-        let Entry::Record { hash, .. } = &graph[0] else {
-            panic!("{graph:?}");
-        };
-        assert!(hash.is_some(), "a PUT keeps the stream's content hash");
+        assert_eq!(
+            paths(&graph),
+            [format!("{FOLLOWS_PREFIX}{dave}.json").as_str(), PROFILE]
+        );
+        for entry in &graph {
+            let Entry::Record { hash, .. } = entry else {
+                panic!("{graph:?}");
+            };
+            assert!(hash.is_some(), "a PUT keeps the stream's content hash");
+        }
 
         let activity = live(&reader, seed, carol, &hs, ACTIVITY_GROUP);
         assert!(
@@ -317,7 +325,7 @@ async fn reads_circle_members_once_backs_off_quiet_people_and_stopped_homeserver
             "{activity:?}"
         );
         let graph = live(&reader, seed, carol, &hs, GRAPH_GROUP);
-        assert!(graph.is_empty(), "{graph:?}");
+        assert_eq!(paths(&graph), [PROFILE], "only the profile is left live");
         assert!(tombstoned(
             &reader,
             seed,

@@ -347,8 +347,12 @@ impl NookReader {
 
     /// Takes `index`, a user's loaded saved index, after checking its marks. A homeserver that answers without its
     /// mark's event was restored: what every index holds of it is dropped and read again. A check that fails keeps the
-    /// runs and is tried again each round. Its circle's people are read from the next round.
+    /// runs and is tried again each round. Its circle's people are read from the next round; the user themselves every
+    /// round, never backed off as quiet, so their own writes show at once.
     pub async fn add_user(&self, mut index: UserIndex) {
+        if let Ok(seed) = index.seed.parse::<PublicKey>() {
+            self.quiet.exempt(&seed).await;
+        }
         let rows: Vec<(String, Mark)> = index
             .homeservers
             .values()
@@ -1413,6 +1417,21 @@ mod tests {
             !known.caught_up,
             "read again from the start on the new homeserver"
         );
+    }
+
+    /// The Nook's own users are read every round, however quiet; the people in their circles back off.
+    #[tokio::test]
+    async fn the_nooks_own_users_are_never_quiet() {
+        let reader = reader(Scripted::new(EMPTY));
+        let (alice, hs) = (key(), key());
+        caught_up(&reader, &alice, &hs, Vec::new());
+        reader.add_user(UserIndex::empty(&alice)).await;
+        let (_stop, shutdown) = watch::channel(false);
+        for _ in 0..3 {
+            reader.round(&shutdown).await;
+        }
+        let alice_pk: PublicKey = alice.parse().unwrap();
+        assert!(!reader.quiet.consume_skip(&alice_pk).await);
     }
 
     /// A user a capped grouped response brought nothing of is not taken for quiet; one an uncapped response brought

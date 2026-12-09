@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use pubky::PublicKey;
 use tokio::sync::Mutex;
@@ -11,10 +11,11 @@ const MAX_SKIPS: u32 = 16;
 /// Most people in a circle write rarely, so reading each of them every run spends requests on
 /// empty answers. After `n` reads in a row that brought nothing, a user is skipped for `2^(n-1)`
 /// runs, capped at [`MAX_SKIPS`]: they are still read, less often. A read that brings events
-/// clears the user's state.
+/// clears the user's state. Exempt users are read every run, however quiet.
 #[derive(Default)]
 pub struct QuietBackoff {
     inner: Mutex<HashMap<PublicKey, QuietEntry>>,
+    exempt: Mutex<HashSet<PublicKey>>,
 }
 
 #[derive(Default)]
@@ -38,8 +39,17 @@ impl QuietBackoff {
         }
     }
 
+    /// Reads the user every run from now on, however quiet: someone whose own writes must show at once.
+    pub async fn exempt(&self, user_pk: &PublicKey) {
+        self.exempt.lock().await.insert(user_pk.clone());
+        self.inner.lock().await.remove(user_pk);
+    }
+
     /// Records a read of the user that brought nothing.
     pub async fn record_empty(&self, user_pk: &PublicKey) {
+        if self.exempt.lock().await.contains(user_pk) {
+            return;
+        }
         let mut map = self.inner.lock().await;
         let entry = map.entry(user_pk.clone()).or_default();
         entry.empty_reads = entry.empty_reads.saturating_add(1);
@@ -82,6 +92,22 @@ mod tests {
             skips.push(skipped_runs(&backoff, &pk).await);
         }
         assert_eq!(skips, [1, 2, 4, 8, 16, 16, 16, 16]);
+    }
+
+    #[tokio::test]
+    async fn an_exempt_user_is_never_skipped() {
+        let backoff = QuietBackoff::default();
+        let pk = random_pk();
+        backoff.record_empty(&pk).await;
+        backoff.exempt(&pk).await;
+        assert!(
+            !backoff.consume_skip(&pk).await,
+            "exempting clears a backoff in progress"
+        );
+        for _ in 0..4 {
+            backoff.record_empty(&pk).await;
+            assert!(!backoff.consume_skip(&pk).await);
+        }
     }
 
     #[tokio::test]
