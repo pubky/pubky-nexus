@@ -19,6 +19,8 @@ mod clock;
 mod runs;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+use base64::Engine;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -42,7 +44,7 @@ pub use runs::{
 };
 
 use crate::index::merge::{compact_runs, coverage_of_runs};
-use crate::index::{Mark, Run};
+use crate::index::{HomeserverRow, IndexFile, Mark, Run};
 use crate::store::{IndexStore, UserIndex, GRAPH_GROUP};
 
 /// What a person's public tree is read under, to find their newest event.
@@ -117,6 +119,9 @@ struct State {
     people: HashMap<String, Person>,
     /// Per homeserver, the dates of the writes read there.
     clocks: HashMap<String, Clock>,
+    /// Per homeserver read, the log the reader names it by and the highest event it read there: what its files say
+    /// they were read from.
+    logs: HashMap<String, HomeserverRow>,
 }
 
 impl State {
@@ -125,6 +130,7 @@ impl State {
     fn date<'a>(&mut self, homeserver: &str, events: impl IntoIterator<Item = &'a HsStreamEvent>) {
         let now = now_micros();
         for event in events {
+            self.note(homeserver, event);
             if event.event_type != EventType::Put {
                 continue;
             }
@@ -134,6 +140,25 @@ impl State {
                     .or_default()
                     .add(event.cursor, at, now);
             }
+        }
+    }
+
+    /// Notes an event read on `homeserver`: the first read names its log, and the highest event read is its mark.
+    fn note(&mut self, homeserver: &str, event: &HsStreamEvent) {
+        let row = self
+            .logs
+            .entry(homeserver.to_owned())
+            .or_insert_with(|| HomeserverRow {
+                homeserver: homeserver.to_owned(),
+                epoch: contact_epoch(now_micros() / 1000),
+                mark: None,
+            });
+        if row
+            .mark
+            .as_ref()
+            .is_none_or(|mark| event.cursor > mark.cursor.0)
+        {
+            row.mark = Some(mark_of(event));
         }
     }
 
@@ -258,6 +283,11 @@ impl State {
         self.store.drop_homeserver(homeserver);
         // The dates it knows may be of events the restored log no longer holds.
         self.clocks.remove(homeserver);
+        // A restored log is another log: what is read there from now on is named anew.
+        if let Some(row) = self.logs.get_mut(homeserver) {
+            row.epoch = restore_epoch(&row.epoch, now_micros() / 1000);
+            row.mark = None;
+        }
         for known in self.people.values_mut() {
             if known.homeserver.as_deref() == Some(homeserver) {
                 let home_signed_at = known.home_signed_at;
@@ -396,6 +426,7 @@ impl NookReader {
                 store: IndexStore::new(hops),
                 people: HashMap::new(),
                 clocks: HashMap::new(),
+                logs: HashMap::new(),
             })),
             hs_backoff: Arc::new(HomeserverBackoff::default()),
             quiet: Arc::new(QuietBackoff::default()),
@@ -1234,6 +1265,57 @@ fn home_of(store: &IndexStore, person: &str) -> Option<(String, u64)> {
         .or(graph_on.map(|homeserver| (homeserver, 0)))
 }
 
+/// The mark of an event read: the event, as files name the highest one read on a homeserver.
+fn mark_of(event: &HsStreamEvent) -> Mark {
+    Mark {
+        cursor: crate::index::Cursor(event.cursor),
+        author: event.owner().z32(),
+        event_type: match event.event_type {
+            EventType::Put => crate::index::EventType::Put,
+            EventType::Del => crate::index::EventType::Del,
+        },
+        path: event.path().to_owned(),
+        hash: event
+            .content_hash()
+            .map(|hash| base64::engine::general_purpose::STANDARD.encode(hash)),
+    }
+}
+
+/// 8 base-36 digits, different for every call in this process.
+fn name_part() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos() as u64)
+        ^ CALLS
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut value = seed.wrapping_mul(0xbf58_476d_1ce4_e5b9) % 36u64.pow(8);
+    let mut digits = [b'0'; 8];
+    for digit in digits.iter_mut().rev() {
+        *digit = b"0123456789abcdefghijklmnopqrstuvwxyz"[(value % 36) as usize];
+        value /= 36;
+    }
+    String::from_utf8(digits.to_vec()).unwrap_or_default()
+}
+
+/// The name of a homeserver's log read for the first time (pubky-app `contactEpoch`).
+fn contact_epoch(now_ms: i64) -> String {
+    format!("c{}.{}", now_ms.max(0), name_part())
+}
+
+/// The name of the log after a restore of the log named `previous`: newer than it, whatever the clock says (pubky-app
+/// `restoreEpoch`).
+fn restore_epoch(previous: &str, now_ms: i64) -> String {
+    let after = previous
+        .strip_prefix('r')
+        .and_then(|rest| rest.split_once('.'))
+        .and_then(|(ms, _)| ms.parse::<i64>().ok())
+        .map_or(0, |ms| ms + 1);
+    format!("r{}.{}", after.max(now_ms.max(0)), name_part())
+}
+
 fn now_micros() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1300,6 +1382,143 @@ impl ReadError for ReaderError {
             expected_user_id: expected_user_id.into(),
             event_user_id,
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::writer::IndexSource for NookReader {
+    fn snapshot(&self, seed: &str) -> Option<crate::writer::Snapshot> {
+        let state = self.state();
+        let loaded = state.store.get(seed)?;
+        let members = loaded.circle.clone();
+        let scopes: BTreeMap<_, _> = loaded
+            .index
+            .scopes
+            .iter()
+            .filter(|(key, _)| members.contains_key(&key.author))
+            .map(|(key, runs)| (key.clone(), runs.clone()))
+            .collect();
+        let named: HashSet<&str> = scopes.keys().map(|key| key.homeserver.as_str()).collect();
+        // A homeserver the reader read is named by its own log; one it only knows from the files, by theirs. The mark
+        // is the higher of the two: runs came from both, and a mark lies at or above every run, however the reader's
+        // first read of the homeserver and the files' runs fell in time.
+        let homeservers = named
+            .iter()
+            .filter_map(|homeserver| {
+                let loaded_row = loaded.index.homeservers.get(*homeserver);
+                let mut row = state.logs.get(*homeserver).or(loaded_row)?.clone();
+                if let Some(loaded_row) = loaded_row {
+                    crate::store::raise_mark(&mut row, loaded_row);
+                }
+                Some((homeserver.to_string(), row))
+            })
+            .collect();
+        let clocks = named
+            .iter()
+            .filter_map(|homeserver| {
+                Some((
+                    homeserver.to_string(),
+                    state.clocks.get(*homeserver)?.clone(),
+                ))
+            })
+            .collect();
+        Some(crate::writer::Snapshot {
+            seed: seed.to_owned(),
+            hops: state.store.hops(),
+            window_days: self.options.window_days as f64,
+            resolved: loaded
+                .index
+                .resolved
+                .iter()
+                .filter(|(user, _)| members.contains_key(*user))
+                .map(|(user, resolved)| (user.clone(), resolved.clone()))
+                .collect(),
+            members,
+            homeservers,
+            scopes,
+            clocks,
+        })
+    }
+
+    /// Checks each homeserver's mark once, then adds the runs of the homeservers that hold theirs. A homeserver that
+    /// answered without the marked event was restored: its runs stay out. One that did not answer leaves the file
+    /// pending.
+    async fn take_in(&self, seed: &str, files: &[IndexFile]) -> crate::writer::TakenIn {
+        // Per homeserver, each mark checked and its answer: two files can name different events at one cursor.
+        let mut checks: Vec<(String, Mark, MarkCheck)> = Vec::new();
+        let mut taken = crate::writer::TakenIn::default();
+        for file in files {
+            let mut left_out = HashSet::new();
+            let mut refuted = false;
+            for row in &file.homeservers {
+                let Some(mark) = &row.mark else {
+                    continue;
+                };
+                let known = checks
+                    .iter()
+                    .find(|(homeserver, checked, _)| {
+                        *homeserver == row.homeserver && checked == mark
+                    })
+                    .map(|(_, _, check)| *check);
+                let check = match known {
+                    Some(check) => check,
+                    None => {
+                        let check = self.check_mark(&row.homeserver, mark).await;
+                        checks.push((row.homeserver.clone(), mark.clone(), check));
+                        check
+                    }
+                };
+                match check {
+                    MarkCheck::Holds => {}
+                    MarkCheck::Refuted => {
+                        refuted = true;
+                        left_out.insert(row.homeserver.clone());
+                    }
+                    // Its runs wait out of the index; the fold stops, so the file stays to be taken in again.
+                    MarkCheck::Unknown => {
+                        taken.pending = true;
+                        left_out.insert(row.homeserver.clone());
+                    }
+                }
+            }
+            let runs: Vec<Run> = file
+                .runs
+                .iter()
+                .filter(|run| !left_out.contains(&run.homeserver))
+                .cloned()
+                .collect();
+            let mut state = self.state();
+            let applied = match state.store.add_runs(seed, &runs) {
+                Ok(()) => {
+                    // The runs keep the log they were read from and its mark, which the Nook's files then name.
+                    for row in &file.homeservers {
+                        if !left_out.contains(&row.homeserver) {
+                            state.store.note_homeserver(seed, row);
+                            // The reader's own row names the log in the Nook's files: it too must mark these runs.
+                            if let Some(log) = state.logs.get_mut(&row.homeserver) {
+                                crate::store::raise_mark(log, row);
+                            }
+                        }
+                    }
+                    !refuted && left_out.is_empty()
+                }
+                Err(error) => {
+                    warn!(seed, writer = file.writer, %error, "A file contradicts the index; left out");
+                    false
+                }
+            };
+            for member in &file.members {
+                if let Some(resolved) = &member.resolved {
+                    state.place(
+                        &member.user,
+                        Some((resolved.homeserver.clone(), resolved.signed_at)),
+                    );
+                }
+            }
+            state.grow(vec![seed.to_owned()]);
+            taken.applied.push(applied);
+        }
+        taken
     }
 }
 
@@ -1657,6 +1876,52 @@ mod tests {
             !reader.state().clocks.contains_key(&hs),
             "the restored log's dates are forgotten with it"
         );
+    }
+
+    /// Runs taken in from files before the reader first reads their homeserver keep the files' higher mark in what
+    /// the writer is given, under the reader's own name for the log.
+    #[tokio::test]
+    async fn the_snapshot_mark_covers_runs_taken_in_before_first_contact() {
+        use crate::writer::IndexSource;
+        let reader = reader(Scripted::new(EMPTY));
+        let (alice, carol, hs) = (key(), key(), key());
+        let mark = |cursor: u64| Mark {
+            cursor: Cursor(cursor),
+            author: alice.clone(),
+            event_type: crate::index::EventType::Put,
+            path: format!("{FOLLOWS_PREFIX}{carol}.json"),
+            hash: None,
+        };
+        let mut index = UserIndex::empty(&alice);
+        index
+            .add_runs(&[follows(&alice, &hs, 50, &[&carol])])
+            .unwrap();
+        {
+            let mut state = reader.state();
+            state.store.insert(index);
+            // As `take_in` leaves it: the files' row, whose mark held.
+            state.store.note_homeserver(
+                &alice,
+                &HomeserverRow {
+                    homeserver: hs.clone(),
+                    epoch: "c1.phone".into(),
+                    mark: Some(mark(50)),
+                },
+            );
+            // Then the reader's first contact, at a lower event.
+            state.logs.insert(
+                hs.clone(),
+                HomeserverRow {
+                    homeserver: hs.clone(),
+                    epoch: "c2.nook".into(),
+                    mark: Some(mark(10)),
+                },
+            );
+        }
+        let snapshot = reader.snapshot(&alice).unwrap();
+        let row = &snapshot.homeservers[&hs];
+        assert_eq!(row.epoch, "c2.nook");
+        assert_eq!(row.mark.as_ref().map(|mark| mark.cursor), Some(Cursor(50)));
     }
 
     /// A homeserver serving the same full page again stops the catch-up instead of filling memory.

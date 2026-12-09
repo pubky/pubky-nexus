@@ -25,7 +25,7 @@ pub struct ScopeKey {
 }
 
 impl ScopeKey {
-    fn of(run: &Run) -> Self {
+    pub fn of(run: &Run) -> Self {
         Self {
             author: run.author.clone(),
             homeserver: run.homeserver.clone(),

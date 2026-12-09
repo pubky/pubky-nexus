@@ -1,0 +1,390 @@
+//! N6: the writer saves a user's index as pubky-app's folder, in memory: deltas, folds, packs, and the files it must
+//! never write over.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use nexus_nook::index::layout::{delta_path, folder_of, full_path, hot_path, SOCIAL_GROUPS};
+use nexus_nook::index::merge::compact_runs;
+use nexus_nook::index::{decode, encode, Cursor, Entry, HomeserverRow, IndexFile, Part, Run};
+use nexus_nook::store::{
+    IndexFiles, IndexWrites, MemoryFiles, ScopeKey, UserIndex, FOLLOWS_PREFIX,
+};
+use nexus_nook::writer::{
+    Flushed, IndexSource, SavedState, Snapshot, TakenIn, Writer, WriterOptions,
+};
+
+const SEED: &str = "seed";
+const HS: &str = "hs";
+
+fn folder() -> String {
+    full_path(&folder_of(&SOCIAL_GROUPS))
+}
+
+fn hot() -> String {
+    hot_path(&folder())
+}
+
+fn record(path: &str, cursor: u64) -> Entry {
+    Entry::Record {
+        path: path.into(),
+        cursor: Cursor(cursor),
+        hash: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()),
+    }
+}
+
+fn run(author: &str, group: &str, tail: u64, head: u64, entries: Vec<Entry>) -> Run {
+    Run {
+        author: author.into(),
+        homeserver: HS.into(),
+        group: group.into(),
+        tail: Cursor(tail),
+        head: Cursor(head),
+        entries,
+    }
+}
+
+fn follows(author: &str, tail: u64, head: u64, followees: &[(&str, u64)]) -> Run {
+    let entries = followees
+        .iter()
+        .map(|(followee, cursor)| record(&format!("{FOLLOWS_PREFIX}{followee}.json"), *cursor))
+        .collect();
+    run(author, "graph", tail, head, entries)
+}
+
+fn posts(author: &str, tail: u64, head: u64, cursors: &[u64]) -> Run {
+    let entries = cursors
+        .iter()
+        .map(|cursor| {
+            record(
+                &format!("/pub/social/v1/posts/{author}{cursor:08}/x.json"),
+                *cursor,
+            )
+        })
+        .collect();
+    run(author, "activity", tail, head, entries)
+}
+
+/// A user's index in memory, as the reader would hold it.
+struct Source {
+    snap: Mutex<Snapshot>,
+}
+
+impl Source {
+    fn new(members: &[(&str, u64)], runs: Vec<Run>) -> Self {
+        let source = Self {
+            snap: Mutex::new(Snapshot {
+                seed: SEED.into(),
+                hops: 2,
+                window_days: 30.0,
+                members: members
+                    .iter()
+                    .map(|(user, hop)| ((*user).into(), *hop))
+                    .collect(),
+                homeservers: BTreeMap::from([(
+                    HS.to_owned(),
+                    HomeserverRow {
+                        homeserver: HS.into(),
+                        epoch: "c1.nook".into(),
+                        mark: None,
+                    },
+                )]),
+                ..Snapshot::default()
+            }),
+        };
+        source.add(&runs);
+        source
+    }
+
+    fn add(&self, runs: &[Run]) {
+        let mut snap = self.snap.lock().unwrap();
+        for run in runs {
+            let key = ScopeKey::of(run);
+            let held = snap.scopes.entry(key).or_default();
+            held.push(run.clone());
+            *held = compact_runs(held).unwrap();
+        }
+    }
+
+    fn scopes(&self) -> BTreeMap<ScopeKey, Vec<Run>> {
+        self.snap.lock().unwrap().scopes.clone()
+    }
+}
+
+#[async_trait]
+impl IndexSource for Source {
+    fn snapshot(&self, _seed: &str) -> Option<Snapshot> {
+        Some(self.snap.lock().unwrap().clone())
+    }
+
+    async fn take_in(&self, _seed: &str, files: &[IndexFile]) -> TakenIn {
+        for file in files {
+            self.add(&file.runs);
+        }
+        TakenIn {
+            applied: vec![true; files.len()],
+            pending: false,
+        }
+    }
+}
+
+fn writer(id: &str) -> Writer {
+    Writer::new(
+        id,
+        WriterOptions {
+            lock_refresh: Duration::from_millis(50),
+            ..WriterOptions::default()
+        },
+    )
+}
+
+async fn bytes(files: &MemoryFiles, path: &str) -> Option<Vec<u8>> {
+    IndexFiles::read(files, path).await.unwrap()
+}
+
+async fn read(files: &MemoryFiles, path: &str) -> IndexFile {
+    decode(&bytes(files, path).await.expect("the file is there")).expect("the file decodes")
+}
+
+/// What the folder holds, loaded as any device loads it: per scope, the compacted runs.
+async fn loaded(files: &MemoryFiles) -> BTreeMap<ScopeKey, Vec<Run>> {
+    let (index, report) = UserIndex::load(files, SEED).await;
+    assert!(report.refused.is_empty(), "{report:?}");
+    index.scopes
+}
+
+fn same(a: &BTreeMap<ScopeKey, Vec<Run>>, b: &BTreeMap<ScopeKey, Vec<Run>>) {
+    let entries =
+        |scopes: &BTreeMap<ScopeKey, Vec<Run>>| -> BTreeMap<ScopeKey, Vec<(String, u64)>> {
+            scopes
+                .iter()
+                .map(|(key, runs)| {
+                    let mut all: Vec<(String, u64)> = runs
+                        .iter()
+                        .flat_map(|run| &run.entries)
+                        .map(|entry| (entry.path().to_owned(), entry.cursor().0))
+                        .collect();
+                    all.sort();
+                    (key.clone(), all)
+                })
+                .collect()
+        };
+    assert_eq!(entries(a), entries(b));
+}
+
+#[tokio::test]
+async fn the_first_flush_folds_then_changes_go_into_the_delta() {
+    let files = MemoryFiles::default();
+    let source = Source::new(
+        &[(SEED, 0), ("ann", 1)],
+        vec![
+            follows(SEED, 0, 10, &[("ann", 5)]),
+            posts(SEED, 0, 10, &[7]),
+            follows("ann", 0, 12, &[]),
+            posts("ann", 0, 12, &[11]),
+        ],
+    );
+    let nook = writer("nook");
+    let mut state = nook.recover(&files, SEED).await.unwrap();
+    assert!(!state.hot_known);
+
+    // No `hot` yet: the first flush folds, and `hot` holds the whole index.
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 1_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Folded);
+    let hot_file = read(&files, &hot()).await;
+    assert!(matches!(hot_file.part, Part::Hot { shards: 0, .. }));
+    same(&loaded(&files).await, &source.scopes());
+
+    // Nothing changed: nothing written.
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Unchanged);
+
+    // A new post goes into the delta, alone.
+    source.add(&[posts("ann", 12, 20, &[18])]);
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 3_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Delta);
+    let delta = read(&files, &delta_path(&folder(), "nook")).await;
+    assert_eq!(delta.part, Part::Delta { gen: 1, base: 0 });
+    assert_eq!(delta.runs.len(), 1, "{:?}", delta.runs);
+    assert_eq!(delta.runs[0].tail, Cursor(12));
+    same(&loaded(&files).await, &source.scopes());
+
+    // A day later the delta is folded: `hot` records generation 1 folded.
+    let day = 24 * 60 * 60 * 1000;
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 3_000 + day)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Folded);
+    let Part::Hot { folded, .. } = read(&files, &hot()).await.part else {
+        panic!("hot");
+    };
+    assert_eq!(folded.len(), 1);
+    assert_eq!((folded[0].writer.as_str(), folded[0].gen), ("nook", 1));
+    same(&loaded(&files).await, &source.scopes());
+
+    // Restarted, the Nook carries on from generation 1.
+    let recovered = nook.recover(&files, SEED).await.unwrap();
+    assert!(recovered.hot_known);
+    assert_eq!((recovered.gen, recovered.base_gen), (1, 1));
+}
+
+#[tokio::test]
+async fn a_fold_takes_in_another_writers_delta_and_loses_nothing() {
+    let files = MemoryFiles::default();
+    let source = Source::new(
+        &[(SEED, 0), ("ann", 1)],
+        vec![
+            follows(SEED, 0, 10, &[("ann", 5)]),
+            follows("ann", 0, 10, &[]),
+        ],
+    );
+    let nook = writer("nook");
+    let mut state = nook.recover(&files, SEED).await.unwrap();
+    nook.flush(&files, &source, SEED, &mut state, true, 1_000)
+        .await
+        .unwrap();
+
+    // A phone writes its delta with Ann's post the Nook has not read.
+    let mut phone = read(&files, &hot()).await;
+    phone.part = Part::Delta { gen: 3, base: 0 };
+    phone.writer = "phone".into();
+    phone.written_at = 1_500;
+    phone.runs = vec![posts("ann", 0, 9, &[8])];
+    let phone_path = delta_path(&folder(), "phone");
+    files.put(&phone_path, encode(&phone).unwrap());
+
+    // The Nook's change goes into its delta, which is folded a day later.
+    source.add(&[posts(SEED, 10, 20, &[15])]);
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Delta);
+    let day = 24 * 60 * 60 * 1000;
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 2_000 + day)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Folded);
+
+    let Part::Hot { folded, .. } = read(&files, &hot()).await.part else {
+        panic!("hot");
+    };
+    assert!(
+        folded
+            .iter()
+            .any(|folded| folded.writer == "phone" && folded.gen == 3),
+        "{folded:?}"
+    );
+    let scopes = loaded(&files).await;
+    let ann_posts = ScopeKey {
+        author: "ann".into(),
+        homeserver: HS.into(),
+        group: "activity".into(),
+    };
+    assert!(
+        scopes.contains_key(&ann_posts),
+        "the phone's post is in the folder"
+    );
+    same(&scopes, &source.scopes());
+    // Not expired yet: the phone's delta stays beside `hot`.
+    assert!(files.paths().contains(&phone_path));
+}
+
+#[tokio::test]
+async fn an_unreadable_hot_is_never_written_over() {
+    let files = MemoryFiles::default();
+    files.put(&hot(), b"not an index file".to_vec());
+    let source = Source::new(&[(SEED, 0)], vec![follows(SEED, 0, 10, &[])]);
+    let nook = writer("nook");
+    let mut state = nook.recover(&files, SEED).await.unwrap();
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 1_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Delta);
+    let held = bytes(&files, &hot()).await.unwrap();
+    assert_eq!(held, b"not an index file");
+    let delta = read(&files, &delta_path(&folder(), "nook")).await;
+    same(
+        &BTreeMap::from([(ScopeKey::of(&delta.runs[0]), delta.runs.clone())]),
+        &source.scopes(),
+    );
+}
+
+#[tokio::test]
+async fn while_another_writer_folds_the_delta_is_written() {
+    let files = MemoryFiles::default();
+    let held = files.lock(&hot(), Duration::from_secs(30)).await.unwrap();
+    let source = Source::new(&[(SEED, 0)], vec![follows(SEED, 0, 10, &[])]);
+    let nook = writer("nook");
+    let mut state = SavedState::default();
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 1_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Delta);
+    assert!(!files.paths().contains(&hot()));
+    files.unlock(&held).await.unwrap();
+}
+
+#[tokio::test]
+async fn past_the_hot_bound_authors_spread_over_packs() {
+    let files = MemoryFiles::default();
+    let people: Vec<String> = (0..40).map(|i| format!("p{i:02}")).collect();
+    let mut members = vec![(SEED, 0)];
+    members.extend(people.iter().map(|user| (user.as_str(), 1)));
+    let mut runs = vec![follows(
+        SEED,
+        0,
+        100,
+        &people
+            .iter()
+            .enumerate()
+            .map(|(i, user)| (user.as_str(), i as u64 + 1))
+            .collect::<Vec<_>>(),
+    )];
+    for (i, user) in people.iter().enumerate() {
+        let base = 1000 * (i as u64 + 1);
+        runs.push(follows(user, 0, base, &[]));
+        runs.push(posts(
+            user,
+            base,
+            base + 500,
+            &(base + 1..base + 400).collect::<Vec<_>>(),
+        ));
+    }
+    let source = Source::new(&members, runs);
+    let nook = Writer::new(
+        "nook",
+        WriterOptions {
+            hot_max_bytes: 16 * 1024,
+            pack_split_bytes: 16 * 1024,
+            ..WriterOptions::default()
+        },
+    );
+    let mut state = nook.recover(&files, SEED).await.unwrap();
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 1_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Folded);
+    let Part::Hot { shards, packs, .. } = read(&files, &hot()).await.part else {
+        panic!("hot");
+    };
+    assert!(shards >= 4, "{shards}");
+    assert_eq!(packs.len() as u64, shards);
+    same(&loaded(&files).await, &source.scopes());
+}
