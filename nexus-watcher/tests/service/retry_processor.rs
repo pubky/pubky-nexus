@@ -3630,7 +3630,8 @@ async fn test_del_is_applied_unless_a_put_indexes_what_its_path_holds() -> Resul
 
 /// The path of a DEL holds an object whose PUT fails with an error an event is tried again
 /// for: a file whose blob the homeserver cannot serve right now. The DEL fails the same way,
-/// the file stays indexed, and no line is stored.
+/// the file stays indexed, and no line is stored. At its retry limit the DEL is applied: the
+/// index would otherwise keep the file the user deleted, for one that was never indexed.
 #[tokio_shared_rt::test(shared)]
 async fn test_del_fails_while_the_put_of_what_its_path_holds_is_tried_again() -> Result<()> {
     setup().await?;
@@ -3667,10 +3668,10 @@ async fn test_del_fails_while_the_put_of_what_its_path_holds_is_tried_again() ->
             .with_resource(&file_uri, record)
             .with_resource_error(&blob_uri, unavailable),
         &files,
-        store,
+        store.clone(),
     );
     let del = format!("DEL {file_uri}");
-    let error = retrieve_and_handle_event_line(&del, &hs_id, without_the_blob)
+    let error = retrieve_and_handle_event_line(&del, &hs_id, without_the_blob.clone())
         .await
         .expect_err("the PUT of the file cannot be finished now");
 
@@ -3687,8 +3688,106 @@ async fn test_del_fails_while_the_put_of_what_its_path_holds_is_tried_again() ->
     let stored_line = EventLine::new(&del, &hs_id);
     assert!(!lines.iter().any(|line| line == stored_line.as_str()));
 
+    store
+        .put(&RetryEvent {
+            retry_count: MAX_RETRIES,
+            ..del_entry(&file_uri, Utc::now().timestamp_millis() - 1000)
+        })
+        .await?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let processor = build_processor(
+        store.clone(),
+        create_test_config(MAX_RETRIES, 50, 60, 3600, 60, 3600),
+        without_the_blob,
+        shutdown_rx,
+    );
+    processor.run_internal().await?;
+
+    let indexed = FileDetails::get_by_ids(&[&[user_id.as_str(), file_id.as_str()]])
+        .await?
+        .pop()
+        .flatten();
+    assert!(indexed.is_none(), "the DEL is applied at its retry limit");
+    assert!(store.get(&IndexKey::for_uri(&file_uri)).await?.is_none());
+
     exec_single_row(queries::del::delete_file(&user_id, &file_id)).await?;
     exec_single_row(queries::del::delete_user(&user_id)).await?;
+    let _ = shutdown_tx.send(true);
+    Ok(())
+}
+
+/// A queued DEL whose homeserver cannot say what the path holds is tried again until its
+/// retry limit. There it is applied unasked, as every DEL was before one asked anything: the
+/// post is deleted, the line stored and the entry removed. Dead-lettered instead, it would
+/// leave what the user deleted indexed for good.
+#[tokio_shared_rt::test(shared)]
+async fn test_del_whose_homeserver_cannot_say_is_applied_at_its_retry_limit() -> Result<()> {
+    setup().await?;
+    const CONTENT: &str = "Retry:DelAtLimit";
+    let (kept, deleted) = (true, false);
+    // The entry's attempts before the run, the post after it, the entry's attempts after it
+    let cases = [
+        (MAX_RETRIES - 1, kept, Some(MAX_RETRIES)),
+        (MAX_RETRIES, deleted, None),
+    ];
+
+    for (retry_count, is_kept, queued_at) in cases {
+        let user = random_pubky_id();
+        let user_id = user.to_string();
+        UserDetails::from_pubky(user.clone()).put_to_graph().await?;
+        let (post, post_id, post_uri) = pubky_app_post(&user_id, CONTENT);
+        let store = new_in_memory_store();
+        let files = tempfile::TempDir::new()?;
+        let holding_the_post = default_handler(
+            MockHomeserverClient::default().with_resource(&post_uri, serde_json::to_vec(&post)?),
+            &files,
+            store.clone(),
+        );
+        let hs_id = test_homeserver_id();
+        retrieve_and_handle_event_line(&format!("PUT {post_uri}"), &hs_id, holding_the_post)
+            .await?;
+
+        store
+            .put(&RetryEvent {
+                retry_count,
+                ..del_entry(&post_uri, Utc::now().timestamp_millis() - 1000)
+            })
+            .await?;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let processor = build_processor(
+            store.clone(),
+            create_test_config(MAX_RETRIES, 50, 60, 3600, 60, 3600),
+            default_handler(
+                MockHomeserverClient::default().with_resource_error(&post_uri, outage()),
+                &files,
+                store.clone(),
+            ),
+            shutdown_rx,
+        );
+        processor.run_internal().await?;
+
+        let post_kept = PostDetails::get_from_graph(&user_id, &post_id)
+            .await?
+            .is_some();
+        assert_eq!(post_kept, is_kept, "after {retry_count} attempts");
+        let entry = store.get(&IndexKey::for_uri(&post_uri)).await?;
+        assert_eq!(
+            entry.map(|entry| entry.retry_count),
+            queued_at,
+            "after {retry_count} attempts"
+        );
+        let (lines, _) = EventLine::get_from_index(None, usize::MAX).await?;
+        let stored_line = EventLine::new(&format!("DEL {post_uri}"), &hs_id);
+        let line_stored = lines.iter().any(|line| line == stored_line.as_str());
+        assert_eq!(
+            line_stored, !is_kept,
+            "after {retry_count} attempts: only an applied DEL is stored"
+        );
+
+        exec_single_row(queries::del::delete_post(&user_id, &post_id)).await?;
+        exec_single_row(queries::del::delete_user(&user_id)).await?;
+        let _ = shutdown_tx.send(true);
+    }
     Ok(())
 }
 

@@ -65,6 +65,17 @@ pub trait EventHandler: Send + Sync {
         homeserver_id: &PubkyId,
     ) -> Result<(), EventProcessorError>;
 
+    /// Handles the DEL `event` at its retry limit, where [`Self::handle`] has not learnt what
+    /// its path holds: the DEL is applied unasked. The default is for a handler that asks
+    /// nothing.
+    async fn handle_del_at_limit(
+        &self,
+        event: &Event,
+        homeserver_id: &PubkyId,
+    ) -> Result<(), EventProcessorError> {
+        self.handle(event, homeserver_id).await
+    }
+
     /// Whether `event`, queued for a retry after it was read from `origin_homeserver_id`,
     /// is still that homeserver's to deliver. An entry can wait an hour between attempts,
     /// and by then its user may be read on another homeserver. A handler that keeps no
@@ -76,6 +87,17 @@ pub trait EventHandler: Send + Sync {
     ) -> Result<bool, EventProcessorError> {
         Ok(true)
     }
+}
+
+/// Whether a DEL asks its homeserver what the path holds before it is applied.
+#[derive(Clone, Copy, PartialEq)]
+enum DelRule {
+    /// Asked: an object a PUT indexes is put, and the DEL is not applied.
+    AskPath,
+    /// Not asked, and the DEL is applied: at its retry limit the homeserver has not said, or
+    /// the PUT of what is there has not gone through. A path left empty is far likelier than
+    /// one written again, and what the user deleted would otherwise stay indexed for good.
+    Apply,
 }
 
 /// Default implementation of `EventHandler` that uses the actual event handling logic.
@@ -132,7 +154,7 @@ impl DefaultEventHandler {
     /// is refused for (an invalid one, or a post with other parents than the indexed post's,
     /// which is another post and not an edit of it). The DEL then stands, so a user's delete
     /// is never lost to what they wrote there since. A failure a PUT is tried again for fails
-    /// the DEL the same way.
+    /// the DEL the same way, until its retry limit ([`DelRule::Apply`]).
     async fn puts_held_object(
         &self,
         event: &Event,
@@ -180,12 +202,13 @@ fn not_tried_again(found: Result<bool, EventProcessorError>) -> Result<bool, Eve
     }
 }
 
-#[async_trait::async_trait]
-impl EventHandler for DefaultEventHandler {
-    async fn handle(
+impl DefaultEventHandler {
+    /// Handles `event`, read from `homeserver_id`, a DEL by `del_rule`.
+    async fn handle_by(
         &self,
         event: &Event,
         homeserver_id: &PubkyId,
+        del_rule: DelRule,
     ) -> Result<(), EventProcessorError> {
         // Before any fetch. An ignored event stores no event line, and `Ok` moves the cursor
         // on and removes its retry entry. A deferred event, a `v0` user's `pubky.app` DEL or
@@ -230,7 +253,9 @@ impl EventHandler for DefaultEventHandler {
                 // object that is there, and the index holds that now. Applying the DEL would
                 // remove it, and the PUT, read again, would add it back as new, with its
                 // notifications. Acknowledged, and its line is not stored.
-                if self.puts_held_object(event, homeserver_id).await? {
+                if del_rule == DelRule::AskPath
+                    && self.puts_held_object(event, homeserver_id).await?
+                {
                     debug!(event.uri = %event.uri, "The path holds an object again; skipping DEL");
                     return Ok(());
                 }
@@ -251,6 +276,25 @@ impl EventHandler for DefaultEventHandler {
 
         event.to_event_line(homeserver_id).store().await?;
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl EventHandler for DefaultEventHandler {
+    async fn handle(
+        &self,
+        event: &Event,
+        homeserver_id: &PubkyId,
+    ) -> Result<(), EventProcessorError> {
+        self.handle_by(event, homeserver_id, DelRule::AskPath).await
+    }
+
+    async fn handle_del_at_limit(
+        &self,
+        event: &Event,
+        homeserver_id: &PubkyId,
+    ) -> Result<(), EventProcessorError> {
+        self.handle_by(event, homeserver_id, DelRule::Apply).await
     }
 
     async fn retries(
