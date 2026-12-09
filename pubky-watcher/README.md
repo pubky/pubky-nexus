@@ -23,8 +23,8 @@ by then.
 ## Quick start: a Feed consumer
 
 A Feed consumer reads a Homeserver's Events feed (`/events/`): the Events of every user it
-hosts, under one Cursor. The crate re-exports neither `pubky` (`PublicKey`, `EventCursor`) nor
-`async-trait`: depend on both.
+hosts, under one Cursor. The crate re-exports `pubky` (`PublicKey`, `EventCursor`); depend on
+`async-trait` yourself.
 
 ```rust,ignore
 use pubky::{EventCursor, PublicKey};

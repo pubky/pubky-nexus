@@ -217,11 +217,9 @@ impl From<HsError> for EventProcessorError {
             HsErrorKind::Rejected(status, _) if (400..500).contains(&status) && status != 408 => {
                 HsRequestError::RequestRejected { status, message }.into()
             }
-            HsErrorKind::Rejected(..)
-            | HsErrorKind::Transport(_)
-            | HsErrorKind::Timeout
-            | HsErrorKind::Sdk(_) => HsRequestError::RequestFailed { message }.into(),
             HsErrorKind::Malformed(_) => Self::Homeserver(error),
+            // Any other `Rejected`, `Transport`, `Timeout`, `Sdk`, and a kind added later.
+            _ => HsRequestError::RequestFailed { message }.into(),
         }
     }
 }

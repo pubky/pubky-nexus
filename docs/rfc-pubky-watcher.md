@@ -213,17 +213,18 @@ crate's examples and tests only, until a second Indexer exists.
 
   Rejected: returning `pubky::Error` and pkarr's error, which an SDK upgrade would break.
 
-  The crate re-exports neither `pubky` nor `async-trait`. An Indexer depends on both. A
-  re-export of `pubky` is future work (Part D, F3).
+  The crate re-exports `pubky`, so an Indexer names the SDK's types through it and keeps no
+  `pubky` version of its own; not `async-trait`. Rejected: waiting for the crate's own
+  repository, by when every Indexer would pin its own `pubky`.
 
 - **A key is never printed as `pubky<z32>` by the crate.** A `PublicKey`'s `Display` and `Debug`
   print `pubky<z32>`, which matches no bare z-base-32 text stored or logged elsewhere. A log
   line names a key through `as_inner()`, and text that is stored or compared is `z32()`.
 
-- **Public types that may grow are `#[non_exhaustive]`; `HsErrorKind` is not.** Nexus matches
-  `HsErrorKind` exhaustively, so a new kind cannot compile until it is given a retry class.
-  That compile error is wanted. `HsOp`, `EventType`, `RunOutcome` and `RunError` are
-  exhaustive too.
+- **Public types that may grow are `#[non_exhaustive]`, `HsErrorKind` included**: a new kind
+  is a minor release, and Nexus retries one it does not know. `HsOp`, `EventType`,
+  `RunOutcome` and `RunError` stay exhaustive. Rejected: an exhaustive `HsErrorKind`, so that
+  a new kind could not compile in Nexus without a retry class.
 
 - **No metrics in the crate.** Nexus counts `watcher.fetch.rejected` from the `HsErrorKind` it
   gets back. Rejected: an OpenTelemetry dependency.
@@ -706,11 +707,7 @@ and none starts before W2.
 - [ ] **F2** A persistence layer, possibly behind a feature flag. The base crate keeps no state:
   an Indexer writes its own Cursor store. F2 offers one, so that a simple Indexer does not have
   to. It is opt-in, and an Indexer with its own store, as Nexus has, is not affected.
-- [ ] **F3** Re-export the whole `pubky` crate (`pub use pubky;`), so that an Indexer takes the
-  SDK's types from the crate (`pubky_watcher::pubky::PublicKey`) and needs no `pubky` version
-  line of its own. It waits for the crate's own repository: as a workspace member, one
-  workspace line already pins `pubky` for every crate. The crate's API already takes and
-  returns `pubky` types, so it adds no coupling, but removing it later is a breaking change.
+- [x] **F3** Re-export the whole `pubky` crate (`pub use pubky;`). Done in this version (B0).
 - [ ] **F4** Read the Event streams of several User pubkeys at once, where they are read one
   after the other today (B5; in Nexus, key-based indexing). One slow user then no longer
   delays every user after them. What holds today for each user is kept: their Events in order,

@@ -83,4 +83,5 @@ pub use consumers::{
 };
 pub use feed_event::FeedEvent;
 pub use handler::EventHandler;
+pub use pubky;
 pub use violation::ProtocolViolation;

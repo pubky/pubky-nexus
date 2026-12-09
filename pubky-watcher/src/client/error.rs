@@ -114,7 +114,10 @@ pub enum HsOp {
 /// Homeserver-supplied text (response bodies, transport messages) is capped at 4 KiB when a
 /// kind is built through its constructors, such as [`Self::from_status`], before it can
 /// reach a log line or a span.
+///
+/// New kinds may come in a minor release.
 #[derive(Debug, Clone, thiserror::Error)]
+#[non_exhaustive]
 pub enum HsErrorKind {
     /// The Homeserver answered `404 Not Found`, with the start of its body.
     #[error("HTTP 404: {0}")]
