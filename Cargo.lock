@@ -3046,6 +3046,7 @@ dependencies = [
  "futures",
  "hex",
  "neo4rs",
+ "nexus-hs-reader",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",
@@ -3081,6 +3082,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-hs-reader"
+version = "1.0.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "hex",
+ "http",
+ "opentelemetry",
+ "pubky",
+ "pubky-social-specs",
+ "reqwest 0.13.5",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-test",
+ "url",
+]
+
+[[package]]
 name = "nexus-watcher"
 version = "1.0.0"
 dependencies = [
@@ -3093,6 +3115,7 @@ dependencies = [
  "futures",
  "http",
  "nexus-common",
+ "nexus-hs-reader",
  "opentelemetry",
  "opentelemetry_sdk",
  "pubky",

@@ -3,9 +3,6 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use futures::{FutureExt, Stream, StreamExt};
-use nexus_common::db::PubkyClientResult;
-use nexus_common::models::user::{pkdns_record_of, PkdnsHomeserverResolver, PkdnsRecord};
-use nexus_common::WatcherConfig;
 use opentelemetry::metrics::Counter;
 use opentelemetry::{global, KeyValue};
 use pubky::{EventCursor, Method, Pubky, PubkyResource, PublicKey};
@@ -17,8 +14,9 @@ use super::fetch::{
     fetch_capped, read_stream_capped, MAX_ERROR_BODY, MAX_EVENTS_BODY, MAX_RESOURCE_SIZE,
 };
 use super::{HsError, HsErrorKind, HsOp};
-use crate::events::EventType;
-use crate::METER_NAME;
+use crate::client_error::PubkyClientResult;
+use crate::pkdns::{pkdns_record_of, PkdnsHomeserverResolver, PkdnsRecord};
+use crate::{EventType, METER_NAME};
 
 /// Waits between the retries of a rate-limited `/events-stream` request.
 const USER_EVENTS_429_BACKOFF_SECS: [u64; 3] = [1, 2, 3];
@@ -115,6 +113,12 @@ pub trait HomeserverClient: PkdnsHomeserverResolver + Send + Sync + 'static {
     ) -> Result<Vec<u8>, HsError>;
 }
 
+/// Where a [`PubkyHomeserverClient`] takes its limits from.
+pub trait ClientConfig {
+    /// The largest blob [`HomeserverClient::get_blob`] reads, in bytes.
+    fn max_file_size(&self) -> u64;
+}
+
 /// [`HomeserverClient`] over the Pubky SDK.
 pub struct PubkyHomeserverClient {
     pubky: Arc<Pubky>,
@@ -130,8 +134,8 @@ impl PubkyHomeserverClient {
     }
 
     /// Builds a client over `pubky`, with the file size limit of `config`.
-    pub fn from_config(pubky: Arc<Pubky>, config: &WatcherConfig) -> Self {
-        Self::new(pubky, config.max_file_size)
+    pub fn from_config(pubky: Arc<Pubky>, config: &impl ClientConfig) -> Self {
+        Self::new(pubky, config.max_file_size())
     }
 
     /// The GET of `resource` on `hs`, or on the homeserver its owner publishes when `hs` is
@@ -866,10 +870,11 @@ mod tests {
 
     // --- user_events_with ---
 
-    /// A 5xx or a transport failure on the `/events-stream` request stops the homeserver's
-    /// run, unlike the same failure on a file fetch.
+    /// A 5xx or a transport failure on the `/events-stream` request is labelled as the stream
+    /// request's, which is what stops the homeserver's run (see the watcher's
+    /// `EventProcessorError::from(HsError)`), unlike the same failure on a file fetch.
     #[tokio::test]
-    async fn user_event_stream_failures_stop_the_run() {
+    async fn user_event_stream_failures_are_labelled_as_the_stream_request() {
         let user = pubky::Keypair::random().public_key();
         for kind in [
             HsErrorKind::ServerError(530, "".into()),
@@ -882,16 +887,14 @@ mod tests {
             .await
             .unwrap_err();
 
-            let error = crate::errors::EventProcessorError::from(error);
+            assert_eq!(error.op, HsOp::UserEvents, "{error:?}");
             assert!(
                 matches!(
-                    error,
-                    crate::errors::EventProcessorError::HsEventsStreamServerError(_)
-                        | crate::errors::EventProcessorError::HsEventsStreamTransportFailed(_)
+                    error.kind,
+                    HsErrorKind::ServerError(530, _) | HsErrorKind::Transport(_)
                 ),
                 "{error:?}"
             );
-            assert!(error.should_not_retry_now(), "{error:?}");
         }
     }
 
@@ -920,26 +923,20 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(calls.load(Ordering::SeqCst), 4);
-        let error = crate::errors::EventProcessorError::from(error);
+        assert_eq!(error.op, HsOp::UserEvents);
         assert!(
-            matches!(
-                error,
-                crate::errors::EventProcessorError::HsEventsStreamRateLimitExhausted
-            ),
+            matches!(error.kind, HsErrorKind::RateLimited(_)),
             "{error:?}"
         );
-        assert!(error.should_not_retry_now());
     }
 
     // --- get_resource_with / get_blob_with ---
 
     /// A 5xx or a transport failure fetching a resource or a blob, which any user can point
-    /// at any host, stays one event's failure and does not stop the run.
+    /// at any host, is labelled as that fetch's, with the key asked, which keeps it one event's
+    /// failure (see the watcher's `EventProcessorError::from(HsError)`).
     #[tokio::test]
-    async fn resource_and_blob_failures_stay_per_event() {
-        use crate::errors::EventProcessorError;
-        use nexus_common::db::PubkyClientError;
-
+    async fn resource_and_blob_failures_are_labelled_as_the_fetch() {
         let failures = || {
             [
                 HsErrorKind::ServerError(500, "".into()),
@@ -951,35 +948,35 @@ mod tests {
         let unused_cap = 1024;
         let mut errors = Vec::new();
         for kind in failures() {
-            errors.push(get_resource_with(&hs_id(), async { Err(kind) }).await);
+            errors.push((
+                HsOp::GetResource,
+                get_resource_with(&hs_id(), async { Err(kind) }).await,
+            ));
         }
         for kind in failures() {
-            errors.push(get_blob_with(&hs_id(), unused_cap, async { Err(kind) }).await);
+            errors.push((
+                HsOp::GetBlob,
+                get_blob_with(&hs_id(), unused_cap, async { Err(kind) }).await,
+            ));
         }
 
-        for error in errors {
+        for (op, error) in errors {
             let error = error.unwrap_err();
             assert_eq!(error.hs, HS_ID, "labelled with the key asked: {error:?}");
-            let error = EventProcessorError::from(error);
+            assert_eq!(error.op, op, "{error:?}");
             assert!(
                 matches!(
-                    &error,
-                    EventProcessorError::PubkyClientError(e) if matches!(
-                        e.as_ref(),
-                        PubkyClientError::ServerError5xx { .. } | PubkyClientError::RequestFailed { .. }
-                    )
+                    error.kind,
+                    HsErrorKind::ServerError(500, _) | HsErrorKind::Transport(_)
                 ),
                 "{error:?}"
             );
-            assert!(!error.should_not_retry_now(), "{error:?}");
         }
     }
 
     /// A JSON resource is read up to [`MAX_RESOURCE_SIZE`] bytes and no further.
     #[tokio::test]
     async fn resources_are_capped_at_max_resource_size() {
-        use crate::errors::EventProcessorError;
-
         let at_cap = response(200, vec![0u8; MAX_RESOURCE_SIZE]);
         let body = get_resource_with(&hs_id(), async { Ok(at_cap) })
             .await
@@ -990,9 +987,8 @@ mod tests {
         let error = get_resource_with(&hs_id(), async { Ok(over_cap) })
             .await
             .unwrap_err();
-        let error = EventProcessorError::from(error);
         assert!(
-            matches!(error, EventProcessorError::FetchSizeExceeded(_, max) if max == MAX_RESOURCE_SIZE as u64),
+            matches!(error.kind, HsErrorKind::TooLarge { max, .. } if max == MAX_RESOURCE_SIZE as u64),
             "{error:?}"
         );
     }

@@ -6,6 +6,7 @@ members = [
     "nexus-common",
     "nexus-watcher",
     "nexusd",
+    "nexus-hs-reader",
     "examples",
 ]
 

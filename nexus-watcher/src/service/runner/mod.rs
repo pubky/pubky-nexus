@@ -1,14 +1,10 @@
 mod homeserver;
 mod key_based;
-mod key_based_hs_backoff;
-mod key_based_user_backoff;
-mod key_based_user_resume;
 
 pub use homeserver::HsEventProcessorRunner;
 pub use key_based::KeyBasedEventProcessorRunner;
-pub use key_based_hs_backoff::HomeserverBackoff;
-pub use key_based_user_backoff::UserNotFoundBackoff;
-pub use key_based_user_resume::UserResumePoints;
+/// The backoffs and resume points of the key-based read, from `nexus-hs-reader`.
+pub use nexus_hs_reader::{HomeserverBackoff, UserNotFoundBackoff, UserResumePoints};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
