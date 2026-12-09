@@ -44,7 +44,8 @@ pub use runs::{
 };
 
 use crate::index::merge::{compact_runs, coverage_of_runs};
-use crate::index::{HomeserverRow, IndexFile, Mark, Run};
+use crate::index::{HomeserverRow, IndexFile, InvalidIndexInput, Mark, Run};
+use crate::schedule::Urgency;
 use crate::store::{IndexStore, UserIndex, GRAPH_GROUP};
 
 /// What a person's public tree is read under, to find their newest event.
@@ -122,9 +123,31 @@ struct State {
     /// Per homeserver read, the log the reader names it by and the highest event it read there: what its files say
     /// they were read from.
     logs: HashMap<String, HomeserverRow>,
+    /// Per user, how soon their folder should have what their index gained since the scheduler last asked.
+    changes: HashMap<String, Urgency>,
 }
 
 impl State {
+    /// Adds `person`'s runs to `user`'s index, and notes the change for the scheduler: soon for the user and the people
+    /// they follow, later for the rest of the circle. Runs with no entry only move heads, which no folder needs soon.
+    fn add_to(&mut self, user: &str, person: &str, runs: &[Run]) -> Result<(), InvalidIndexInput> {
+        self.store.add_runs(user, runs)?;
+        if runs.iter().any(|run| !run.entries.is_empty()) {
+            let hop = self
+                .store
+                .get(user)
+                .and_then(|loaded| loaded.circle.get(person).copied());
+            let urgency = if hop.is_some_and(|hop| hop <= 1) {
+                Urgency::Soon
+            } else {
+                Urgency::Later
+            };
+            let noted = self.changes.entry(user.to_owned()).or_insert(urgency);
+            *noted = (*noted).max(urgency);
+        }
+        Ok(())
+    }
+
     /// Adds to `homeserver`'s clock the writes of `events` their paths date. Only a write dates its cursor: a delete
     /// of an old path can happen any time later.
     fn date<'a>(&mut self, homeserver: &str, events: impl IntoIterator<Item = &'a HsStreamEvent>) {
@@ -188,7 +211,7 @@ impl State {
         }
         let users: Vec<String> = self.store.users_of(person).map(str::to_owned).collect();
         for user in &users {
-            if let Err(error) = self.store.add_runs(user, &runs) {
+            if let Err(error) = self.add_to(user, person, &runs) {
                 warn!(user, person, %error, "Runs contradict a user's index; left out of it");
             }
         }
@@ -235,7 +258,7 @@ impl State {
         if runs.is_empty() {
             return false;
         }
-        match self.store.add_runs(user, &runs) {
+        match self.add_to(user, person, &runs) {
             Ok(()) => true,
             Err(error) => {
                 warn!(user, person, %error, "Runs contradict a user's index; left out of it");
@@ -427,6 +450,7 @@ impl NookReader {
                 people: HashMap::new(),
                 clocks: HashMap::new(),
                 logs: HashMap::new(),
+                changes: HashMap::new(),
             })),
             hs_backoff: Arc::new(HomeserverBackoff::default()),
             quiet: Arc::new(QuietBackoff::default()),
@@ -524,6 +548,24 @@ impl NookReader {
             }
         }
         state.grow(touched);
+    }
+
+    /// The users whose index gained entries since the last call, with how soon their folder should have them.
+    pub fn take_changes(&self) -> HashMap<String, Urgency> {
+        std::mem::take(&mut self.state().changes)
+    }
+
+    /// Whether the reader cannot read `seed`: it has no homeserver for them, has not caught them up (a catch-up that
+    /// failed or ran out of time leaves them so until one succeeds), or backs off from their homeserver.
+    pub fn reading_fails(&self, seed: &str) -> bool {
+        let homeserver = {
+            let state = self.state();
+            match state.people.get(seed) {
+                Some(known) if known.caught_up => known.homeserver.clone(),
+                _ => None,
+            }
+        };
+        homeserver.is_none_or(|homeserver| self.hs_backoff.should_skip(&homeserver))
     }
 
     fn pending_marks(&self) -> MutexGuard<'_, Vec<(String, Mark)>> {
@@ -1232,7 +1274,7 @@ fn adopt(state: &mut State, person: &str) -> Vec<String> {
     // Every index whose circle holds them gets the union, which fills what one index missed.
     let users: Vec<String> = state.store.users_of(person).map(str::to_owned).collect();
     for user in &users {
-        if let Err(error) = state.store.add_runs(user, &runs) {
+        if let Err(error) = state.add_to(user, person, &runs) {
             warn!(user, person, %error, "Runs contradict a user's index; left out of it");
         }
     }
@@ -2068,6 +2110,25 @@ mod tests {
         }
         let alice_pk: PublicKey = alice.parse().unwrap();
         assert!(!reader.quiet.consume_skip(&alice_pk).await);
+    }
+
+    /// Reading a user fails until they are caught up on a homeserver the reader does not back off from: a catch-up
+    /// that failed or ran out of time keeps the Nook from holding their indexer lock.
+    #[tokio::test]
+    async fn reading_a_user_fails_until_they_are_caught_up() {
+        let reader = reader(Scripted::new(EMPTY));
+        let (alice, hs) = (key(), key());
+        assert!(reader.reading_fails(&alice), "unknown");
+        {
+            let mut state = reader.state();
+            state.store.insert(UserIndex::empty(&alice));
+            state.place(&alice, Some((hs.clone(), 0)));
+        }
+        assert!(reader.reading_fails(&alice), "placed, never caught up");
+        caught_up(&reader, &alice, &hs, Vec::new());
+        assert!(!reader.reading_fails(&alice));
+        reader.hs_backoff.record_failure(&hs);
+        assert!(reader.reading_fails(&alice), "their homeserver backs off");
     }
 
     /// A user a capped grouped response brought nothing of is not taken for quiet; one an uncapped response brought
