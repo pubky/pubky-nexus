@@ -126,7 +126,9 @@ The crate's rustdoc (`cargo doc -p pubky-watcher --no-deps --open`) and its exam
 
 ## Versioning
 
-The crate (`0.1.0`) is not published. Until it is, its API changes without a version bump.
+The crate is not published. While it is a member of the Nexus workspace it carries Nexus's
+version, which says nothing about its API; its first release is `0.1.0`. Until then its API
+changes without a version bump.
 Breaking changes so far:
 
 - `Cycle` and `Run` take and return a Homeserver pubkey as a `pubky::PublicKey`, no longer as
