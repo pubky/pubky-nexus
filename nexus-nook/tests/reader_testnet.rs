@@ -12,6 +12,7 @@ use nexus_hs_reader::homeserver::{
 };
 use nexus_hs_reader::pkdns::{PkdnsHomeserverResolver, PkdnsRecord};
 use nexus_hs_reader::{HomeserverBackoff, PubkyClientResult};
+use nexus_nook::index::merge::coverage_of_runs;
 use nexus_nook::index::Entry;
 use nexus_nook::reader::{NookReader, ReaderOptions, ACTIVITY_GROUP, SOCIAL_PATHS};
 use nexus_nook::store::{ScopeKey, UserIndex, FOLLOWS_PREFIX, GRAPH_GROUP};
@@ -234,7 +235,7 @@ async fn reads_circle_members_once_backs_off_quiet_people_and_stopped_homeserver
     put(&sessions[2], &format!("{FOLLOWS_PREFIX}{dave}.json")).await?;
     put(&sessions[2], PROFILE).await?;
 
-    // Carol posted 40 days ago, inside the window, and wrote a tag; then deleted the newer post.
+    // Carol posted 40 days ago, outside the window, then twice inside it, and wrote a tag; then deleted the newer post.
     let day = 86_400_000_000;
     let old_post = post_path(now_micros() - 40 * day);
     let kept_post = post_path(now_micros() - 2 * day);
@@ -399,4 +400,89 @@ async fn reads_circle_members_once_backs_off_quiet_people_and_stopped_homeserver
         reader.round(&shutdown).await;
     }
     panic!("the post written while the homeserver was down never arrived");
+}
+
+/// Where `seed`'s index holds `author`'s activity from, exclusive: the tail of its newest range.
+fn activity_tail(reader: &NookReader, seed: &str, author: &str) -> Option<u64> {
+    reader.with_index(seed, |index| {
+        let (_, runs) = index?
+            .runs_of(author)
+            .find(|(key, _)| key.group == ACTIVITY_GROUP)?;
+        coverage_of_runs(runs)
+            .ok()?
+            .last()
+            .map(|range| range.tail.0)
+    })
+}
+
+#[tokio_shared_rt::test(shared)]
+async fn the_window_starts_where_the_homeservers_clock_places_it() -> anyhow::Result<()> {
+    let mut testnet = Testnet::new_unseeded().await?;
+    let homeserver = testnet.create_random_homeserver().await?.public_key();
+    let hs = homeserver.z32();
+    let pubky = testnet.sdk()?;
+    let client_id = ClientId::new("nexus-nook.test").expect("static client id is valid");
+    let mut sessions = Vec::new();
+    for _ in 0..3 {
+        let signer = pubky.signer(Keypair::random());
+        signer.signup(&homeserver, None).await?;
+        sessions.push(signer.signin(client_id.clone()).await?);
+    }
+    let ids: Vec<String> = sessions
+        .iter()
+        .map(|session| session.info().public_key().z32())
+        .collect();
+    let (seed, ann, ben) = (&ids[0], &ids[1], &ids[2]);
+    // The seed follows Ann, who follows Ben: read in that order, one hop after the other.
+    put(&sessions[0], &format!("{FOLLOWS_PREFIX}{ann}.json")).await?;
+    put(&sessions[1], &format!("{FOLLOWS_PREFIX}{ben}.json")).await?;
+
+    // In the homeserver's log, in this order: the seed's post 50 days old, Ann's tag, Ben's post 2 days old, the
+    // seed's post 40 days old written now, the seed's post a day old, and Ann's copy of a post 45 days old.
+    let day = 86_400_000_000;
+    let now = now_micros();
+    let ancient = post_path(now - 50 * day);
+    let tag = "/pub/social/v1/tags/TAGID0000002";
+    let ben_post = post_path(now - 2 * day);
+    let backdated = post_path(now - 40 * day);
+    let recent = post_path(now - day);
+    let copy = post_path(now - 45 * day);
+    put(&sessions[0], &ancient).await?;
+    put(&sessions[1], tag).await?;
+    put(&sessions[2], &ben_post).await?;
+    put(&sessions[0], &backdated).await?;
+    put(&sessions[0], &recent).await?;
+    put(&sessions[1], &copy).await?;
+
+    let client = Arc::new(PubkyHomeserverClient::new(
+        Arc::new(pubky.clone()),
+        1024 * 1024,
+    ));
+    let reader = NookReader::new(client, ReaderOptions::default(), 2);
+    reader.add_user(UserIndex::empty(seed)).await;
+    let (_stop, shutdown) = watch::channel(false);
+    let outcomes = reader.round(&shutdown).await;
+    assert!(outcomes.values().all(Result::is_ok), "{outcomes:?}");
+
+    // Read first, the seed's own dates place the start at their 40-day-old post: they hold only the recent one.
+    let seed_posts = live(&reader, seed, seed, &hs, ACTIVITY_GROUP);
+    assert_eq!(paths(&seed_posts), [recent.as_str()]);
+    // Ann, read down to that start, keeps the copy written above it, an old date at a new cursor.
+    // Ben's post, 2 days old below it, proves the log there is inside the window: the start moves down to the
+    // 50-day-old post, and Ann is read on below the old start to it, which brings her tag.
+    let ann_activity = live(&reader, seed, ann, &hs, ACTIVITY_GROUP);
+    assert!(
+        paths(&ann_activity).contains(&copy.as_str()),
+        "{ann_activity:?}"
+    );
+    assert!(paths(&ann_activity).contains(&tag), "{ann_activity:?}");
+    let ben_posts = live(&reader, seed, ben, &hs, ACTIVITY_GROUP);
+    assert_eq!(paths(&ben_posts), [ben_post.as_str()]);
+    // Everyone stopping at the start stops at the same cursor; Ben, whose own dates are inside the window, reads on
+    // to his stream start.
+    let start = activity_tail(&reader, seed, seed);
+    assert!(start.is_some_and(|start| start > 0), "{start:?}");
+    assert_eq!(activity_tail(&reader, seed, ann), start);
+    assert_eq!(activity_tail(&reader, seed, ben), Some(0));
+    Ok(())
 }

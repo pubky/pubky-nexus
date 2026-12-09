@@ -11,8 +11,11 @@
 //!
 //! A person seen for the first time is caught up before the loop reads them, as pubky-app's crawler reads them: their
 //! follows and profile whole from the start of their stream, their posts and tags newest first back to the window's
-//! start, which posts date by their timestamp ids.
+//! start. The window starts where the homeserver's [`Clock`] places it, from the dates of the posts read there, the
+//! same for everyone on it: a post with an old date written after it is in the window, as pubky-app keeps it. When
+//! later reads place the start lower, the people read down to the old start are read on below it.
 
+mod clock;
 mod runs;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -32,8 +35,10 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
+pub use clock::{Clock, CLOCK_SKEW_MICROS};
 pub use runs::{
-    group_of, run_of, written_at_micros, ACTIVITY_GROUP, ACTIVITY_PATHS, GRAPH_PATHS, SOCIAL_PATHS,
+    dated_micros, group_of, is_post_version, run_of, ACTIVITY_GROUP, ACTIVITY_PATHS, GRAPH_PATHS,
+    SOCIAL_PATHS,
 };
 
 use crate::index::merge::{compact_runs, coverage_of_runs};
@@ -56,6 +61,10 @@ pub struct ReaderOptions {
     pub interval: Duration,
     /// Most events one person's catch-up may read before it is given up: a homeserver cannot make it read forever.
     pub max_catch_up_events: usize,
+    /// Most post versions a person's window holds, as pubky-app caps it: a read stops above the first one past it.
+    pub window_max_entries: usize,
+    /// Most paths a person's window holds, as pubky-app caps it.
+    pub window_max_paths: usize,
 }
 
 impl Default for ReaderOptions {
@@ -66,6 +75,8 @@ impl Default for ReaderOptions {
             budget: Duration::from_secs(60),
             interval: Duration::from_secs(10),
             max_catch_up_events: 100_000,
+            window_max_entries: 1000,
+            window_max_paths: 10_000,
         }
     }
 }
@@ -83,6 +94,9 @@ struct Person {
     graph_head: u64,
     /// Their activity is read down to here, exclusive: older events are outside the window.
     activity_floor: u64,
+    /// Whether `activity_floor` is where the homeserver's clock placed the window's start when they were read: they
+    /// are read on below it once the clock places it lower.
+    at_cutoff: bool,
     /// Their activity is read up to here.
     activity_head: u64,
     /// The reader's own runs of them on `homeserver`, per group, compacted: what a user whose circle gains them gets.
@@ -104,9 +118,33 @@ impl Person {
 struct State {
     store: IndexStore,
     people: HashMap<String, Person>,
+    /// Per homeserver, the dates of the writes read there.
+    clocks: HashMap<String, Clock>,
 }
 
 impl State {
+    /// Adds to `homeserver`'s clock the writes of `events` their paths date. Only a write dates its cursor: a delete
+    /// of an old path can happen any time later.
+    fn date<'a>(&mut self, homeserver: &str, events: impl IntoIterator<Item = &'a HsStreamEvent>) {
+        let now = now_micros();
+        for event in events {
+            if event.event_type != EventType::Put {
+                continue;
+            }
+            if let Some(at) = dated_micros(event.path()) {
+                self.clocks
+                    .entry(homeserver.to_owned())
+                    .or_default()
+                    .add(event.cursor, at, now);
+            }
+        }
+    }
+
+    /// The cursor `homeserver`'s clock places at `start` (µs), `None` while it may lie below all it knows.
+    fn cutoff(&self, homeserver: &str, start: i64) -> Option<u64> {
+        self.clocks.get(homeserver)?.cutoff(start)
+    }
+
     /// Adds `runs` of `person` to the reader's own and to every index whose circle holds them, then works out again
     /// the circles of those users when the runs touched follows.
     fn fold(&mut self, person: &str, runs: Vec<Run>) {
@@ -264,7 +302,49 @@ struct CaughtUp {
     runs: Vec<Run>,
     graph_head: u64,
     activity_floor: u64,
+    at_cutoff: bool,
     activity_head: u64,
+}
+
+/// What a person's window holds above where a read of it starts: paths, and post versions dated inside the window.
+#[derive(Debug, Default, Clone, Copy)]
+struct Held {
+    paths: usize,
+    rendered: usize,
+}
+
+/// A newest-first read of a person's window: the events it kept and where it stopped, exclusive.
+struct Window {
+    events: Vec<HsStreamEvent>,
+    tail: u64,
+    /// Whether it stopped at the start the homeserver's clock placed.
+    at_cutoff: bool,
+}
+
+/// Whether a path counts as a post version shown in the window: one its date does not put before `start`.
+fn renders_in(path: &str, start: i64) -> bool {
+    is_post_version(path) && dated_micros(path).is_none_or(|at| at >= start)
+}
+
+/// What `known`'s window holds, for a read below it.
+fn held_of(known: &Person, start: i64) -> Held {
+    let mut paths = HashSet::new();
+    let mut rendered = 0;
+    for entry in known
+        .runs
+        .get(ACTIVITY_GROUP)
+        .into_iter()
+        .flatten()
+        .flat_map(|run| &run.entries)
+    {
+        if paths.insert(entry.path()) && renders_in(entry.path(), start) {
+            rendered += 1;
+        }
+    }
+    Held {
+        paths: paths.len(),
+        rendered,
+    }
 }
 
 /// Checks that a page of a catch-up moves on from `from` in its direction, so a homeserver repeating a page cannot
@@ -319,6 +399,7 @@ impl NookReader {
             state: Arc::new(Mutex::new(State {
                 store: IndexStore::new(hops),
                 people: HashMap::new(),
+                clocks: HashMap::new(),
             })),
             hs_backoff: Arc::new(HomeserverBackoff::default()),
             quiet: Arc::new(QuietBackoff::default()),
@@ -505,6 +586,12 @@ impl NookReader {
         shutdown: &watch::Receiver<bool>,
     ) -> BTreeMap<String, Result<RunOutcome, ReaderError>> {
         self.recheck_marks().await;
+        {
+            let start = self.window_start();
+            for clock in self.state().clocks.values_mut() {
+                clock.prune(start);
+            }
+        }
         // One try per person a round: a person whose catch-up failed waits for the next round.
         let mut tried = HashSet::new();
         self.catch_up_all(&mut tried).await;
@@ -596,6 +683,7 @@ impl NookReader {
                     .collect()
             };
             if waiting.is_empty() {
+                self.settle_windows().await;
                 return;
             }
             for person in waiting {
@@ -698,6 +786,7 @@ impl NookReader {
         known.caught_up = true;
         known.graph_head = caught.graph_head;
         known.activity_floor = caught.activity_floor;
+        known.at_cutoff = caught.at_cutoff;
         known.activity_head = caught.activity_head;
         known.runs.clear();
         state.fold(person, caught.runs);
@@ -750,35 +839,20 @@ impl NookReader {
             }
         }
 
-        let window_start = now_micros()
-            - i64::try_from(self.options.window_days * 86_400_000_000).unwrap_or(i64::MAX);
-        let mut activity_head = newest;
-        let mut activity_floor = 0;
-        let mut cursor = None;
-        'pages: loop {
-            let page = self
-                .read_one(&hs, user, cursor, &ACTIVITY_PATHS, limit, true)
-                .await?;
-            check_page(homeserver, person, cursor, &page, true)?;
-            let full = page.len() == usize::from(limit);
-            for event in page {
-                activity_head = activity_head.max(event.cursor);
-                cursor = Some(event.cursor);
-                let before_window = event.event_type == EventType::Put
-                    && written_at_micros(event.path()).is_some_and(|at| at < window_start);
-                if before_window {
-                    activity_floor = event.cursor;
-                    break 'pages;
-                }
-                events.push(event);
-            }
-            if events.len() > self.options.max_catch_up_events {
-                return Err(too_many());
-            }
-            if !full {
-                break;
-            }
-        }
+        let budget = self
+            .options
+            .max_catch_up_events
+            .saturating_sub(events.len());
+        let window = self
+            .read_window(&hs, person, user, newest, None, Held::default(), budget)
+            .await?;
+        let activity_floor = window.tail;
+        let activity_head = window
+            .events
+            .iter()
+            .map(|event| event.cursor)
+            .fold(newest, u64::max);
+        events.extend(window.events);
 
         let runs: Vec<Run> = [
             run_of(person, homeserver, GRAPH_GROUP, 0, graph_head, &events),
@@ -798,8 +872,253 @@ impl NookReader {
             runs,
             graph_head,
             activity_floor,
+            at_cutoff: window.at_cutoff,
             activity_head,
         })
+    }
+
+    /// Where the window starts now (µs since the epoch).
+    fn window_start(&self) -> i64 {
+        let span = i64::try_from(self.options.window_days.saturating_mul(86_400_000_000))
+            .unwrap_or(i64::MAX);
+        now_micros().saturating_sub(span)
+    }
+
+    /// Reads `person`'s posts and tags newest first, from their newest event or from below `below`, down to where
+    /// pubky-app's crawler stops a window read: the start the homeserver's clock places, once it places one; their
+    /// stream start; or just above the first path past a cap. `top` is where the read starts, their newest event or
+    /// `below`. While the last dated post read lies inside the window, their own dates say it goes on, so the read goes
+    /// on past the clock's start. At most `budget` events are kept.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_window(
+        &self,
+        hs: &PubkyId,
+        person: &str,
+        user: &PublicKey,
+        top: u64,
+        below: Option<u64>,
+        held: Held,
+        budget: usize,
+    ) -> Result<Window, ReaderError> {
+        let homeserver = hs.as_ref();
+        let start = self.window_start();
+        let limit = self.options.limit;
+        let mut kept: Vec<HsStreamEvent> = Vec::new();
+        let mut paths: HashSet<String> = HashSet::new();
+        let mut rendered = 0;
+        let mut dating = false;
+        let mut cursor = below;
+        // Every event above `low` is read.
+        let mut low = top;
+        // Ends at the stop, or at `reached` when events kept lie below the stop, all read down to `reached`.
+        let end = |kept: Vec<HsStreamEvent>, stop: u64, from_cutoff: bool, reached: u64| {
+            let below_stop = kept.last().is_some_and(|event| event.cursor <= stop);
+            let (tail, at_cutoff) = if below_stop {
+                (reached, false)
+            } else {
+                (stop, from_cutoff)
+            };
+            // A person whose newest post lies before the window's start holds none of it.
+            let tail = tail.min(top);
+            Window {
+                events: kept,
+                tail,
+                at_cutoff,
+            }
+        };
+        loop {
+            let page = self
+                .read_one(hs, user, cursor, &ACTIVITY_PATHS, limit, true)
+                .await?;
+            check_page(homeserver, person, cursor, &page, true)?;
+            let full = page.len() == usize::from(limit);
+            let cutoff = self.state().cutoff(homeserver, start);
+            let now = now_micros();
+            for event in &page {
+                cursor = Some(event.cursor);
+                let dated = (event.event_type == EventType::Put)
+                    .then(|| dated_micros(event.path()))
+                    .flatten()
+                    .filter(|&at| at <= now.saturating_add(CLOCK_SKEW_MICROS));
+                if let Some(at) = dated {
+                    dating = at >= start;
+                }
+                if let Some(stop) = cutoff.filter(|_| !dating) {
+                    if event.cursor <= stop {
+                        return Ok(end(kept, stop, true, event.cursor));
+                    }
+                }
+                if !paths.contains(event.path()) {
+                    let renders = renders_in(event.path(), start);
+                    let past_cap = held.paths + paths.len() >= self.options.window_max_paths
+                        || (renders && held.rendered + rendered >= self.options.window_max_entries);
+                    if past_cap {
+                        return Ok(Window {
+                            events: kept,
+                            tail: event.cursor,
+                            at_cutoff: false,
+                        });
+                    }
+                    paths.insert(event.path().to_owned());
+                    if renders {
+                        rendered += 1;
+                    }
+                }
+                kept.push(event.clone());
+                if kept.len() > budget {
+                    return Err(ReaderError::Person(format!(
+                        "{person} has over {} events to catch up on",
+                        self.options.max_catch_up_events
+                    )));
+                }
+            }
+            if let Some(last) = page.last() {
+                low = last.cursor.saturating_sub(1);
+            }
+            let stop = cutoff.filter(|_| !dating);
+            if let Some(stop) = stop.filter(|&stop| low <= stop) {
+                return Ok(end(kept, stop, true, low));
+            }
+            if low == 0 {
+                return Ok(end(kept, 0, false, 0));
+            }
+            if full {
+                continue;
+            }
+            // A short page proves nothing below it: a stream ends the same way on a database error or a cut body. One
+            // forward read from the stop asks for their first event above it: one above everything read proves
+            // nothing lies between.
+            let from = stop.unwrap_or(0);
+            let first = self
+                .read_one(
+                    hs,
+                    user,
+                    (from > 0).then_some(from),
+                    &ACTIVITY_PATHS,
+                    1,
+                    false,
+                )
+                .await?;
+            return Ok(match first.first() {
+                Some(first) if first.cursor <= low => Window {
+                    events: kept,
+                    tail: low,
+                    at_cutoff: false,
+                },
+                _ => end(kept, from, stop.is_some(), low),
+            });
+        }
+    }
+
+    /// Reads on below their window's start the people read down to a start the homeserver's clock has placed lower
+    /// since, as reads of others dated more of its log; each start once.
+    async fn settle_windows(&self) {
+        let mut asked: HashMap<String, u64> = HashMap::new();
+        loop {
+            let start = self.window_start();
+            let short: Vec<(String, String, u64, Held)> = {
+                let state = self.state();
+                state
+                    .people
+                    .iter()
+                    .filter(|(person, known)| {
+                        known.caught_up
+                            && known.at_cutoff
+                            && known.activity_floor > 0
+                            && asked.get(*person) != Some(&known.activity_floor)
+                            && state.store.users_of(person).next().is_some()
+                    })
+                    .filter_map(|(person, known)| {
+                        let homeserver = known.homeserver.clone()?;
+                        // No start placed: the window may lie below everything the clock knows.
+                        let lower = state
+                            .cutoff(&homeserver, start)
+                            .is_none_or(|cutoff| cutoff < known.activity_floor);
+                        let held = held_of(known, start);
+                        let at_cap = held.rendered >= self.options.window_max_entries
+                            || held.paths >= self.options.window_max_paths;
+                        (lower && !at_cap)
+                            .then(|| (person.clone(), homeserver, known.activity_floor, held))
+                    })
+                    .collect()
+            };
+            if short.is_empty() {
+                return;
+            }
+            for (person, homeserver, floor, held) in short {
+                asked.insert(person.clone(), floor);
+                if self.hs_backoff.should_skip(&homeserver) {
+                    continue;
+                }
+                if let Err(error) = self.read_below(&person, &homeserver, floor, held).await {
+                    warn!(
+                        person,
+                        ?error,
+                        "Reading a person's window on failed; trying again next round"
+                    );
+                    if error.should_not_retry_now() {
+                        self.hs_backoff.record_failure(&homeserver);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads `person`'s window on below `floor`, and folds what it read.
+    async fn read_below(
+        &self,
+        person: &str,
+        homeserver: &str,
+        floor: u64,
+        held: Held,
+    ) -> Result<(), ReaderError> {
+        let user: PublicKey = person
+            .parse()
+            .map_err(|_| ReaderError::Person(format!("{person} is not a public key")))?;
+        let hs = PubkyId::try_from(homeserver)
+            .map_err(|_| ReaderError::Person(format!("{homeserver} is not a homeserver key")))?;
+        let read = self.read_window(
+            &hs,
+            person,
+            &user,
+            floor,
+            Some(floor),
+            held,
+            self.options.max_catch_up_events,
+        );
+        let window = tokio::time::timeout(self.options.budget, read)
+            .await
+            .map_err(|_| {
+                ReaderError::Person(format!(
+                    "reading {person}'s window took over {:?}",
+                    self.options.budget
+                ))
+            })??;
+        let mut state = self.state();
+        let Some(known) = state.people.get_mut(person) else {
+            return Ok(());
+        };
+        // Moved, forgotten or read again meanwhile: this read continues a reading that no longer stands.
+        if !known.caught_up
+            || known.homeserver.as_deref() != Some(homeserver)
+            || known.activity_floor != floor
+        {
+            return Ok(());
+        }
+        known.activity_floor = window.tail;
+        known.at_cutoff = window.at_cutoff;
+        let runs: Vec<Run> = run_of(
+            person,
+            homeserver,
+            ACTIVITY_GROUP,
+            window.tail,
+            floor,
+            &window.events,
+        )
+        .into_iter()
+        .collect();
+        state.fold(person, runs);
+        Ok(())
     }
 
     /// One person's events under `paths` from `cursor`.
@@ -816,10 +1135,12 @@ impl NookReader {
             .client
             .events_under(hs, &[(user.clone(), cursor)], paths, limit, reverse)
             .await?;
-        match read.users.into_iter().next() {
-            Some((_, events)) => Ok(events?),
-            None => Ok(Vec::new()),
-        }
+        let events = match read.users.into_iter().next() {
+            Some((_, events)) => events?,
+            None => Vec::new(),
+        };
+        self.state().date(hs.as_ref(), &events);
+        Ok(events)
     }
 }
 
@@ -1088,14 +1409,16 @@ impl ReadsHere<ReaderError> for Lookups {
 impl UserEvents<ReaderError> for Lookups {
     async fn handle(
         &self,
-        _hs_id: &str,
+        hs_id: &str,
         user_id: &str,
         event: &HsStreamEvent,
     ) -> Result<(), ReaderError> {
         if group_of(event.path()).is_none() {
             return Ok(());
         }
-        if let Some(known) = self.state().people.get_mut(user_id) {
+        let mut state = self.state();
+        state.date(hs_id, [event]);
+        if let Some(known) = state.people.get_mut(user_id) {
             known.pending.push(event.clone());
         }
         Ok(())
