@@ -645,7 +645,9 @@ What an Indexer must do for the guarantees at the top to hold. The crate cannot 
    Indexer's own store.
 9. **Store `hs_pubkey` with an Event that is set aside** in a queue of the Indexer's own. The
    Event does not carry it.
-10. **Parse a Feed event's URI before use.** It is the Homeserver's text, unchecked.
+10. **Parse a Feed event's URI, and check that its user's Homeserver record names `hs_pubkey`,
+    before use.** Both are the Homeserver's word, unchecked. Return `Ok` for an Event the check
+    refuses, `DEL` included.
 11. **Write the Handler so that an Event left half-handled is handled whole the next time.** A
     call may be cancelled between two awaits when the caller drops its Run's future.
 
@@ -696,7 +698,9 @@ and none starts before W2.
   single Read (`PkdnsLookup`, one User pubkey, the signed packet back), and finding and keeping
   which Homeserver hosts each user is the Indexer's (B11). F1 adds the step above it: given one
   User pubkey or many, the crate looks up each one's Homeserver record and returns the
-  Homeserver that hosts it.
+  Homeserver that hosts it. With it, an opt-in check on the Feed consumer that hands the
+  Handler only the Events of users whose record names the delivering Homeserver (Part C2,
+  rule 10).
 - [ ] **F2** A persistence layer, possibly behind a feature flag. The base crate keeps no state:
   an Indexer writes its own Cursor store. F2 offers one, so that a simple Indexer does not have
   to. It is opt-in, and an Indexer with its own store, as Nexus has, is not affected.

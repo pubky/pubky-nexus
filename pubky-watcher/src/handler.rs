@@ -87,5 +87,30 @@ pub trait EventHandler<E, Err>: Send + Sync {
     ///
     /// A Handler that sets an Event aside to handle it later, in a queue of its own, stores
     /// `hs_pubkey` with it: the Event does not carry it.
+    ///
+    /// # Whose Events a Homeserver speaks for
+    ///
+    /// A Homeserver speaks only for the users whose Homeserver record names it, yet a
+    /// [`FeedConsumer`](crate::FeedConsumer) hands the Handler every Event its feed lists. A
+    /// hostile Homeserver can list another user's URI and serve made-up JSON for it, or a `DEL`
+    /// that undoes what the Indexer holds for them.
+    ///
+    /// Before an Event changes what the Indexer holds for a user, check that the user's record
+    /// names `hs_pubkey`, with
+    /// [`PkdnsLookup::lookup_homeserver_record`](crate::PkdnsLookup::lookup_homeserver_record)
+    /// (which [`WatcherClient`](crate::WatcherClient) implements) and
+    /// [`published_homeserver`](crate::published_homeserver), and return `Ok` for an Event the
+    /// check refuses. Three choices are the Indexer's:
+    ///
+    /// - **How long to keep an answer.** Kept too long, a user's old Homeserver still speaks
+    ///   for them after a move; never kept, the Events it still delivers after the move are
+    ///   refused.
+    /// - **A user with no record.** Refused, they drop out; accepted, any Homeserver speaks for
+    ///   them.
+    /// - **A failed lookup.** An error holds the whole feed behind the Event; `Ok` drops it for
+    ///   good.
+    ///
+    /// A [`StreamConsumer`](crate::StreamConsumer) reads only the users it is given: the check
+    /// belongs where the Indexer chooses them.
     async fn handle(&self, event: &E, hs_pubkey: &PublicKey) -> Result<(), Err>;
 }

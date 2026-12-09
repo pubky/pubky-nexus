@@ -98,6 +98,9 @@ let outcome = consumer.run(users).await?;
   Run started from.
 - **A hostile or broken Homeserver cannot move you backwards**: an answer that breaks the rules
   of its Events feed or Event stream is a Protocol violation, and none of its Events is handled.
+- **It does not check whose Events a Homeserver lists**: a Feed consumer hands your Handler
+  every Event the feed lists, and a hostile Homeserver can list another user's URI. Check each
+  user's Homeserver record in your Handler: see [`EventHandler::handle`](src/handler.rs).
 - **Misconfiguration fails in `build()`**: it returns a `ConfigError`.
 - **A Feed consumer's Run fails as a whole**: a failed Read, a Protocol violation, a Handler
   error or a panic fails it, with a `WatcherError`.
