@@ -184,6 +184,7 @@ impl<E: ReadError> KeyBasedReader<E> {
                 .iter()
                 .map(|(_, user_pk, cursor)| ((*user_pk).clone(), cursor.id()))
                 .collect();
+            let last = chunk.last().map_or(0, |(index, _, _)| *index);
             let read = self
                 .client
                 .user_events_grouped(&self.homeserver_id, &asked, self.limit)
@@ -205,13 +206,19 @@ impl<E: ReadError> KeyBasedReader<E> {
                         ?err,
                         "Grouped read failed; continuing with the next users"
                     );
+                    if self.budget_spent(hs_id, users, last, deadline).await {
+                        return Ok(RunOutcome::BudgetSpent);
+                    }
                     continue;
                 }
             };
+            // A response cut at `limit` proves nothing of a user it brought no events of: theirs may come after the
+            // last cursor returned.
+            let exhausted = !read.full;
             for ((_, user_pk, cursor), (_, events)) in chunk.iter().zip(read.users) {
                 let result = match events {
                     Ok(events) => {
-                        self.process_fetched(user_pk, *cursor, events, deadline)
+                        self.process_fetched(user_pk, *cursor, events, exhausted, deadline)
                             .await
                     }
                     Err(error) => Err(E::from(error)),
@@ -219,7 +226,6 @@ impl<E: ReadError> KeyBasedReader<E> {
                 self.settle(user_pk, result).await?;
             }
 
-            let last = chunk.last().map_or(0, |(index, _, _)| *index);
             if self.budget_spent(hs_id, users, last, deadline).await {
                 return Ok(RunOutcome::BudgetSpent);
             }
@@ -345,23 +351,29 @@ impl<E: ReadError> KeyBasedReader<E> {
             .client
             .user_events(&self.homeserver_id, user_pk, cursor.id(), self.limit)
             .await?;
-        self.process_fetched(user_pk, cursor, stream_events, deadline)
+        self.process_fetched(user_pk, cursor, stream_events, true, deadline)
             .await
     }
 
     /// Processes one user's fetched events from their cursor.
+    ///
+    /// `exhausted` says an empty read means the user has nothing new: false when the request was cut at its limit
+    /// before reaching them, which leaves their quiet backoff as it was.
     async fn process_fetched(
         &self,
         user_pk: &PublicKey,
         cursor: EventCursor,
         stream_events: Vec<HsStreamEvent>,
+        exhausted: bool,
         deadline: Instant,
     ) -> Result<(), E> {
         let hs_id: &str = self.homeserver_id.as_ref();
         let user_id = user_pk.z32();
         if let Some(quiet) = &self.quiet {
             if stream_events.is_empty() {
-                quiet.record_empty(user_pk).await;
+                if exhausted {
+                    quiet.record_empty(user_pk).await;
+                }
             } else {
                 quiet.record_active(user_pk).await;
             }

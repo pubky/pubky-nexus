@@ -81,6 +81,18 @@ impl IndexStore {
         Some(loaded.index)
     }
 
+    /// Drops from every index what it holds of `homeserver` (see [`UserIndex::drop_homeserver`]), and works the
+    /// circles out again.
+    pub fn drop_homeserver(&mut self, homeserver: &str) {
+        let seeds: Vec<String> = self.users.keys().cloned().collect();
+        for seed in seeds {
+            if let Some(loaded) = self.users.get_mut(&seed) {
+                loaded.index.drop_homeserver(homeserver);
+            }
+            self.recircle(&seed);
+        }
+    }
+
     /// The users whose indexes are held, in no order.
     pub fn seeds(&self) -> impl Iterator<Item = &str> {
         self.users.keys().map(String::as_str)
