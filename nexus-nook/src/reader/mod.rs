@@ -94,9 +94,6 @@ struct Person {
     graph_head: u64,
     /// Their activity is read down to here, exclusive: older events are outside the window.
     activity_floor: u64,
-    /// Whether `activity_floor` is where the homeserver's clock placed the window's start when they were read: they
-    /// are read on below it once the clock places it lower.
-    at_cutoff: bool,
     /// Their activity is read up to here.
     activity_head: u64,
     /// The reader's own runs of them on `homeserver`, per group, compacted: what a user whose circle gains them gets.
@@ -259,6 +256,8 @@ impl State {
     /// there, and the reader's own reading of the people on it, who are caught up again from the start.
     fn forget_homeserver(&mut self, homeserver: &str) {
         self.store.drop_homeserver(homeserver);
+        // The dates it knows may be of events the restored log no longer holds.
+        self.clocks.remove(homeserver);
         for known in self.people.values_mut() {
             if known.homeserver.as_deref() == Some(homeserver) {
                 let home_signed_at = known.home_signed_at;
@@ -302,7 +301,6 @@ struct CaughtUp {
     runs: Vec<Run>,
     graph_head: u64,
     activity_floor: u64,
-    at_cutoff: bool,
     activity_head: u64,
 }
 
@@ -317,8 +315,6 @@ struct Held {
 struct Window {
     events: Vec<HsStreamEvent>,
     tail: u64,
-    /// Whether it stopped at the start the homeserver's clock placed.
-    at_cutoff: bool,
 }
 
 /// Whether a path counts as a post version shown in the window: one its date does not put before `start`.
@@ -786,7 +782,6 @@ impl NookReader {
         known.caught_up = true;
         known.graph_head = caught.graph_head;
         known.activity_floor = caught.activity_floor;
-        known.at_cutoff = caught.at_cutoff;
         known.activity_head = caught.activity_head;
         known.runs.clear();
         state.fold(person, caught.runs);
@@ -872,7 +867,6 @@ impl NookReader {
             runs,
             graph_head,
             activity_floor,
-            at_cutoff: window.at_cutoff,
             activity_head,
         })
     }
@@ -884,11 +878,12 @@ impl NookReader {
         now_micros().saturating_sub(span)
     }
 
-    /// Reads `person`'s posts and tags newest first, from their newest event or from below `below`, down to where
-    /// pubky-app's crawler stops a window read: the start the homeserver's clock places, once it places one; their
-    /// stream start; or just above the first path past a cap. `top` is where the read starts, their newest event or
-    /// `below`. While the last dated post read lies inside the window, their own dates say it goes on, so the read goes
-    /// on past the clock's start. At most `budget` events are kept.
+    /// Reads `person`'s posts and tags newest first, from their newest event or from `below` down (the event at it
+    /// included: a window that started there left it out), down to where pubky-app's crawler stops a window read: the
+    /// start the homeserver's clock places, once it places one; their stream start; or just above the first path past
+    /// a cap. `top` is where the range read ends, their newest event or `below`. While the last dated post read lies
+    /// inside the window, their own dates say it goes on, so the read goes on past the clock's start. At most `budget`
+    /// events are kept.
     #[allow(clippy::too_many_arguments)]
     async fn read_window(
         &self,
@@ -907,23 +902,17 @@ impl NookReader {
         let mut paths: HashSet<String> = HashSet::new();
         let mut rendered = 0;
         let mut dating = false;
-        let mut cursor = below;
+        let mut cursor = below.map(|below| below.saturating_add(1));
         // Every event above `low` is read.
         let mut low = top;
         // Ends at the stop, or at `reached` when events kept lie below the stop, all read down to `reached`.
-        let end = |kept: Vec<HsStreamEvent>, stop: u64, from_cutoff: bool, reached: u64| {
+        let end = |kept: Vec<HsStreamEvent>, stop: u64, reached: u64| {
             let below_stop = kept.last().is_some_and(|event| event.cursor <= stop);
-            let (tail, at_cutoff) = if below_stop {
-                (reached, false)
-            } else {
-                (stop, from_cutoff)
-            };
+            let tail = if below_stop { reached } else { stop };
             // A person whose newest post lies before the window's start holds none of it.
-            let tail = tail.min(top);
             Window {
                 events: kept,
-                tail,
-                at_cutoff,
+                tail: tail.min(top),
             }
         };
         loop {
@@ -945,7 +934,7 @@ impl NookReader {
                 }
                 if let Some(stop) = cutoff.filter(|_| !dating) {
                     if event.cursor <= stop {
-                        return Ok(end(kept, stop, true, event.cursor));
+                        return Ok(end(kept, stop, event.cursor));
                     }
                 }
                 if !paths.contains(event.path()) {
@@ -956,7 +945,6 @@ impl NookReader {
                         return Ok(Window {
                             events: kept,
                             tail: event.cursor,
-                            at_cutoff: false,
                         });
                     }
                     paths.insert(event.path().to_owned());
@@ -977,17 +965,18 @@ impl NookReader {
             }
             let stop = cutoff.filter(|_| !dating);
             if let Some(stop) = stop.filter(|&stop| low <= stop) {
-                return Ok(end(kept, stop, true, low));
+                return Ok(end(kept, stop, low));
             }
             if low == 0 {
-                return Ok(end(kept, 0, false, 0));
+                return Ok(end(kept, 0, 0));
             }
             if full {
                 continue;
             }
             // A short page proves nothing below it: a stream ends the same way on a database error or a cut body. One
             // forward read from the stop asks for their first event above it: one above everything read proves
-            // nothing lies between.
+            // nothing lies between. Otherwise the window ends at what was read, above the clock's start, and
+            // `settle_windows` reads on below it.
             let from = stop.unwrap_or(0);
             let first = self
                 .read_one(
@@ -1003,15 +992,17 @@ impl NookReader {
                 Some(first) if first.cursor <= low => Window {
                     events: kept,
                     tail: low,
-                    at_cutoff: false,
                 },
-                _ => end(kept, from, stop.is_some(), low),
+                _ => end(kept, from, low),
             });
         }
     }
 
-    /// Reads on below their window's start the people read down to a start the homeserver's clock has placed lower
-    /// since, as reads of others dated more of its log; each start once.
+    /// Reads on below their window's start the people whose window starts above where the homeserver's clock places
+    /// the start: read down to a start placed lower since, as reads of others dated more of its log, or stopped short
+    /// by a read that proved nothing. Each start once a pass; one stopped short is tried again the next pass, as
+    /// pubky-app's next sync does. A homeserver whose clock knows no date yet, as after a restart, waits for one:
+    /// without it every window would read on to its stream start.
     async fn settle_windows(&self) {
         let mut asked: HashMap<String, u64> = HashMap::new();
         loop {
@@ -1023,16 +1014,19 @@ impl NookReader {
                     .iter()
                     .filter(|(person, known)| {
                         known.caught_up
-                            && known.at_cutoff
                             && known.activity_floor > 0
                             && asked.get(*person) != Some(&known.activity_floor)
                             && state.store.users_of(person).next().is_some()
                     })
                     .filter_map(|(person, known)| {
                         let homeserver = known.homeserver.clone()?;
-                        // No start placed: the window may lie below everything the clock knows.
-                        let lower = state
-                            .cutoff(&homeserver, start)
+                        // No start placed by a clock that knows dates: the window may lie below all of them.
+                        let clock = state
+                            .clocks
+                            .get(&homeserver)
+                            .filter(|clock| !clock.is_empty())?;
+                        let lower = clock
+                            .cutoff(start)
                             .is_none_or(|cutoff| cutoff < known.activity_floor);
                         let held = held_of(known, start);
                         let at_cap = held.rendered >= self.options.window_max_entries
@@ -1106,7 +1100,6 @@ impl NookReader {
             return Ok(());
         }
         known.activity_floor = window.tail;
-        known.at_cutoff = window.at_cutoff;
         let runs: Vec<Run> = run_of(
             person,
             homeserver,
@@ -1645,6 +1638,12 @@ mod tests {
         assert_eq!(reader.pending_marks().len(), 1);
         assert!(circle(&reader, &alice).contains(&carol));
 
+        reader
+            .state()
+            .clocks
+            .entry(hs.clone())
+            .or_default()
+            .add(1, 1, 2);
         client.mode.store(OTHER_EVENT, Ordering::SeqCst);
         reader.recheck_marks().await;
         assert_eq!(
@@ -1654,6 +1653,10 @@ mod tests {
         );
         assert!(reader.pending_marks().is_empty());
         assert!(!circle(&reader, &alice).contains(&carol));
+        assert!(
+            !reader.state().clocks.contains_key(&hs),
+            "the restored log's dates are forgotten with it"
+        );
     }
 
     /// A homeserver serving the same full page again stops the catch-up instead of filling memory.

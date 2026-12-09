@@ -46,6 +46,11 @@ impl Clock {
         }
     }
 
+    /// Whether it knows no date yet.
+    pub fn is_empty(&self) -> bool {
+        self.envelope.is_empty()
+    }
+
     /// The cursor the clock places at `start` (µs): the last one dated before it, `None` while the window may start
     /// below everything the clock knows.
     pub fn cutoff(&self, start: i64) -> Option<u64> {

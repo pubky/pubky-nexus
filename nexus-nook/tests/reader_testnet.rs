@@ -55,6 +55,8 @@ struct Watched {
     /// The paths each stream request asked for: `/pub/` for a read without a filter.
     paths: Mutex<Vec<Vec<String>>>,
     down: AtomicBool,
+    /// Whose next newest-first read of posts and tags loses its oldest event, as a stream cut short does.
+    cut: Mutex<Option<PublicKey>>,
 }
 
 impl Watched {
@@ -143,9 +145,22 @@ impl HomeserverClient for Watched {
             .lock()
             .unwrap()
             .push(paths.iter().map(|path| path.to_string()).collect());
-        self.inner
+        let mut read = self
+            .inner
             .events_under(hs, users, paths, limit, reverse)
-            .await
+            .await?;
+        if reverse && paths.contains(&"/pub/social/v1/posts/") {
+            let mut cut = self.cut.lock().unwrap();
+            for (user, events) in &mut read.users {
+                if cut.as_ref() == Some(user) {
+                    if let Ok(events) = events {
+                        events.pop();
+                        *cut = None;
+                    }
+                }
+            }
+        }
+        Ok(read)
     }
 
     async fn get_resource(
@@ -252,6 +267,7 @@ async fn reads_circle_members_once_backs_off_quiet_people_and_stopped_homeserver
         asked: Mutex::new(Vec::new()),
         paths: Mutex::new(Vec::new()),
         down: AtomicBool::new(false),
+        cut: Mutex::new(None),
     });
     let options = ReaderOptions {
         interval: Duration::from_millis(10),
@@ -464,9 +480,10 @@ async fn the_window_starts_where_the_homeservers_clock_places_it() -> anyhow::Re
     let outcomes = reader.round(&shutdown).await;
     assert!(outcomes.values().all(Result::is_ok), "{outcomes:?}");
 
-    // Read first, the seed's own dates place the start at their 40-day-old post: they hold only the recent one.
+    // Read first, the seed's own dates place the start at their 40-day-old post. Once the start moves lower, they are
+    // read on from it, so the post the start sat on is read too.
     let seed_posts = live(&reader, seed, seed, &hs, ACTIVITY_GROUP);
-    assert_eq!(paths(&seed_posts), [recent.as_str()]);
+    assert_eq!(paths(&seed_posts), [backdated.as_str(), recent.as_str()]);
     // Ann, read down to that start, keeps the copy written above it, an old date at a new cursor.
     // Ben's post, 2 days old below it, proves the log there is inside the window: the start moves down to the
     // 50-day-old post, and Ann is read on below the old start to it, which brings her tag.
@@ -484,5 +501,62 @@ async fn the_window_starts_where_the_homeservers_clock_places_it() -> anyhow::Re
     assert!(start.is_some_and(|start| start > 0), "{start:?}");
     assert_eq!(activity_tail(&reader, seed, ann), start);
     assert_eq!(activity_tail(&reader, seed, ben), Some(0));
+    Ok(())
+}
+
+#[tokio_shared_rt::test(shared)]
+async fn a_window_read_cut_short_is_read_on() -> anyhow::Result<()> {
+    let mut testnet = Testnet::new_unseeded().await?;
+    let homeserver = testnet.create_random_homeserver().await?.public_key();
+    let hs = homeserver.z32();
+    let pubky = testnet.sdk()?;
+    let client_id = ClientId::new("nexus-nook.test").expect("static client id is valid");
+    let mut sessions = Vec::new();
+    for _ in 0..2 {
+        let signer = pubky.signer(Keypair::random());
+        signer.signup(&homeserver, None).await?;
+        sessions.push(signer.signin(client_id.clone()).await?);
+    }
+    let keys: Vec<PublicKey> = sessions
+        .iter()
+        .map(|session| session.info().public_key().clone())
+        .collect();
+    let (seed, ann) = (keys[0].z32(), keys[1].z32());
+    put(&sessions[0], &format!("{FOLLOWS_PREFIX}{ann}.json")).await?;
+    // Ann's tag, then two posts inside the window: her dates keep her read going to her stream start.
+    let day = 86_400_000_000;
+    let tag = "/pub/social/v1/tags/TAGID0000003";
+    let posts = [
+        post_path(now_micros() - 3 * day),
+        post_path(now_micros() - day),
+    ];
+    put(&sessions[1], tag).await?;
+    for post in &posts {
+        put(&sessions[1], post).await?;
+    }
+
+    // Her first read loses its oldest event, the tag: the page is short, and the forward check finds the tag below
+    // what was read, so her window stops above it.
+    let watched = Arc::new(Watched {
+        inner: PubkyHomeserverClient::new(Arc::new(pubky.clone()), 1024 * 1024),
+        asked: Mutex::new(Vec::new()),
+        paths: Mutex::new(Vec::new()),
+        down: AtomicBool::new(false),
+        cut: Mutex::new(Some(keys[1].clone())),
+    });
+    let reader = NookReader::new(watched.clone(), ReaderOptions::default(), 2);
+    reader.add_user(UserIndex::empty(&seed)).await;
+    let (_stop, shutdown) = watch::channel(false);
+    let outcomes = reader.round(&shutdown).await;
+    assert!(outcomes.values().all(Result::is_ok), "{outcomes:?}");
+    assert!(
+        watched.cut.lock().unwrap().is_none(),
+        "the cut read happened"
+    );
+
+    // Read on below where it stopped, her window holds the tag and reaches her stream start.
+    let activity = live(&reader, &seed, &ann, &hs, ACTIVITY_GROUP);
+    assert!(paths(&activity).contains(&tag), "{activity:?}");
+    assert_eq!(activity_tail(&reader, &seed, &ann), Some(0));
     Ok(())
 }
