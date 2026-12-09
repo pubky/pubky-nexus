@@ -23,58 +23,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[tokio_shared_rt::test(shared)]
-async fn test_event_processor_runner_primary_homeserver_excluded() -> Result<(), DynError> {
-    // Initialize the test
-    setup().await?;
-
-    let client = Arc::new(MockHomeserverClient::default());
-    let store: Arc<dyn RetryStore> = Arc::new(RedisRetryStore::new());
-    let event_handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
-        default_moderation_tests(),
-        default_ingestor_tests(),
-        client.clone(),
-        PathBuf::from("/tmp/nexus-watcher-test"),
-        store.clone(),
-    ));
-    let retry_scheduler = Arc::new(RetryScheduler::new(
-        store,
-        InitialBackoff {
-            missing_dep_ms: 60_000,
-            transient_ms: 10_000,
-        },
-    ));
-    let runner = KeyBasedEventProcessorRunner {
-        limit: 1000,
-        monitored_hs_limit: HS_IDS.len(),
-        event_handler,
-        client,
-        shutdown_rx: tokio::sync::watch::channel(false).1,
-        primary_homeserver: PubkyId::try_from(HS_IDS[3]).unwrap(),
-        hs_blacklist: HsBlacklist::default(),
-        backoff: HomeserverBackoff::default(),
-        user_not_found_backoff: Arc::new(UserNotFoundBackoff::default()),
-        user_resume_points: Arc::new(UserResumePoints::default()),
-        budget: KEY_BASED_RUN_BUDGET,
-        retry_scheduler,
-    };
-
-    // Persist the homeservers
-    for hs_id in HS_IDS {
-        let hs = Homeserver::new(PubkyId::try_from(hs_id).unwrap());
-        hs.put_to_graph().await.unwrap();
-    }
-
-    // The primary homeserver should be excluded from the list
-    let hs_ids = runner.pre_run().await?;
-    assert!(
-        !hs_ids.contains(&HS_IDS[3].to_string()),
-        "Primary homeserver should be excluded from pre_run"
-    );
-
-    Ok(())
-}
-
-#[tokio_shared_rt::test(shared)]
 async fn test_event_processor_runner_blacklisted_homeserver_excluded() -> Result<(), DynError> {
     // Initialize the test
     setup().await?;
@@ -105,7 +53,6 @@ async fn test_event_processor_runner_blacklisted_homeserver_excluded() -> Result
         event_handler,
         client,
         shutdown_rx: tokio::sync::watch::channel(false).1,
-        primary_homeserver: PubkyId::try_from(HS_IDS[3]).unwrap(),
         hs_blacklist: HsBlacklist::new([blacklisted_hs.clone()]),
         backoff: HomeserverBackoff::default(),
         user_not_found_backoff: Arc::new(UserNotFoundBackoff::default()),

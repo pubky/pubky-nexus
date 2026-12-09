@@ -1275,7 +1275,7 @@ fn retryable_client_error() -> EventProcessorError {
     .into()
 }
 
-/// A runner over every active homeserver but a random primary one, fetching from `source`.
+/// A runner over every active homeserver, fetching from `source`.
 fn runner(source: Arc<MockHomeserverClient>) -> KeyBasedEventProcessorRunner {
     let mut runner = KeyBasedEventProcessorRunner::new(
         &WatcherConfig::default(),
@@ -1291,7 +1291,6 @@ fn runner(source: Arc<MockHomeserverClient>) -> KeyBasedEventProcessorRunner {
         watch::channel(false).1,
     );
     runner.monitored_hs_limit = usize::MAX;
-    runner.primary_homeserver = random_pubky_id();
     runner
 }
 

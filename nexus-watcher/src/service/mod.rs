@@ -24,7 +24,6 @@ use crate::service::task_runner::task_results_into_result;
 use crate::NexusWatcherBuilder;
 use nexus_common::db::PubkyConnector;
 use nexus_common::file::ConfigLoader;
-use nexus_common::models::homeserver::Homeserver;
 use nexus_common::types::DynError;
 use nexus_common::WatcherConfig;
 use std::path::{Path, PathBuf};
@@ -64,11 +63,11 @@ impl NexusWatcher {
 
     /// Starts the Nexus Watcher with parallel periodic task loops.
     ///
-    /// Currently runs four tasks, each on its own tick interval:
-    /// 1. **Primary homeserver** ([`WatcherConfig::primary_hs_monitoring_interval_ms`]).
-    /// 2. **External homeservers** ([`WatcherConfig::external_hs_monitoring_interval_ms`]).
-    /// 3. **User HS resolver** ([`WatcherConfig::hs_resolver_interval_ms`]).
-    /// 4. **Retry processor** ([`WatcherConfig::retry_processor_interval_ms`]).
+    /// Runs three tasks, each on its own tick interval:
+    /// 1. **Key-based indexing** of every homeserver, task `external-homeservers`
+    ///    ([`WatcherConfig::external_hs_monitoring_interval_ms`]).
+    /// 2. **User HS resolver** ([`WatcherConfig::hs_resolver_interval_ms`]).
+    /// 3. **Retry processor** ([`WatcherConfig::retry_processor_interval_ms`]).
     ///
     /// All tasks listen for the shutdown signal to exit gracefully. If any task panics,
     /// an internal cancellation signal is sent so that sibling tasks can finish their
@@ -80,9 +79,6 @@ impl NexusWatcher {
     pub async fn start(shutdown_rx: Receiver<bool>, config: WatcherConfig) -> Result<(), DynError> {
         debug!(?config, "Running NexusWatcher with ");
 
-        Homeserver::persist_if_unknown(config.homeserver.clone()).await?;
-
-        let primary_hs_monitoring_interval_ms = config.primary_hs_monitoring_interval_ms;
         let external_hs_monitoring_interval_ms = config.external_hs_monitoring_interval_ms;
         let hs_resolver_interval_ms = config.hs_resolver_interval_ms;
         let retry_processor_interval_ms = config.retry_processor_interval_ms;
@@ -95,13 +91,6 @@ impl NexusWatcher {
             Arc::new(DefaultEventHandler::from_config(&config, client.clone()));
         let retry_scheduler = Arc::new(RetryScheduler::from_config(&config));
 
-        let hs_runner = Arc::new(HsEventProcessorRunner::new(
-            &config,
-            client.clone(),
-            event_handler.clone(),
-            retry_scheduler.clone(),
-            shutdown_rx.clone(),
-        ));
         let key_based_runner = Arc::new(KeyBasedEventProcessorRunner::new(
             &config,
             client.clone(),
@@ -123,14 +112,6 @@ impl NexusWatcher {
         ));
 
         let tasks = vec![
-            PeriodicTask::new(
-                "primary-homeserver",
-                primary_hs_monitoring_interval_ms,
-                move || {
-                    let runner = hs_runner.clone();
-                    async move { runner.run().await.map(|_| ()) }
-                },
-            ),
             PeriodicTask::new(
                 "external-homeservers",
                 external_hs_monitoring_interval_ms,

@@ -19,7 +19,6 @@ use nexus_watcher::events::retry::{
 use nexus_watcher::events::{DefaultEventHandler, EventHandler};
 use nexus_watcher::events::{Event, ParseResult};
 use nexus_watcher::homeserver::{HomeserverClient, PubkyHomeserverClient};
-use nexus_watcher::service::HsEventProcessorRunner;
 use nexus_watcher::service::KeyBasedEventProcessorRunner;
 use nexus_watcher::service::TEventProcessorRunner;
 use pubky::ClientId;
@@ -73,8 +72,8 @@ pub struct WatcherTest {
     pub homeserver_id: PubkyId,
     /// The homeserver's admin server, which serves the WebDAV used by [`Self::put_as_admin`]
     pub admin_socket: SocketAddr,
-    /// The event processor runner
-    pub event_processor_runner: HsEventProcessorRunner,
+    /// The key-based event processor runner
+    pub event_processor_runner: KeyBasedEventProcessorRunner,
     /// Whether to ensure event processing is complete
     pub ensure_event_processing: bool,
     /// Keeps the static files temp dir alive for the test.
@@ -84,11 +83,11 @@ pub struct WatcherTest {
 impl WatcherTest {
     /// Creates a test event processor runner with predefined configuration.
     ///
-    /// This function sets up an `EventProcessorRunner` specifically for testing environments
-    /// with hardcoded values that are appropriate for test scenarios.
+    /// This function sets up a `KeyBasedEventProcessorRunner` specifically for testing
+    /// environments with hardcoded values that are appropriate for test scenarios.
     ///
     /// # Configuration Details
-    /// - **Limit**: Set to 1000 events for test performance
+    /// - **Limit**: The default per-user events limit of [`WatcherConfig`]
     /// - **Files Path**: Uses test directory path for file operations
     /// - **Tracer Name**: Uses "watcher.test" for test-specific logging
     /// - **Moderation**: Configured with hardcoded moderator key and test tags
@@ -98,12 +97,11 @@ impl WatcherTest {
     /// that are designed specifically for test scenarios and should not be used in production.
     ///
     /// # Returns
-    /// Returns a fully configured `HsEventProcessorRunner` ready for use in tests.
+    /// Returns a fully configured `KeyBasedEventProcessorRunner` ready for use in tests.
     fn create_test_event_processor_runner(
-        primary_homeserver: PubkyId,
         files_path: PathBuf,
         max_file_size: u64,
-    ) -> HsEventProcessorRunner {
+    ) -> KeyBasedEventProcessorRunner {
         let pubky = PubkyConnector::get().expect("PubkyConnector is initialised by setup");
         // Through `from_config`, as the watcher builds it, so the blob cap it reads is the one
         // the oversized-file tests set.
@@ -133,14 +131,13 @@ impl WatcherTest {
             },
         ));
 
-        HsEventProcessorRunner {
-            limit: 1000,
-            event_handler,
+        KeyBasedEventProcessorRunner::new(
+            &config,
             client,
-            shutdown_rx,
-            primary_homeserver,
+            event_handler,
             retry_scheduler,
-        }
+            shutdown_rx,
+        )
     }
 
     /// Sets up the test environment for the watcher.
@@ -190,11 +187,8 @@ impl WatcherTest {
         let max_file_size = max_file_size.unwrap_or(nexus_common::DEFAULT_MAX_FILE_SIZE);
 
         // Initialize the test-scoped EventProcessorRunner; mirrors the standard processor behavior
-        let event_processor_runner = Self::create_test_event_processor_runner(
-            homeserver_id.clone(),
-            files_path,
-            max_file_size,
-        );
+        let event_processor_runner =
+            Self::create_test_event_processor_runner(files_path, max_file_size);
 
         Ok(Self {
             testnet,
@@ -227,8 +221,8 @@ impl WatcherTest {
     }
 
     /// Reads the events of the users bound to `homeserver_id`, an external homeserver,
-    /// the way the watcher does: through a key-based processor sharing the primary
-    /// processor's client, handler and retry scheduler.
+    /// the way the watcher does: through a key-based processor sharing the test
+    /// runner's client, handler and retry scheduler.
     pub async fn process_external_homeserver(&self, homeserver_id: &PubkyId) -> Result<()> {
         let runner = KeyBasedEventProcessorRunner::new(
             &WatcherConfig::default(),

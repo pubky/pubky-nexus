@@ -20,13 +20,13 @@ use nexus_common::config::EventRetryConfig;
 use nexus_common::db::kv::RedisOps;
 use nexus_common::db::{exec_single_row, queries};
 use nexus_common::models::file::FileDetails;
-use nexus_common::models::homeserver::Homeserver;
 use nexus_common::models::post::{PostCounts, PostDetails};
 use nexus_common::models::traits::Collection;
 use nexus_common::models::user::{
     set_user_homeserver, set_user_homeserver_stale, Epoch, UserCounts, UserDetails, UserIngestor,
 };
 use nexus_common::utils::test_utils::{default_ingestor_tests, random_pubky_id};
+use nexus_common::WatcherConfig;
 use nexus_watcher::errors::EventProcessorError;
 use nexus_watcher::events::retry::{
     IndexKey, InitialBackoff, RedisRetryStore, RetryEvent, RetryProcessor, RetryScheduler,
@@ -35,7 +35,9 @@ use nexus_watcher::events::retry::{
 use nexus_watcher::events::EventType;
 use nexus_watcher::events::{handlers, DefaultEventHandler, EventHandler};
 use nexus_watcher::homeserver::HsErrorKind;
-use nexus_watcher::service::{HsEventProcessor, RunOutcome, TEventProcessor};
+use nexus_watcher::service::{
+    KeyBasedEventProcessorRunner, RunOutcome, TEventProcessor, TEventProcessorRunner,
+};
 use pubky_social_specs::legacy_v0::traits::{HashId as _, TimestampId};
 use pubky_social_specs::legacy_v0::{
     blob_uri_builder, file_uri_builder as v0_file_uri_builder, follow_uri_builder,
@@ -2926,33 +2928,30 @@ const MISSING_DEP_MS: i64 = 60_000;
 /// Attempts a missing dependency gets before it is dead-lettered.
 const MAX_DEPENDENCY_RETRIES: u32 = 50;
 
-/// The primary-homeserver runner: polls `client` once, handles the batch through `handler`
-/// and queues what fails on `store`.
+/// A processor the key-based runner builds for a fresh homeserver: reads its users' streams
+/// from `client`, handles their events through `handler` and queues what fails on `store`.
 async fn primary_runner(
     client: Arc<MockHomeserverClient>,
     handler: Arc<dyn EventHandler>,
     store: Arc<dyn RetryStore>,
-) -> Result<Arc<HsEventProcessor>> {
-    let homeserver = Homeserver {
-        id: random_pubky_id(),
-        cursor: 0,
-    };
-    homeserver.put_to_index().await?;
-    Ok(Arc::new(HsEventProcessor {
-        homeserver,
-        limit: 100,
-        event_handler: handler,
+) -> Result<Arc<dyn TEventProcessor>> {
+    let runner = KeyBasedEventProcessorRunner::new(
+        &WatcherConfig::default(),
         client,
-        shutdown_rx: watch::channel(false).1,
-        retry_scheduler: Arc::new(RetryScheduler::new(
+        handler,
+        Arc::new(RetryScheduler::new(
             store,
             InitialBackoff {
                 missing_dep_ms: MISSING_DEP_MS,
                 transient_ms: TRANSIENT_MS,
             },
         )),
-        hs_mapping_cache: Default::default(),
-    }))
+        watch::channel(false).1,
+    );
+    runner
+        .build(random_pubky_id().as_ref())
+        .await
+        .map_err(|e| anyhow::anyhow!(e))
 }
 
 /// Closes `event_lines` into a batch the runner accepts: a cursor line past the stored 0.

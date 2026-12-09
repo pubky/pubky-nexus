@@ -76,9 +76,6 @@ pub struct KeyBasedEventProcessorRunner {
     pub client: Arc<dyn HomeserverClient>,
     pub shutdown_rx: Receiver<bool>,
 
-    /// Primary homeserver ID, excluded from the external targets list
-    pub primary_homeserver: PubkyId,
-
     /// HS PKs that must never be indexed. Excluded from `pre_run` and re-checked
     /// by each [`KeyBasedEventProcessor`] this runner builds.
     pub hs_blacklist: HsBlacklist,
@@ -113,7 +110,6 @@ impl KeyBasedEventProcessorRunner {
             event_handler,
             client,
             shutdown_rx,
-            primary_homeserver: config.homeserver.clone(),
             hs_blacklist: HsBlacklist::from_config(&config.stack),
             backoff: HomeserverBackoff::from_config(config),
             user_not_found_backoff: Arc::new(UserNotFoundBackoff::default()),
@@ -129,8 +125,6 @@ impl KeyBasedEventProcessorRunner {
 
         let result_hs_ids: Vec<String> = active_hs_ids
             .into_iter()
-            // Exclude the primary HS, as it is processed separately
-            .filter(|hs_id| hs_id != self.primary_homeserver.as_ref())
             // Exclude any blacklisted HS
             .filter(|hs_id| !self.hs_blacklist.is_blacklisted(hs_id))
             .collect();

@@ -19,7 +19,7 @@ use nexus_common::models::tag::TagDetails;
 use nexus_common::models::user::{Epoch, UserIngestor, UserView};
 use nexus_common::types::Pagination;
 use nexus_common::utils::test_utils::default_ingestor_tests;
-use nexus_common::{StackConfig, StackManager, DEFAULT_MAX_FILE_SIZE};
+use nexus_common::{StackConfig, StackManager, WatcherConfig, DEFAULT_MAX_FILE_SIZE};
 use nexus_watcher::events::retry::{
     InMemoryRetryStore, IndexKey, InitialBackoff, RetryEvent, RetryProcessor, RetryScheduler,
     RetryStore,
@@ -28,7 +28,9 @@ use nexus_watcher::events::{DefaultEventHandler, EventHandler, Moderation};
 use nexus_watcher::homeserver::{HomeserverClient, PubkyHomeserverClient};
 use nexus_watcher::service::indexer::{KeyBasedEventProcessor, TEventProcessor};
 use nexus_watcher::service::runner::{UserNotFoundBackoff, UserResumePoints};
-use nexus_watcher::service::{HsEventProcessorRunner, TEventProcessorRunner, KEY_BASED_RUN_BUDGET};
+use nexus_watcher::service::{
+    KeyBasedEventProcessorRunner, TEventProcessorRunner, KEY_BASED_RUN_BUDGET,
+};
 use nexus_watcher::EventProcessorError;
 use pubky::{ClientId, Keypair, PubkySession};
 use pubky_social_specs::legacy_v0::traits::{HasIdPath, HasPath, HashId, TimestampId};
@@ -51,11 +53,11 @@ use crate::migrator::{self, Report};
 pub struct SpecMigrationTest {
     /// Keeps the homeservers running.
     testnet: Testnet,
-    /// Bulk-indexed by nexus.
+    /// Read per user, through the key-based runner.
     pub primary: PubkyId,
     /// Read per user.
     pub external: PubkyId,
-    bulk: HsEventProcessorRunner,
+    primary_runner: KeyBasedEventProcessorRunner,
     client: Arc<dyn HomeserverClient>,
     handler: Arc<dyn EventHandler>,
     ingestor: Arc<UserIngestor>,
@@ -113,20 +115,19 @@ impl SpecMigrationTest {
             },
         ));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let bulk = HsEventProcessorRunner {
-            limit: 1000,
-            event_handler: handler.clone(),
-            client: client.clone(),
-            shutdown_rx: shutdown_rx.clone(),
-            primary_homeserver: primary.clone(),
-            retry_scheduler: retry.clone(),
-        };
+        let primary_runner = KeyBasedEventProcessorRunner::new(
+            &WatcherConfig::default(),
+            client.clone(),
+            handler.clone(),
+            retry.clone(),
+            shutdown_rx.clone(),
+        );
 
         Ok(Self {
             testnet,
             primary,
             external,
-            bulk,
+            primary_runner,
             client,
             handler,
             ingestor,
@@ -141,10 +142,10 @@ impl SpecMigrationTest {
 
     // ----- nexus, one step at a time -----
 
-    /// One poll of the primary's stream, then one per-user read of the external homeserver:
-    /// everything written so far, read once.
+    /// One per-user read of the primary through the key-based runner, then one of the
+    /// external homeserver: everything written so far, read once.
     pub async fn index(&self) -> Result<()> {
-        self.bulk
+        self.primary_runner
             .build(self.primary.as_ref())
             .await
             .map_err(|e| anyhow!("{e}"))?
