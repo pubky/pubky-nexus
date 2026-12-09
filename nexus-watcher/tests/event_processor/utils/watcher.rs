@@ -173,7 +173,8 @@ impl WatcherTest {
             .admin_server()
             .map(|admin| admin.listen_socket())
             .ok_or_else(|| anyhow!("the test homeserver runs no admin server"))?;
-        Homeserver::persist_if_unknown(homeserver_id.clone())
+        Homeserver::new(homeserver_id.clone())
+            .put_to_graph()
             .await
             .unwrap();
 

@@ -59,8 +59,7 @@ impl UserHsCursor {
     }
 
     /// Advances a user's event cursor for `hs_id`, rejecting a value that would
-    /// move it backward. Mirrors `Homeserver::put_to_index` so both cursor types
-    /// share one monotonicity rule.
+    /// move it backward.
     ///
     /// Read-then-write is not atomic but is race-free in practice: the external-HS
     /// event processor is its only caller, and it writes a given `(user_id, hs_id)`

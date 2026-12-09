@@ -80,7 +80,8 @@ impl SpecMigrationTest {
         testnet.create_http_relay().await?;
         let primary = PubkyId::from(testnet.create_random_homeserver().await?.public_key());
         let external = PubkyId::from(testnet.create_random_homeserver().await?.public_key());
-        Homeserver::persist_if_unknown(primary.clone())
+        Homeserver::new(primary.clone())
+            .put_to_graph()
             .await
             .map_err(|e| anyhow!("persisting the primary: {e}"))?;
 
