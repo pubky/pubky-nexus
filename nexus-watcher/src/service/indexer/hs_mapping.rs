@@ -50,8 +50,8 @@ impl HsMapping {
     /// to is still handled: unless the stored mapping points to another homeserver. That user
     /// is read there, and what they hold arrives through that homeserver's stream. A stale
     /// mapping still points here and a record naming it again resumes the read past the
-    /// event, so it is retried. A user with no stored mapping is bound to no other
-    /// homeserver, so their retry is handled too.
+    /// event, and a user with no stored mapping is bound to no other homeserver, so both
+    /// are retried.
     ///
     /// Known limit: a dropped DEL of something the user did not take along is lost, and the
     /// item stays indexed, like anything else left on the homeserver they moved from.
