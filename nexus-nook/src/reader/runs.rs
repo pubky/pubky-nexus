@@ -34,16 +34,26 @@ pub fn group_of(path: &str) -> Option<&'static str> {
     }
 }
 
-/// When the file at `path` was written (µs since the epoch), for a post: its edit id, a timestamp id, else its id.
-/// `/pub/social/v1/posts/{id}/{editId}[-{slug}].json`. `None` for any other path, which a window read cannot date.
-pub fn written_at_micros(path: &str) -> Option<i64> {
-    let rest = path.strip_prefix(POSTS_PREFIX)?;
-    let (id, file) = rest.split_once('/').unwrap_or((rest, ""));
-    let edit = file.strip_suffix(".json").unwrap_or(file);
-    let edit = edit.split_once('-').map_or(edit, |(edit, _)| edit);
-    validate_timestamp_id_format(edit)
-        .or_else(|_| validate_timestamp_id_format(id))
-        .ok()
+/// The post id of a post version path, `/pub/social/v1/posts/{id}/{file}.json` with `id` a timestamp id, as pubky-app
+/// tells the paths that render before they show.
+fn post_id_of(path: &str) -> Option<&str> {
+    let (id, file) = path.strip_prefix(POSTS_PREFIX)?.split_once('/')?;
+    (!file.contains('/') && file.ends_with(".json") && validate_timestamp_id_format(id).is_ok())
+        .then_some(id)
+}
+
+/// Whether the path is a post version: what pubky-app fetches before showing it, and counts against a window's cap.
+pub fn is_post_version(path: &str) -> bool {
+    post_id_of(path).is_some()
+}
+
+/// When a write at `path` claims it happened (µs since the epoch), as pubky-app dates the homeserver's log: the edit id
+/// of a post version `/pub/social/v1/posts/{id}/{editId}.json`, an edit of an old post being written now. `None` for
+/// any other path.
+pub fn dated_micros(path: &str) -> Option<i64> {
+    post_id_of(path)?;
+    let file = &path[path.rfind('/')? + 1..];
+    validate_timestamp_id_format(file.strip_suffix(".json")?).ok()
 }
 
 /// The entry an event leaves for its path: a record with the content hash as the stream gives it (base64 of the
@@ -132,17 +142,23 @@ mod tests {
     }
 
     #[test]
-    fn dates_a_post_by_its_edit_id_then_its_id() {
-        // 0034NFGJ5MTX0 is a canonical timestamp id.
-        let micros = validate_timestamp_id_format("0034NFGJ5MTX0").unwrap();
+    fn dates_a_post_version_by_its_edit_id_only() {
+        // 0034NFGJ5MTX0 and 0034NFGJ5MTX2 are canonical timestamp ids.
+        let edit = validate_timestamp_id_format("0034NFGJ5MTX2").unwrap();
         let path = |file: &str| format!("/pub/social/v1/posts/0034NFGJ5MTX0/{file}");
-        assert_eq!(written_at_micros(&path("0034NFGJ5MTX0.json")), Some(micros));
+        assert_eq!(dated_micros(&path("0034NFGJ5MTX2.json")), Some(edit));
+        assert!(is_post_version(&path("0034NFGJ5MTX2.json")));
+        // A slug or another name keeps it a version, undated, as pubky-app reads it.
+        assert_eq!(dated_micros(&path("0034NFGJ5MTX2-a-slug.json")), None);
+        assert!(is_post_version(&path("not-an-id.json")));
         assert_eq!(
-            written_at_micros(&path("0034NFGJ5MTX0-a-slug.json")),
-            Some(micros)
+            dated_micros("/pub/social/v1/posts/0034NFGJ5MTX0.json"),
+            None
         );
-        assert_eq!(written_at_micros(&path("not-an-id.json")), Some(micros));
-        assert_eq!(written_at_micros("/pub/social/v1/tags/XYZ.json"), None);
+        assert!(!is_post_version(
+            "/pub/social/v1/posts/not-an-id/0034NFGJ5MTX2.json"
+        ));
+        assert_eq!(dated_micros("/pub/social/v1/tags/XYZ.json"), None);
     }
 
     #[test]
