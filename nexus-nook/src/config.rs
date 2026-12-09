@@ -1,5 +1,6 @@
 //! The Nook's configuration, read from a TOML file (`nook.example.toml` shows every field).
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
@@ -15,14 +16,20 @@ pub struct Config {
     /// The name of the Nook's delta in every user's index folder, `d/<writer_id>`: 1 to 64 of
     /// `A-Z a-z 0-9 _ -`, the saved index format's rule for a writer.
     pub writer_id: String,
-    /// Where the Nook keeps its few local files (from N8, its users' grant credentials).
+    /// Where the Nook keeps its few local files: its key and its users' grant credentials.
     pub data_dir: PathBuf,
-    /// The homeserver checked at start. Until enrollment (N8) the Nook has no users, so this is
-    /// the one homeserver it talks to.
+    /// The homeserver checked at start, for the features the Nook relies on.
     pub homeserver: String,
+    /// Where the enrollment endpoint (`POST /enroll`) listens.
+    #[serde(default = "default_listen")]
+    pub listen: SocketAddr,
     /// Which network to join.
     #[serde(default)]
     pub net: NetConfig,
+}
+
+fn default_listen() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 7878))
 }
 
 /// Which Pubky network the Nook joins.
@@ -88,6 +95,7 @@ mod tests {
         assert_eq!(config.writer_id, "nook-local");
         assert!(config.net.testnet);
         assert_eq!(config.homeserver_key().unwrap().z32(), HS);
+        assert_eq!(config.listen, default_listen());
     }
 
     #[test]

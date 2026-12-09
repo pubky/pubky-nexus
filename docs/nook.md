@@ -34,8 +34,9 @@ this page gets fixed.
                       /priv/app.pubky/v1/index/6/gbb13a/   and an .inbox file
 ```
 
-1. **Enroll.** After sign-in, the app asks the Nook for an enrollment link. The user approves it in Pubky Ring (on a
-   testnet, a dev helper approves it). The Nook gets `rw` on the user's index folder and `r` on their inbox.
+1. **Enroll.** After sign-in, the app asks the Nook for an enrollment link (`POST /enroll`). The user approves it in
+   Pubky Ring (on a testnet, `nexus-nook approve` does). The Nook gets `rw` on the user's index folder, which holds the
+   indexer lock too; read access to their inbox is added with the inbox stage.
 2. **Read.** The Nook loads the user's index, works out their circle from its follow records, and reads those people's
    events. A person in two users' circles is read once.
 3. **Write.** The Nook writes its own delta and folds `hot` and the packs, in the version 6 format.
@@ -65,12 +66,12 @@ The Nook writes Chris's version 6 format, unchanged, specified in pubky-app's `d
 
 ## Where state lives
 
-| State                               | Where                                         | If lost                          |
-| ----------------------------------- | --------------------------------------------- | -------------------------------- |
-| Pointers, members, hops             | the user's index files on their homeserver    | nothing: it is the source        |
-| Where to resume reading each person | run heads and homeserver marks in those files | nothing: reloaded with them      |
-| Circles and the reverse map         | memory, rebuilt from the files                | rebuilt at start                 |
-| Grant credentials, inbox cursors    | one local file, encrypted with the Nook's key | users enroll again; pings reread |
+| State                               | Where                                          | If lost                          |
+| ----------------------------------- | ---------------------------------------------- | -------------------------------- |
+| Pointers, members, hops             | the user's index files on their homeserver     | nothing: it is the source        |
+| Where to resume reading each person | run heads and homeserver marks in those files  | nothing: reloaded with them      |
+| Circles and the reverse map         | memory, rebuilt from the files                 | rebuilt at start                 |
+| Grant credentials, inbox cursors    | a file per user, encrypted with the Nook's key | users enroll again; pings reread |
 
 ## What it takes from Nexus
 
