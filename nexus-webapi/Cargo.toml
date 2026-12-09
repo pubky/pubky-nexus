@@ -25,7 +25,6 @@ futures-util = "0.3.32"
 
 opentelemetry = { workspace = true }
 pubky-social-specs = { workspace = true }
-pubky-watcher = { path = "../pubky-watcher" }
 nexus-common = { path = "../nexus-common" }
 deadpool-redis = { workspace = true }
 pubky = { workspace = true }

@@ -3135,7 +3135,6 @@ dependencies = [
  "pubky",
  "pubky-social-specs",
  "pubky-testnet",
- "pubky-watcher",
  "serde",
  "serde_json",
  "serde_urlencoded",

@@ -1,4 +1,4 @@
-use std::{fmt::Debug, path::PathBuf};
+use std::{fmt::Debug, path::PathBuf, sync::Arc};
 
 use nexus_common::{db::build_pubky_client, types::DynError, utils::create_shutdown_rx};
 use nexus_watcher::NexusWatcherBuilder;
@@ -42,7 +42,7 @@ impl DaemonLauncher {
         let nexus_watcher_builder = NexusWatcherBuilder(config.watcher_config());
 
         let api_context = ApiContextBuilder::new(config.api_config(), config_dir)
-            .pubky_client(pubky_client.clone())
+            .homeserver_resolver(Arc::new(pubky_client.clone()))
             .try_build()?;
         let nexus_webapi_builder = NexusApiBuilder::new(api_context);
 
