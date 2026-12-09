@@ -24,6 +24,11 @@ impl HsBlacklist {
 
 /// A homeserver, known by its public key. It lives in the graph only, as the
 /// target of `HOSTED_BY` bindings.
+///
+/// Redis may still hold a `Homeserver:<pk>` RedisJSON key, `{"id": <pk>, "cursor": <cursor>}`,
+/// with the cursor a number or a digit string: the position of the retired `/events/` batch
+/// feed. No code reads or writes it, and it is not rebuildable. Keep it for the switch-over
+/// migration, which reads it to seed the per-user cursors of that homeserver's users.
 #[derive(Debug)]
 pub struct Homeserver {
     pub id: PubkyId,

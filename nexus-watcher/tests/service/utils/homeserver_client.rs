@@ -47,11 +47,14 @@ pub struct MockHomeserverClient {
 }
 
 impl MockHomeserverClient {
-    /// Serves nothing: the client no longer reads a homeserver's `/events/` feed, so these
-    /// lines reach no processor. Kept so the retry tests that script them still compile
-    /// until they are rewritten.
+    /// Lines of a homeserver's `/events/` feed, which the client no longer reads.
+    ///
+    /// # Panics
+    ///
+    /// Always: no processor would read these lines, so a test that scripts them would run
+    /// no event and could pass without testing anything. It fails here instead.
     pub fn with_lines(self, _lines: Vec<String>) -> Self {
-        self
+        panic!("MockHomeserverClient::with_lines: the `/events/` feed it scripted is gone");
     }
 
     pub fn with_events(mut self, events: Vec<Vec<HsStreamEvent>>) -> Self {

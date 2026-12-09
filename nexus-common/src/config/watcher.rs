@@ -88,7 +88,7 @@ impl Default for EventRetryConfig {
 /// Configuration settings for the Nexus Watcher service
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct WatcherConfig {
-    /// Maximum events per user per run for key-based (external) homeservers.
+    /// Maximum events per user per run, for every homeserver.
     /// Must not exceed [MAX_KEY_BASED_EVENTS_LIMIT].
     #[serde(
         default = "default_key_based_events_limit",
@@ -99,7 +99,8 @@ pub struct WatcherConfig {
     /// Maximum number of monitored homeservers
     pub monitored_homeservers_limit: usize,
 
-    /// Scheduling interval (ms) at which the key-based (external HS) monitoring task is triggered.
+    /// Scheduling interval (ms) at which the key-based indexing task, which reads every
+    /// homeserver, is triggered.
     #[serde(
         default = "default_external_hs_monitoring_interval_ms",
         deserialize_with = "deserialize_nonzero_interval_ms"

@@ -25,7 +25,7 @@ use crate::service::runner::{UserNotFoundBackoff, UserResumePoints};
 use crate::service::user_hs_resolver;
 use crate::service::KEY_BASED_SLOW_RUN_MARGIN;
 
-/// Counter for per-user stream events an External HS returned at or below the
+/// Counter for per-user stream events a homeserver returned at or below the
 /// ordering floor — a replay of already-indexed data, or a regression against an
 /// earlier event in the same batch. The whole batch is rejected before any handler
 /// runs. Labelled by `hs_id` only to avoid per-user metric cardinality.
@@ -36,8 +36,8 @@ static OUT_OF_ORDER_CURSOR_EXTERNAL_HS: LazyLock<Counter<u64>> = LazyLock::new(|
         .build()
 });
 
-/// Event processor for third-party (external) HSs, where the user-specific `/events-stream`
-/// endpoint is used
+/// Event processor for one homeserver: reads each bound user's events from the user-specific
+/// `/events-stream` endpoint
 pub struct KeyBasedEventProcessor {
     /// The HS endpoint this processor fetches events from
     pub homeserver_id: PubkyId,
@@ -321,7 +321,7 @@ impl KeyBasedEventProcessor {
 
             let cursor_id = stream_event.cursor;
 
-            // External homeservers must not index another user's URI.
+            // A homeserver must not index another user's URI.
             // Validate the raw resource before [Event::from_stream_event],
             // because a foreign user PK with an unsupported path would
             // return Ok(None) thus skipping but also advancing latest_cursor.

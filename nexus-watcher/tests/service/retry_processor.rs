@@ -2930,6 +2930,8 @@ const MAX_DEPENDENCY_RETRIES: u32 = 50;
 
 /// A processor the key-based runner builds for a fresh homeserver: reads its users' streams
 /// from `client`, handles their events through `handler` and queues what fails on `store`.
+/// No user is bound to that homeserver, so a run reads no stream. The name is left from the
+/// batch runner of the primary homeserver it replaced; there is no primary any more.
 async fn primary_runner(
     client: Arc<MockHomeserverClient>,
     handler: Arc<dyn EventHandler>,
@@ -2954,7 +2956,8 @@ async fn primary_runner(
         .map_err(|e| anyhow::anyhow!(e))
 }
 
-/// Closes `event_lines` into a batch the runner accepts: a cursor line past the stored 0.
+/// Closes `event_lines` with a `cursor: 1` line, the shape of an answer from the retired
+/// `/events/` feed. Only [`MockHomeserverClient::with_lines`] takes it, and that panics.
 fn batch(event_lines: impl IntoIterator<Item = String>) -> Vec<String> {
     event_lines
         .into_iter()

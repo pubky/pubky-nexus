@@ -30,6 +30,11 @@ impl MockEventProcessorRunner {
             shutdown_rx,
         }
     }
+
+    /// The persisted homeservers among this mock's processors, minus [`Self::primary_homeserver`].
+    ///
+    /// That exclusion copies the key-based runner from before it read the primary homeserver;
+    /// the real runner now lists every homeserver.
     pub async fn hs_by_priority(&self) -> Result<Vec<String>, DynError> {
         let persisted_hs_ids = Homeserver::get_all_active_from_graph().await?;
 
@@ -45,6 +50,7 @@ impl MockEventProcessorRunner {
         Ok(hs_ids)
     }
 
+    /// The homeserver this mock leaves out of its list: its first processor's.
     pub fn primary_homeserver(&self) -> String {
         // Use first mock homeserver ID if available, otherwise fallback to mock constant
         self.event_processors

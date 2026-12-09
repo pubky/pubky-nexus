@@ -525,18 +525,28 @@ mod tests {
         assert_eq!(config.stack.net.pubky_http_request_timeout_secs, 300);
     }
 
-    /// The legacy `hs_resolver_sleep` field name (renamed to `hs_resolver_interval_ms`
-    /// to clarify it is a scheduling interval, not a post-run sleep) must still parse
-    /// via its serde alias.
+    /// A config written for an older build still loads: the legacy `hs_resolver_sleep`
+    /// field name (renamed to `hs_resolver_interval_ms` to clarify it is a scheduling
+    /// interval, not a post-run sleep) parses via its serde alias, and the removed
+    /// batch-feed fields are ignored, even with a value they used to reject.
     #[test]
     fn test_legacy_hs_resolver_interval_alias_still_parses() {
-        let toml = DEFAULT_CONFIG_TOML.replace(
-            "hs_resolver_interval_ms = 10000",
-            "hs_resolver_sleep = 20000",
-        );
+        let toml = DEFAULT_CONFIG_TOML
+            .replace(
+                "hs_resolver_interval_ms = 10000",
+                "hs_resolver_sleep = 20000",
+            )
+            .replace(
+                "[watcher]\n",
+                "[watcher]\n\
+                 homeserver = \"8um71us3fyw6h8wbcxb5ar3rwusy1a6u49956ikzojg3gcwd1dty\"\n\
+                 events_limit = 5000\n\
+                 primary_hs_monitoring_interval_ms = 5000\n\
+                 watcher_sleep = 7000\n",
+            );
 
         let c = DaemonConfig::try_from_str(&toml)
-            .expect("legacy hs_resolver_sleep field name must still parse via its alias");
+            .expect("legacy hs_resolver_sleep and the removed batch-feed fields must still parse");
 
         assert_eq!(c.watcher.hs_resolver_interval_ms, 20_000);
     }
