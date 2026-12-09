@@ -42,6 +42,11 @@ fn post_id_of(path: &str) -> Option<&str> {
         .then_some(id)
 }
 
+/// Whether the path is a tag.
+pub fn is_tag(path: &str) -> bool {
+    path.starts_with(TAGS_PREFIX)
+}
+
 /// Whether the path is a post version: what pubky-app fetches before showing it, and counts against a window's cap.
 pub fn is_post_version(path: &str) -> bool {
     post_id_of(path).is_some()
