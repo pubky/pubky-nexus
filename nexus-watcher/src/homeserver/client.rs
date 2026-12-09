@@ -1,35 +1,22 @@
 use std::future::Future;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{FutureExt, Stream, StreamExt};
 use nexus_common::db::PubkyClientResult;
 use nexus_common::models::user::{pkdns_record_of, PkdnsHomeserverResolver, PkdnsRecord};
 use nexus_common::WatcherConfig;
-use opentelemetry::metrics::Counter;
-use opentelemetry::{global, KeyValue};
 use pubky::{EventCursor, Method, Pubky, PubkyResource, PublicKey};
 use pubky_social_specs::PubkyId;
-use tracing::{error, trace, warn};
+use tracing::{error, warn};
 use url::Url;
 
-use super::fetch::{
-    fetch_capped, read_stream_capped, MAX_ERROR_BODY, MAX_EVENTS_BODY, MAX_RESOURCE_SIZE,
-};
+use super::fetch::{fetch_capped, read_stream_capped, MAX_ERROR_BODY, MAX_RESOURCE_SIZE};
 use super::{HsError, HsErrorKind, HsOp};
 use crate::events::EventType;
-use crate::METER_NAME;
 
 /// Waits between the retries of a rate-limited `/events-stream` request.
 const USER_EVENTS_429_BACKOFF_SECS: [u64; 3] = [1, 2, 3];
-
-/// Counter for events permanently rejected for exceeding a fetch size limit.
-static REJECTED: LazyLock<Counter<u64>> = LazyLock::new(|| {
-    global::meter(METER_NAME)
-        .u64_counter("watcher.fetch.rejected")
-        .with_description("Event fetches rejected for exceeding a size limit")
-        .build()
-});
 
 /// One event from a homeserver's per-user `/events-stream`: all the key-based
 /// processor needs from it.
@@ -79,15 +66,6 @@ impl From<pubky::Event> for HsStreamEvent {
 /// processor, which checks users without a `HOSTED_BY` edge.
 #[async_trait::async_trait]
 pub trait HomeserverClient: PkdnsHomeserverResolver + Send + Sync + 'static {
-    /// Primary-style `GET /events/?cursor=&limit=`. Returns the raw lines, the
-    /// cursor line included; an empty body has none.
-    async fn poll_events(
-        &self,
-        hs: &PubkyId,
-        cursor: u64,
-        limit: u16,
-    ) -> Result<Vec<String>, HsError>;
-
     /// Per-user `GET /events-stream?user=<pk>:<cursor>&limit=&path=/pub/`, not live.
     /// At most `limit` events are returned. A rate-limited request is retried.
     async fn user_events(
@@ -146,18 +124,6 @@ impl PubkyHomeserverClient {
         resource: &PubkyResource,
     ) -> Result<reqwest::RequestBuilder, HsErrorKind> {
         let url = storage_url(hs, resource)?;
-        self.request(url).await
-    }
-
-    /// The primary-style `/events/` poll of `hs`, not sent yet. As for content, the SDK picks
-    /// the transport.
-    async fn events_request(
-        &self,
-        hs: &PubkyId,
-        cursor: u64,
-        limit: u16,
-    ) -> Result<reqwest::RequestBuilder, HsErrorKind> {
-        let url = events_url(hs, cursor, limit)?;
         self.request(url).await
     }
 
@@ -256,16 +222,6 @@ impl PkdnsHomeserverResolver for PubkyHomeserverClient {
 
 #[async_trait::async_trait]
 impl HomeserverClient for PubkyHomeserverClient {
-    async fn poll_events(
-        &self,
-        hs: &PubkyId,
-        cursor: u64,
-        limit: u16,
-    ) -> Result<Vec<String>, HsError> {
-        let poll = async { send(self.events_request(hs, cursor, limit).await?).await };
-        poll_events_with(hs, poll).await
-    }
-
     async fn user_events(
         &self,
         hs: &PubkyId,
@@ -300,17 +256,6 @@ async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, HsE
         .send()
         .await
         .map_err(|e| HsErrorKind::from_reqwest(&e))
-}
-
-/// Reads the lines of the `/events/` poll `poll` makes, labelling a failure as `hs`'s poll.
-async fn poll_events_with(
-    hs: &PubkyId,
-    poll: impl Future<Output = Result<reqwest::Response, HsErrorKind>>,
-) -> Result<Vec<String>, HsError> {
-    let lines = async { event_lines_from_response(poll.await?).await };
-    lines
-        .await
-        .map_err(|kind| HsError::new(hs, HsOp::PollEvents, kind))
 }
 
 /// Fetches a user's events with `fetch`, retrying while rate limited, and labels a failure
@@ -392,14 +337,6 @@ where
     }
 }
 
-/// The primary-style `/events/` URL of `hs`, from `cursor` on, for at most `limit` events.
-fn events_url(hs: &PubkyId, cursor: u64, limit: u16) -> Result<Url, HsErrorKind> {
-    Url::parse(&format!(
-        "https://{hs}/events/?cursor={cursor}&limit={limit}"
-    ))
-    .map_err(HsErrorKind::malformed)
-}
-
 /// The storage URL of `resource`, `https://<host>/storage/<owner>/<path>`. The host is `hs`
 /// when given, so the request goes to that homeserver whatever the owner's record names and
 /// its connection is pooled under the homeserver's key; else the owner's `_pubky` name, which
@@ -425,41 +362,8 @@ async fn successful(response: reqwest::Response) -> Result<reqwest::Response, Hs
     Err(HsErrorKind::from_status(status, &body))
 }
 
-/// Turns a `/events/` response into the lines it carries.
-///
-/// The status is checked before the body is read: an error page has lines and
-/// no `cursor:` line, so parsed as events it would be rejected as a stalled
-/// cursor. A non-2xx instead fails the poll with the status and a capped body.
-async fn event_lines_from_response(
-    response: reqwest::Response,
-) -> Result<Vec<String>, HsErrorKind> {
-    let response = successful(response).await?;
-
-    let (buf, exceeded) = read_stream_capped(response.bytes_stream(), MAX_EVENTS_BODY)
-        .await
-        .map_err(|e| HsErrorKind::from_reqwest(&e))?;
-    if exceeded {
-        REJECTED.add(1, &[KeyValue::new("reason", "size_exceeded")]);
-
-        return Err(HsErrorKind::TooLarge {
-            got: buf.len() as u64,
-            max: MAX_EVENTS_BODY as u64,
-        });
-    }
-
-    let lines: Vec<String> = String::from_utf8_lossy(&buf)
-        .trim()
-        .lines()
-        .map(String::from)
-        .collect();
-    trace!(?lines, "Homeserver response lines");
-
-    Ok(lines)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::error::transport_error;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::time::Instant;
@@ -476,16 +380,6 @@ mod tests {
             .body(body.into())
             .expect("valid response");
         reqwest::Response::from(response)
-    }
-
-    // --- events_url ---
-
-    #[test]
-    fn events_url_carries_the_cursor_and_limit() {
-        assert_eq!(
-            events_url(&hs_id(), 42, 17).unwrap().as_str(),
-            format!("https://{HS_ID}/events/?cursor=42&limit=17")
-        );
     }
 
     // --- storage_url ---
@@ -612,30 +506,6 @@ mod tests {
         assert_eq!(owners, [owner.z32().as_str()]);
     }
 
-    // --- events_request ---
-
-    /// The poll of a homeserver whose direct endpoint refuses connections goes to its ICANN
-    /// domain too, with the cursor and limit it was asked with.
-    #[tokio::test]
-    async fn events_of_a_homeserver_unreachable_directly_are_polled_over_its_icann_domain() {
-        let homeserver = pubky::Keypair::random();
-        let hs = PubkyId::from(homeserver.public_key());
-        let icann_port = refusing_port();
-        let client = client_knowing(&homeserver, refusing_port(), ("localhost", icann_port));
-
-        let request = client
-            .events_request(&hs, 42, 17)
-            .await
-            .expect("a request")
-            .build()
-            .expect("a built request");
-
-        assert_eq!(request.url().host_str(), Some("localhost"));
-        assert_eq!(request.url().port(), Some(icann_port));
-        assert_eq!(request.url().path(), "/events/");
-        assert_eq!(request.url().query(), Some("cursor=42&limit=17"));
-    }
-
     // --- successful ---
 
     /// A 2xx response is handed on with its body unread.
@@ -646,59 +516,12 @@ mod tests {
         assert_eq!(handed_on.text().await.unwrap(), "body");
     }
 
-    // --- poll_events_with ---
-
-    /// The incident shape: a proxy error page. Before the status check this
-    /// read as "events with no cursor line" and was counted as a stalled cursor.
-    #[tokio::test]
-    async fn error_page_fails_the_poll_with_status_and_body() {
-        let html = "<html>\n<head><title>502 Bad Gateway</title></head>\n<body>bad gateway</body>\n</html>";
-
-        let error = poll_events_with(&hs_id(), async { Ok(response(502, html)) })
-            .await
-            .unwrap_err();
-
-        assert_eq!(error.hs, HS_ID);
-        assert_eq!(error.op, HsOp::PollEvents);
-        assert!(
-            matches!(error.kind, HsErrorKind::ServerError(502, _)),
-            "{error:?}"
-        );
-        let message = error.to_string();
-        assert!(message.contains(HS_ID), "names the HS: {message}");
-        assert!(
-            message.contains("HTTP 502"),
-            "carries the status: {message}"
-        );
-        assert!(
-            message.contains("502 Bad Gateway"),
-            "carries the body: {message}"
-        );
-    }
-
-    /// A poll that gets no response is labelled as the homeserver's poll too, as a
-    /// transport failure.
-    #[tokio::test]
-    async fn unanswered_poll_is_a_transport_failure_of_the_homeserver() {
-        let unanswered = async { Err(HsErrorKind::from_reqwest(&transport_error().await)) };
-
-        let error = poll_events_with(&hs_id(), unanswered).await.unwrap_err();
-
-        assert_eq!(error.hs, HS_ID);
-        assert_eq!(error.op, HsOp::PollEvents);
-        assert!(matches!(error.kind, HsErrorKind::Transport(_)), "{error:?}");
-    }
-
-    // --- event_lines_from_response ---
-
     /// Each status lands on its own kind, so a 429 is recognisable to callers
     /// that back off on rate limiting.
     #[tokio::test]
     async fn non_2xx_statuses_are_classified() {
         for status in [404u16, 429, 503, 400] {
-            let kind = event_lines_from_response(response(status, "nope"))
-                .await
-                .unwrap_err();
+            let kind = successful(response(status, "nope")).await.unwrap_err();
 
             let classified_right = matches!(
                 (status, &kind),
@@ -712,14 +535,12 @@ mod tests {
     }
 
     /// An oversized error body is truncated into the message, not rejected as
-    /// a size violation: the size cap exists for event batches.
+    /// a size violation: the size caps are for the bodies of 2xx responses.
     #[tokio::test]
     async fn error_body_is_capped() {
         let body = "x".repeat(MAX_ERROR_BODY * 4);
 
-        let kind = event_lines_from_response(response(500, body))
-            .await
-            .unwrap_err();
+        let kind = successful(response(500, body)).await.unwrap_err();
 
         let message = kind.to_string();
         assert!(matches!(kind, HsErrorKind::ServerError(500, _)), "{kind:?}");
@@ -734,50 +555,9 @@ mod tests {
             std::io::Error::other("connection reset"),
         )]));
 
-        let kind = event_lines_from_response(response(502, body))
-            .await
-            .unwrap_err();
+        let kind = successful(response(502, body)).await.unwrap_err();
 
         assert!(matches!(kind, HsErrorKind::ServerError(502, _)), "{kind:?}");
-    }
-
-    /// The happy path is unchanged: a 2xx body is split into lines as before.
-    #[tokio::test]
-    async fn success_body_is_split_into_lines() {
-        let body = "PUT pubky://a/pub/x\nDEL pubky://b/pub/y\ncursor: 42\n";
-
-        let lines = event_lines_from_response(response(200, body))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            lines,
-            vec![
-                "PUT pubky://a/pub/x".to_string(),
-                "DEL pubky://b/pub/y".to_string(),
-                "cursor: 42".to_string(),
-            ]
-        );
-    }
-
-    /// An idle poll answers 2xx with nothing in it.
-    #[tokio::test]
-    async fn empty_success_body_is_no_events() {
-        let lines = event_lines_from_response(response(200, "")).await.unwrap();
-
-        assert!(lines.is_empty());
-    }
-
-    /// A 2xx body over the events cap is still a size violation.
-    #[tokio::test]
-    async fn oversized_success_body_is_rejected() {
-        let body = "x".repeat(MAX_EVENTS_BODY + 1);
-
-        let kind = event_lines_from_response(response(200, body))
-            .await
-            .unwrap_err();
-
-        assert!(matches!(kind, HsErrorKind::TooLarge { .. }), "{kind:?}");
     }
 
     // --- read_user_events ---

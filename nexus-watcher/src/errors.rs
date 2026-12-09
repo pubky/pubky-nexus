@@ -401,7 +401,7 @@ mod tests {
         for (op, kind) in [
             (HsOp::GetResource, HsErrorKind::ServerError(500, "".into())),
             (HsOp::GetBlob, HsErrorKind::transport("connection refused")),
-            (HsOp::PollEvents, HsErrorKind::RateLimited("".into())),
+            (HsOp::GetResource, HsErrorKind::RateLimited("".into())),
             (HsOp::UserEvents, HsErrorKind::NotFound("".into())),
             (
                 HsOp::UserEvents,
@@ -418,7 +418,7 @@ mod tests {
             matches!(&server_error, EventProcessorError::PubkyClientError(e) if matches!(e.as_ref(), PubkyClientError::ServerError5xx { .. })),
             "{server_error:?}"
         );
-        let rate_limited = hs_error(HsOp::PollEvents, HsErrorKind::RateLimited("".into()));
+        let rate_limited = hs_error(HsOp::GetResource, HsErrorKind::RateLimited("".into()));
         assert!(
             matches!(&rate_limited, EventProcessorError::PubkyClientError(e) if matches!(e.as_ref(), PubkyClientError::TooManyRequests429 { .. })),
             "{rate_limited:?}"
@@ -492,7 +492,7 @@ mod tests {
     #[test]
     fn message_names_the_homeserver_and_the_status() {
         let err = hs_error(
-            HsOp::PollEvents,
+            HsOp::GetResource,
             HsErrorKind::ServerError(502, "bad gateway".into()),
         );
 

@@ -14,9 +14,6 @@ type UserEventsResult = Result<Vec<HsStreamEvent>, HsErrorKind>;
 /// [`HomeserverClient`] that serves scripted answers, without a network.
 #[derive(Default)]
 pub struct MockHomeserverClient {
-    /// Lines the first `poll_events` returns. Later polls return none.
-    lines: Mutex<Vec<String>>,
-
     /// User event batches returned in fetch order.
     /// Useful when user ordering is not important and tests only care about processor flow.
     events: Mutex<VecDeque<UserEventsResult>>,
@@ -50,8 +47,10 @@ pub struct MockHomeserverClient {
 }
 
 impl MockHomeserverClient {
-    pub fn with_lines(mut self, lines: Vec<String>) -> Self {
-        *self.lines.get_mut() = lines;
+    /// Serves nothing: the client no longer reads a homeserver's `/events/` feed, so these
+    /// lines reach no processor. Kept so the retry tests that script them still compile
+    /// until they are rewritten.
+    pub fn with_lines(self, _lines: Vec<String>) -> Self {
         self
     }
 
@@ -139,15 +138,6 @@ impl PkdnsHomeserverResolver for MockHomeserverClient {
 
 #[async_trait::async_trait]
 impl HomeserverClient for MockHomeserverClient {
-    async fn poll_events(
-        &self,
-        _hs: &PubkyId,
-        _cursor: u64,
-        _limit: u16,
-    ) -> Result<Vec<String>, HsError> {
-        Ok(std::mem::take(&mut *self.lines.lock().await))
-    }
-
     async fn user_events(
         &self,
         hs: &PubkyId,

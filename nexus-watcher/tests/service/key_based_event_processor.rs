@@ -1076,15 +1076,6 @@ impl PkdnsHomeserverResolver for MappingChangesDuringFetch {
 
 #[async_trait::async_trait]
 impl HomeserverClient for MappingChangesDuringFetch {
-    async fn poll_events(
-        &self,
-        hs: &PubkyId,
-        cursor: u64,
-        limit: u16,
-    ) -> Result<Vec<String>, HsError> {
-        self.inner.poll_events(hs, cursor, limit).await
-    }
-
     async fn user_events(
         &self,
         hs: &PubkyId,
