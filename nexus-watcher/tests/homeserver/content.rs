@@ -39,8 +39,10 @@ async fn test_content_comes_from_the_homeserver_asked_not_the_one_the_record_nam
     let blob_from_other = client.get_blob(Some(&other_hs), &resource).await;
 
     // The key now names the other homeserver, so the usual cleanup helper would delete the
-    // profile there, where it never was. Undo `create_user` through the DEL handler instead.
+    // profile there, where it never was. Undo `create_user` as the admin and through the DEL
+    // handler instead.
     unrank_user(&user_id).await?;
+    test.del_as_admin(&user_id, &PROFILE_PATH.parse()?).await?;
     retrieve_and_handle_event_line(
         &format!("DEL pubky://{user_id}{PROFILE_PATH}"),
         &test.homeserver_id,
