@@ -6,21 +6,37 @@
 //!
 //! So far the Nook starts, joins the network and checks the homeserver it is given, reads and writes the index format
 //! ([`index`]), loads users' indexes into memory with their circles ([`store`]), reads their circles' events
-//! ([`reader`]), and saves each index into the user's folder as deltas and folds ([`writer`]). Running the reader and
-//! the writer on a schedule comes in the next stage.
+//! ([`reader`]), saves each index into the user's folder as deltas and folds ([`writer`]), and runs both for every
+//! user it indexes, holding their indexer lock ([`schedule`]). Users join with their grants in a later stage; until
+//! then [`Indexing::add_user`] takes a user's session.
 
 pub mod config;
 pub mod homeserver;
 pub mod index;
 pub mod reader;
+pub mod schedule;
 pub mod store;
 pub mod writer;
 
 pub use config::Config;
 
+use std::sync::Arc;
+
 use anyhow::Context;
+use nexus_hs_reader::homeserver::PubkyHomeserverClient;
 use pubky::{Pubky, PubkyHttpClient};
+use tokio::sync::watch;
 use tracing::{info, warn};
+
+use reader::{NookReader, ReaderOptions};
+use schedule::{ScheduleOptions, Scheduler};
+use store::{IndexWrites, LoadReport, UserIndex};
+use writer::{Writer, WriterError, WriterOptions};
+
+/// How far a user's circle reaches: the people they follow, and the people those follow.
+pub const HOPS: u64 = 2;
+/// Largest file the reader fetches.
+const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 use homeserver::Features;
 
@@ -75,11 +91,85 @@ impl Nook {
     pub async fn run(&self) -> anyhow::Result<()> {
         info!(writer_id = %self.config.writer_id, "Nook starting");
         self.check_homeserver().await?;
+        let (reader_options, schedule_options) = Indexing::options();
+        let indexing = Arc::new(Indexing::new(
+            &self.pubky,
+            &self.config.writer_id,
+            reader_options,
+            schedule_options,
+        ));
+        let (stop, shutdown) = watch::channel(false);
+        let running = tokio::spawn({
+            let indexing = indexing.clone();
+            async move { indexing.run(shutdown).await }
+        });
         info!("Nook ready; nothing to index until users enroll");
         tokio::signal::ctrl_c()
             .await
             .context("waiting for Ctrl-C")?;
         info!("Nook stopping");
+        let _ = stop.send(true);
+        running.await.context("the indexing task")?;
         Ok(())
+    }
+}
+
+/// The reader and the scheduler, run for every user the Nook indexes.
+pub struct Indexing {
+    pub reader: Arc<NookReader>,
+    pub scheduler: Arc<Scheduler<NookReader>>,
+}
+
+impl Indexing {
+    /// The Nook's timing: a round every 5 s, and a change near a user written 3 s after it is read, so it reaches
+    /// their folder within about 10 s of being written.
+    pub fn options() -> (ReaderOptions, ScheduleOptions) {
+        (
+            ReaderOptions {
+                interval: std::time::Duration::from_secs(5),
+                ..ReaderOptions::default()
+            },
+            ScheduleOptions {
+                soon: std::time::Duration::from_secs(3),
+                ..ScheduleOptions::default()
+            },
+        )
+    }
+
+    pub fn new(
+        pubky: &Pubky,
+        writer_id: &str,
+        reader_options: ReaderOptions,
+        schedule_options: ScheduleOptions,
+    ) -> Self {
+        let client = Arc::new(PubkyHomeserverClient::new(
+            Arc::new(pubky.clone()),
+            MAX_FILE_BYTES,
+        ));
+        let reader = Arc::new(NookReader::new(client, reader_options, HOPS));
+        let writer = Arc::new(Writer::new(writer_id, WriterOptions::default()));
+        let scheduler = Arc::new(Scheduler::new(writer, reader.clone(), schedule_options));
+        Self { reader, scheduler }
+    }
+
+    /// Starts indexing `seed`, whose folder `files` reads and writes: their saved index is loaded, the reader reads
+    /// their circle from where it ends, and the scheduler writes it back.
+    pub async fn add_user(
+        &self,
+        seed: &str,
+        files: Arc<dyn IndexWrites>,
+    ) -> Result<LoadReport, WriterError> {
+        let (index, report) = UserIndex::load(files.as_ref(), seed).await;
+        self.reader.add_user(index).await;
+        self.scheduler.add_user(seed, files).await?;
+        Ok(report)
+    }
+
+    /// Reads and writes until `shutdown` turns true.
+    pub async fn run(&self, shutdown: watch::Receiver<bool>) {
+        tokio::join!(
+            self.reader.run(shutdown.clone()),
+            self.scheduler.run(shutdown)
+        );
     }
 }

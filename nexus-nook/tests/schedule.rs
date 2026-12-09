@@ -1,0 +1,288 @@
+//! N7: the scheduler writes a user's folder soon after a change near them, later after one further out, never for an
+//! idle user, and holds their indexer lock. In memory, on tokio's paused clock.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use nexus_nook::index::layout::{delta_path, folder_of, full_path, hot_path, SOCIAL_GROUPS};
+use nexus_nook::index::merge::compact_runs;
+use nexus_nook::index::{decode, Cursor, Entry, HomeserverRow, IndexFile, Part, Run};
+use nexus_nook::schedule::{Changes, LockState, ScheduleOptions, Scheduler, Urgency, INDEXER_LOCK};
+use nexus_nook::store::{IndexFiles, IndexWrites, MemoryFiles, ScopeKey, FOLLOWS_PREFIX};
+use nexus_nook::writer::{IndexSource, Snapshot, TakenIn, Writer, WriterOptions};
+use tokio::sync::watch;
+use tokio::time::sleep;
+
+const SEED: &str = "seed";
+const HS: &str = "hs";
+
+fn folder() -> String {
+    full_path(&folder_of(&SOCIAL_GROUPS))
+}
+
+fn posts(author: &str, tail: u64, head: u64, cursors: &[u64]) -> Run {
+    Run {
+        author: author.into(),
+        homeserver: HS.into(),
+        group: "activity".into(),
+        tail: Cursor(tail),
+        head: Cursor(head),
+        entries: cursors
+            .iter()
+            .map(|cursor| Entry::Record {
+                path: format!("/pub/social/v1/posts/{author}{cursor:08}.json"),
+                cursor: Cursor(*cursor),
+                hash: None,
+            })
+            .collect(),
+    }
+}
+
+fn follows(author: &str, head: u64, followees: &[&str]) -> Run {
+    Run {
+        author: author.into(),
+        homeserver: HS.into(),
+        group: "graph".into(),
+        tail: Cursor(0),
+        head: Cursor(head),
+        entries: followees
+            .iter()
+            .enumerate()
+            .map(|(i, followee)| Entry::Record {
+                path: format!("{FOLLOWS_PREFIX}{followee}.json"),
+                cursor: Cursor(i as u64 + 1),
+                hash: None,
+            })
+            .collect(),
+    }
+}
+
+/// A user's index in memory, with the changes the reader would note.
+struct Source {
+    snap: Mutex<Snapshot>,
+    changes: Mutex<HashMap<String, Urgency>>,
+    fails: AtomicBool,
+}
+
+impl Source {
+    fn new() -> Arc<Self> {
+        let source = Arc::new(Self {
+            snap: Mutex::new(Snapshot {
+                seed: SEED.into(),
+                hops: 2,
+                window_days: 30.0,
+                members: BTreeMap::from([(SEED.to_owned(), 0), ("ann".to_owned(), 1)]),
+                homeservers: BTreeMap::from([(
+                    HS.to_owned(),
+                    HomeserverRow {
+                        homeserver: HS.into(),
+                        epoch: "c1.nook".into(),
+                        mark: None,
+                    },
+                )]),
+                ..Snapshot::default()
+            }),
+            changes: Mutex::new(HashMap::new()),
+            fails: AtomicBool::new(false),
+        });
+        source.add(
+            &[follows(SEED, 10, &["ann"]), follows("ann", 10, &[])],
+            None,
+        );
+        source
+    }
+
+    /// Adds runs, as a read would, noting the change with `urgency`.
+    fn add(&self, runs: &[Run], urgency: Option<Urgency>) {
+        let mut snap = self.snap.lock().unwrap();
+        for run in runs {
+            let held = snap.scopes.entry(ScopeKey::of(run)).or_default();
+            held.push(run.clone());
+            *held = compact_runs(held).unwrap();
+        }
+        if let Some(urgency) = urgency {
+            self.changes
+                .lock()
+                .unwrap()
+                .insert(SEED.to_owned(), urgency);
+        }
+    }
+}
+
+#[async_trait]
+impl IndexSource for Source {
+    fn snapshot(&self, _seed: &str) -> Option<Snapshot> {
+        Some(self.snap.lock().unwrap().clone())
+    }
+
+    async fn take_in(&self, _seed: &str, files: &[IndexFile]) -> TakenIn {
+        TakenIn {
+            applied: vec![true; files.len()],
+            pending: false,
+        }
+    }
+}
+
+impl Changes for Source {
+    fn take_changes(&self) -> HashMap<String, Urgency> {
+        std::mem::take(&mut *self.changes.lock().unwrap())
+    }
+
+    fn reading_fails(&self, _seed: &str) -> bool {
+        self.fails.load(Ordering::SeqCst)
+    }
+}
+
+struct World {
+    files: Arc<MemoryFiles>,
+    source: Arc<Source>,
+    scheduler: Arc<Scheduler<Source>>,
+    stop: watch::Sender<bool>,
+    running: tokio::task::JoinHandle<()>,
+}
+
+/// A scheduler for the seed, running, once their folder holds its first fold.
+async fn world(files: Arc<MemoryFiles>) -> World {
+    let source = Source::new();
+    let writer = Arc::new(Writer::new("nook", WriterOptions::default()));
+    let scheduler = Arc::new(Scheduler::new(
+        writer,
+        source.clone(),
+        ScheduleOptions::default(),
+    ));
+    scheduler.add_user(SEED, files.clone()).await.unwrap();
+    let (stop, shutdown) = watch::channel(false);
+    let running = tokio::spawn({
+        let scheduler = scheduler.clone();
+        async move { scheduler.run(shutdown).await }
+    });
+    World {
+        files,
+        source,
+        scheduler,
+        stop,
+        running,
+    }
+}
+
+impl World {
+    fn writes(&self) -> u64 {
+        self.scheduler.writes(SEED).unwrap()
+    }
+
+    async fn delta(&self) -> Option<IndexFile> {
+        let bytes = self
+            .files
+            .read(&delta_path(&folder(), "nook"))
+            .await
+            .unwrap()?;
+        Some(decode(&bytes).unwrap())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_folder_is_folded_at_once_and_a_change_near_the_user_is_written_within_seconds() {
+    let world = world(Arc::new(MemoryFiles::default())).await;
+    sleep(Duration::from_secs(7)).await;
+    assert_eq!(world.writes(), 1, "the first fold");
+    assert!(world
+        .files
+        .read(&hot_path(&folder()))
+        .await
+        .unwrap()
+        .is_some());
+
+    world
+        .source
+        .add(&[posts("ann", 0, 20, &[15])], Some(Urgency::Soon));
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        world.writes(),
+        1,
+        "changes close together wait to share a write"
+    );
+    sleep(Duration::from_secs(4)).await;
+    assert_eq!(world.writes(), 2);
+    let delta = world.delta().await.expect("the change went into the delta");
+    assert_eq!(delta.part, Part::Delta { gen: 1, base: 0 });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_further_out_waits_minutes_and_an_idle_user_costs_no_writes() {
+    let world = world(Arc::new(MemoryFiles::default())).await;
+    sleep(Duration::from_secs(7)).await;
+    assert_eq!(world.writes(), 1);
+
+    world
+        .source
+        .add(&[posts("ann", 0, 20, &[15])], Some(Urgency::Later));
+    sleep(Duration::from_secs(4 * 60)).await;
+    assert_eq!(world.writes(), 1, "not before five minutes");
+    sleep(Duration::from_secs(70)).await;
+    assert_eq!(world.writes(), 2);
+
+    // Three idle hours: the hourly checks find the delta not due to fold and write nothing.
+    sleep(Duration::from_secs(3 * 60 * 60)).await;
+    assert_eq!(world.writes(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn holds_the_indexer_lock_waits_for_a_device_and_lets_it_go_while_reading_fails() {
+    let files = Arc::new(MemoryFiles::default());
+    // A device is the indexer when the Nook starts.
+    let device = files
+        .lock(INDEXER_LOCK, Duration::from_secs(300))
+        .await
+        .unwrap();
+    let world = world(files.clone()).await;
+    sleep(Duration::from_secs(7)).await;
+    assert_eq!(world.scheduler.lock_state(SEED), Some(LockState::NotHeld));
+    assert_eq!(world.writes(), 1, "the Nook writes without the lock");
+
+    files.unlock(&device).await.unwrap();
+    sleep(Duration::from_secs(16)).await;
+    assert_eq!(world.scheduler.lock_state(SEED), Some(LockState::Held));
+    assert!(files
+        .lock(INDEXER_LOCK, Duration::from_secs(30))
+        .await
+        .is_err());
+
+    // Reading the user's homeserver fails: the lock goes, so a device can index.
+    world.source.fails.store(true, Ordering::SeqCst);
+    sleep(Duration::from_secs(16)).await;
+    assert_eq!(world.scheduler.lock_state(SEED), Some(LockState::NotHeld));
+    let device = files
+        .lock(INDEXER_LOCK, Duration::from_secs(30))
+        .await
+        .unwrap();
+    files.unlock(&device).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_waiting_at_shutdown_is_written_and_the_lock_released() {
+    let files = Arc::new(MemoryFiles::default());
+    let world = world(files.clone()).await;
+    sleep(Duration::from_secs(7)).await;
+    assert_eq!(world.scheduler.lock_state(SEED), Some(LockState::Held));
+
+    world
+        .source
+        .add(&[posts("ann", 0, 20, &[15])], Some(Urgency::Later));
+    sleep(Duration::from_secs(2)).await;
+    let World {
+        stop,
+        running,
+        scheduler: _scheduler,
+        files: _,
+        source: _,
+    } = world;
+    stop.send(true).unwrap();
+    running.await.unwrap();
+    let delta = files.read(&delta_path(&folder(), "nook")).await.unwrap();
+    assert!(delta.is_some(), "the waiting change was written");
+    let lock = files.lock(INDEXER_LOCK, Duration::from_secs(30)).await;
+    assert!(lock.is_ok(), "the indexer lock was released");
+}

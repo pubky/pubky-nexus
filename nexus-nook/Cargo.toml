@@ -28,5 +28,6 @@ tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 pubky-testnet = { workspace = true }
 tokio-shared-rt = { workspace = true }
