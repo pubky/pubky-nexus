@@ -36,18 +36,17 @@ async fn test_homeserver_follow_cannot_complete() -> Result<()> {
         .create_follow(&follower_kp, &shadow_followee_id)
         .await?;
 
-    // Full URI required by Event::parse_event
+    // Full URI required by Event::from_event_line
     let follow_event = format!(
         "PUT {}",
         follow_uri_builder(follower_id.clone(), shadow_followee_id.clone())
     );
 
     let event_handler = test.event_processor_runner.event_handler.clone();
-    let sync_fail =
-        retrieve_and_handle_event_line(&follow_event, &test.homeserver_id, event_handler)
-            .await
-            .map_err(|e| error!("SYNC ERROR: {:?}", e))
-            .is_err();
+    let sync_fail = retrieve_and_handle_event_line(&follow_event, &test.hs_pubkey, event_handler)
+        .await
+        .map_err(|e| error!("SYNC ERROR: {:?}", e))
+        .is_err();
 
     assert!(
         sync_fail,
@@ -67,7 +66,7 @@ async fn test_homeserver_follow_cannot_complete() -> Result<()> {
 
     let event_handler = test.event_processor_runner.event_handler.clone();
     let opposite =
-        retrieve_and_handle_event_line(&opposite_follow_event, &test.homeserver_id, event_handler)
+        retrieve_and_handle_event_line(&opposite_follow_event, &test.hs_pubkey, event_handler)
             .await;
 
     assert!(

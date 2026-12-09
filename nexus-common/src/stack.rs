@@ -62,29 +62,38 @@ impl StackManager {
         }
     }
 
+    /// The [`EnvFilter`] of `RUST_LOG` when it is set, and [`Self::default_filter`] at the given
+    /// level otherwise.
+    fn env_filter(log_level: Level) -> EnvFilter {
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| Self::default_filter(log_level))
+    }
+
     /// Builds an [`EnvFilter`] at the given level with directives to suppress noisy dependencies.
     ///
     /// HTTP/TLS crates are always capped. Discovery crates (`mainline`, `pkarr`, `pubky`) are
     /// capped unless the global level is [`Level::Trace`], so their detail only appears when
-    /// explicitly tracing.
-    fn env_filter(log_level: Level) -> EnvFilter {
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            let mut filter = EnvFilter::new(log_level.as_str())
-                .add_directive("opentelemetry=error".parse().unwrap())
-                .add_directive("h2=error".parse().unwrap())
-                .add_directive("tower=info".parse().unwrap())
-                .add_directive("reqwest=warn".parse().unwrap())
-                .add_directive("hyper_util=warn".parse().unwrap())
-                .add_directive("rustls=warn".parse().unwrap());
+    /// explicitly tracing. `pubky_watcher` is not one of them: it logs at the given level.
+    fn default_filter(log_level: Level) -> EnvFilter {
+        let mut filter = EnvFilter::new(log_level.as_str())
+            .add_directive("opentelemetry=error".parse().unwrap())
+            .add_directive("h2=error".parse().unwrap())
+            .add_directive("tower=info".parse().unwrap())
+            .add_directive("reqwest=warn".parse().unwrap())
+            .add_directive("hyper_util=warn".parse().unwrap())
+            .add_directive("rustls=warn".parse().unwrap());
 
-            if log_level != Level::Trace {
-                for directive in ["mainline=info", "pkarr=warn", "pubky=warn"] {
-                    filter = filter.add_directive(directive.parse().unwrap());
-                }
+        if log_level != Level::Trace {
+            for directive in ["mainline=info", "pkarr=warn", "pubky=warn"] {
+                filter = filter.add_directive(directive.parse().unwrap());
             }
+            // A directive matches its target as a prefix, so `pubky=warn` alone would also
+            // cap `pubky_watcher`, whose `info` span carries the service and homeserver of
+            // every line a watcher run logs. The longer target wins.
+            let pubky_watcher = format!("pubky_watcher={}", log_level.as_str());
+            filter = filter.add_directive(pubky_watcher.parse().unwrap());
+        }
 
-            filter
-        })
+        filter
     }
 
     fn setup_local_logging(log_level: Level) {
@@ -233,6 +242,38 @@ mod tests {
     use super::*;
     use opentelemetry::{Key, Value};
     use std::collections::HashMap;
+
+    /// Runs `check` under a subscriber that has only the default filter at `log_level`.
+    fn with_default_filter(log_level: Level, check: impl FnOnce()) {
+        let subscriber = Registry::default().with(StackManager::default_filter(log_level));
+        tracing::subscriber::with_default(subscriber, check);
+    }
+
+    /// `pubky=warn` matches every target that starts with `pubky`, `pubky_watcher` included.
+    /// The watcher's runs log in an `info` span of that crate, so it follows the configured
+    /// level while the SDK stays capped.
+    #[test]
+    fn default_filter_at_info_shows_pubky_watcher_and_caps_the_pubky_sdk() {
+        with_default_filter(Level::Info, || {
+            assert!(tracing::span_enabled!(target: "pubky_watcher::run", tracing::Level::INFO));
+            assert!(tracing::event_enabled!(target: "pubky_watcher::run", tracing::Level::INFO));
+            assert!(
+                !tracing::event_enabled!(target: "pubky_watcher::retry", tracing::Level::DEBUG)
+            );
+
+            assert!(!tracing::span_enabled!(target: "pubky::something", tracing::Level::INFO));
+            assert!(!tracing::event_enabled!(target: "pubky::something", tracing::Level::INFO));
+            assert!(tracing::event_enabled!(target: "pubky::something", tracing::Level::WARN));
+        });
+    }
+
+    #[test]
+    fn default_filter_at_debug_shows_pubky_watcher_debug_lines() {
+        with_default_filter(Level::Debug, || {
+            assert!(tracing::event_enabled!(target: "pubky_watcher::retry", tracing::Level::DEBUG));
+            assert!(!tracing::event_enabled!(target: "pubky::something", tracing::Level::DEBUG));
+        });
+    }
 
     #[test]
     fn create_resource_applies_attributes_and_service_name() {

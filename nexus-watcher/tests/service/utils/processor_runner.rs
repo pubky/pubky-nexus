@@ -1,7 +1,11 @@
 use crate::service::utils::processor::MockEventProcessor;
 use nexus_common::models::homeserver::Homeserver;
 use nexus_common::types::DynError;
-use nexus_watcher::service::{TEventProcessor, TEventProcessorRunner};
+use nexus_watcher::errors::EventProcessorError;
+use nexus_watcher::events::Event;
+use nexus_watcher::service::indexer::NexusEventProcessor;
+use nexus_watcher::service::Cycle;
+use pubky::PublicKey;
 use std::sync::Arc;
 use tokio::sync::watch::Receiver;
 
@@ -55,7 +59,9 @@ impl MockEventProcessorRunner {
 }
 
 #[async_trait::async_trait]
-impl TEventProcessorRunner for MockEventProcessorRunner {
+impl Cycle<Event, EventProcessorError> for MockEventProcessorRunner {
+    type Error = DynError;
+
     fn shutdown_rx(&self) -> Receiver<bool> {
         self.shutdown_rx.clone()
     }
@@ -63,20 +69,27 @@ impl TEventProcessorRunner for MockEventProcessorRunner {
     /// Returns the event processor for the specified homeserver.
     ///
     /// The mock event processor was pre-built and given to the mock runner on initialization, so this returns a reference to it.
-    async fn build(&self, hs_id: &str) -> Result<Arc<dyn TEventProcessor>, DynError> {
+    async fn build_run(&self, hs_pubkey: &PublicKey) -> Result<Arc<NexusEventProcessor>, DynError> {
         let mock_event_processor = self
             .event_processors
             .iter()
-            .find(|p| p.homeserver_id.to_string() == hs_id)
+            .find(|p| p.hs_pubkey == *hs_pubkey)
             .cloned()
-            .ok_or(format!("No MockEventProcessor for HS ID: {hs_id}"))?;
+            .ok_or(format!(
+                "No MockEventProcessor for HS ID: {}",
+                hs_pubkey.z32()
+            ))?;
 
         Ok(mock_event_processor)
     }
 
-    async fn pre_run(&self) -> Result<Vec<String>, DynError> {
+    async fn homeservers(&self) -> Result<Vec<PublicKey>, DynError> {
         let hs_ids = self.hs_by_priority().await?;
         let max_index = std::cmp::min(self.monitored_hs_limit, hs_ids.len());
-        Ok(hs_ids[..max_index].to_vec())
+        let hs_pubkeys = hs_ids[..max_index]
+            .iter()
+            .map(|hs_id| PublicKey::try_from_z32(hs_id))
+            .collect::<Result<_, _>>()?;
+        Ok(hs_pubkeys)
     }
 }

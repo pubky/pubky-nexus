@@ -70,7 +70,7 @@ async fn test_homeserver_post_repost_without_post_parent() -> Result<()> {
     // error, and it would pass successfully
     let event_handler = test.event_processor_runner.event_handler.clone();
     let sync_fail =
-        retrieve_and_handle_event_line(&post_homeserver_uri, &test.homeserver_id, event_handler)
+        retrieve_and_handle_event_line(&post_homeserver_uri, &test.hs_pubkey, event_handler)
             .await
             .map_err(|e| error!("SYNC ERROR: {:?}", e))
             .is_err();

@@ -1,13 +1,14 @@
 //! The epoch gate: every user is read through one path, the one their epoch names.
 
 use super::epoch_metrics::{record_deferred, record_gated};
-use super::event::{Event, EventType};
+use super::event::Event;
 use super::retry::{IndexKey, RetryEvent, RetryStore};
 use super::target::EventTarget;
 use crate::errors::EventProcessorError;
 use nexus_common::models::user::Epoch;
 use pubky_social_specs::traits::HasPath as _;
 use pubky_social_specs::{PubkyId, PubkySocialUser, Resource};
+use pubky_watcher::EventType;
 
 /// What the gate does with an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,7 +138,7 @@ pub(super) async fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::ParseResult;
+    use pubky_watcher::run::{EventLineOutcome, FromEventLine};
 
     const USER: &str = "operrr8wsbpr3ue9d4qj41ge1kcc6r7fdiy6o3ugjrrhi4y77rdo";
     const HS: &str = "8rsrmfrn1anbrzuxiffwy1174o58emf4qgbfk5h7s8a33r3bd8dy";
@@ -147,8 +148,8 @@ mod tests {
     }
 
     fn event(line: &str) -> Event {
-        match Event::parse_event(line) {
-            Ok(ParseResult::Parsed(event)) => event,
+        match Event::from_event_line(line) {
+            Ok(EventLineOutcome::Parsed(event)) => event,
             other => panic!("{line}: expected Parsed, got {other:?}"),
         }
     }

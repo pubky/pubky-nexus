@@ -3052,6 +3052,7 @@ dependencies = [
  "opentelemetry_sdk",
  "pubky",
  "pubky-social-specs",
+ "pubky-watcher",
  "redis",
  "serde",
  "serde_json",
@@ -3087,7 +3088,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base32",
- "bytes",
  "chrono",
  "deadpool-redis",
  "futures",
@@ -3098,6 +3098,7 @@ dependencies = [
  "pubky",
  "pubky-social-specs",
  "pubky-testnet",
+ "pubky-watcher",
  "rand 0.10.3",
  "reqwest 0.13.5",
  "serde",
@@ -4215,6 +4216,21 @@ dependencies = [
  "js-sys",
  "once_cell",
  "serde",
+]
+
+[[package]]
+name = "pubky-watcher"
+version = "1.0.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "http",
+ "pubky",
+ "reqwest 0.13.5",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

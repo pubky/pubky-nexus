@@ -1,15 +1,11 @@
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
-use nexus_common::utils::test_utils::default_ingestor_tests;
+use nexus_common::utils::test_utils::{default_ingestor_tests, NOT_A_PUBLIC_KEY};
 use nexus_watcher::events::handlers;
 use nexus_watcher::EventProcessorError;
 use pubky::Keypair;
 use pubky_social_specs::legacy_v0::PubkyAppUser;
 use pubky_social_specs::PubkyId;
-
-/// A canonical z-base32 id whose bytes are no Ed25519 curve point: it parses as an id, but no
-/// homeserver can ever be looked up for it.
-const NOT_A_PUBLIC_KEY: &str = "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyo";
 
 /// A follow of an unknown user whose id is no public key must fail with the non-retryable
 /// [`EventProcessorError::SpecValidation`] instead of `MissingDependency`: the followee can never

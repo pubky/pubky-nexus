@@ -1,11 +1,13 @@
 use nexus_watcher::errors::EventProcessorError;
 use nexus_watcher::events::Event;
-use nexus_watcher::events::{EventHandler, Moderation};
+use nexus_watcher::events::Moderation;
+use pubky::PublicKey;
 use pubky_social_specs::PubkyId;
+use pubky_watcher::EventHandler;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-/// Mock implementation of EventHandler for testing.
+/// Mock implementation of `pubky-watcher`'s [`EventHandler`] for testing.
 ///
 /// If `target_uri_substring` is set, `result` only applies to events whose URI contains
 /// the substring; all other events return `Ok(())`.
@@ -41,11 +43,11 @@ impl MockEventHandler {
 }
 
 #[async_trait::async_trait]
-impl EventHandler for MockEventHandler {
+impl EventHandler<Event, EventProcessorError> for MockEventHandler {
     async fn handle(
         &self,
         event: &Event,
-        homeserver_id: &PubkyId,
+        hs_pubkey: &PublicKey,
     ) -> Result<(), EventProcessorError> {
         // Increment invocation counter on every call
         *self.handle_count.lock().unwrap() += 1;
@@ -53,7 +55,7 @@ impl EventHandler for MockEventHandler {
         self.handled_homeserver_ids
             .lock()
             .unwrap()
-            .push(homeserver_id.to_string());
+            .push(hs_pubkey.z32());
 
         match &self.target_uri_substring {
             Some(s) if !event.uri.contains(s) => Ok(()),

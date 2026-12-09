@@ -14,7 +14,7 @@ use pubky_social_specs::PubkyId;
 
 use crate::db::kv::{RedisError, RedisResult};
 use crate::models::error::{ModelError, ModelResult};
-use crate::models::user::{PubkyConnectorResolver, UserIngestor};
+use crate::models::user::{PkdnsHomeserverResolver, PkdnsLookupError, PkdnsRecord, UserIngestor};
 
 /// Authors whose resource changes feed del lines fail right after they are appended: see
 /// [`fail_feed_dels_after_append`].
@@ -131,6 +131,10 @@ pub(crate) async fn reference_pause(point: ReferencePause, author: &str) {
     }
 }
 
+/// A canonical z-base32 id whose bytes are no Ed25519 curve point: it parses as a [`PubkyId`],
+/// but never as a [`PublicKey`].
+pub const NOT_A_PUBLIC_KEY: &str = "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyo";
+
 /// Generates a random public key.
 pub fn random_pk() -> PublicKey {
     Keypair::random().public_key()
@@ -160,7 +164,19 @@ pub fn signed_packet_naming(
     builder.sign(keypair).expect("a signed packet")
 }
 
-/// Default user ingestor for tests: empty HS blacklist (ingest everything).
+/// A PKDNS resolver that finds no record for any user, without a network.
+struct NoRecordResolver;
+
+#[async_trait::async_trait]
+impl PkdnsHomeserverResolver for NoRecordResolver {
+    async fn resolve_record(&self, _user_pk: &PublicKey) -> Result<PkdnsRecord, PkdnsLookupError> {
+        Ok(PkdnsRecord::Missing)
+    }
+}
+
+/// Default user ingestor for tests: empty HS blacklist (ingest everything), and no lookups:
+/// every user publishes no homeserver, so no unknown user is ingested. A test that needs
+/// a lookup builds its ingestor over its own client.
 pub fn default_ingestor_tests() -> Arc<UserIngestor> {
-    Arc::new(UserIngestor::new([], Arc::new(PubkyConnectorResolver)))
+    Arc::new(UserIngestor::new([], Arc::new(NoRecordResolver)))
 }

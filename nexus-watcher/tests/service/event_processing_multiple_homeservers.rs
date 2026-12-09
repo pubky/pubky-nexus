@@ -3,7 +3,7 @@ use crate::service::utils::{
     MockEventProcessorRunner,
 };
 use anyhow::Result;
-use nexus_watcher::service::TEventProcessorRunner;
+use nexus_watcher::service::Cycle;
 use std::time::Duration;
 
 #[tokio_shared_rt::test(shared)]
@@ -41,7 +41,7 @@ async fn test_multiple_homeserver_event_processing() -> Result<()> {
     let runner = MockEventProcessorRunner::new(event_processor_list, 4, shutdown_rx);
 
     // run excludes the primary homeserver (the first one), so only 3 are processed
-    let stats = runner.run().await.unwrap().0;
+    let stats = runner.run().await.unwrap().into_stats();
     assert_eq!(stats.count_ok(), 2);
     assert_eq!(stats.count_error(), 1);
     assert_eq!(stats.count_panic(), 0);
@@ -73,7 +73,7 @@ async fn test_multi_hs_event_processing_with_homeserver_limit() -> Result<()> {
     let hs_limit = 3;
     let runner = MockEventProcessorRunner::new(event_processor_list, hs_limit, shutdown_rx);
     // run excludes the primary HS, so 4 external HSs available, limited to 3
-    let stats = runner.run().await.unwrap().0;
+    let stats = runner.run().await.unwrap().into_stats();
 
     assert_eq!(stats.count_ok(), 3); // 3 successful ones, due to the limit
     assert_eq!(stats.count_error(), 0);
@@ -106,15 +106,15 @@ async fn test_multi_hs_event_processing_with_homeserver_limit_one() -> Result<()
 
     // Check that, when the limit is 1, only one external homeserver is considered
     let runner_one = MockEventProcessorRunner::new(event_processor_list, 1, shutdown_rx);
-    let hs_list = runner_one.pre_run().await.unwrap();
+    let hs_list = runner_one.homeservers().await.unwrap();
     assert_eq!(hs_list.len(), 1);
     assert_ne!(
-        hs_list.first().unwrap(),
-        &runner_one.primary_homeserver(),
-        "Primary homeserver should be excluded from pre_run"
+        hs_list.first().unwrap().z32(),
+        runner_one.primary_homeserver(),
+        "Primary homeserver should be excluded from homeservers()"
     );
 
-    let stats_one = runner_one.run().await.unwrap().0;
+    let stats_one = runner_one.run().await.unwrap().into_stats();
     assert_eq!(stats_one.count_ok(), 1); // 1 successful, due to the limit
     assert_eq!(stats_one.count_error(), 0);
     assert_eq!(stats_one.count_panic(), 0);
@@ -150,7 +150,7 @@ async fn test_multi_hs_event_processing_waits_for_slow_runs() -> Result<()> {
 
     // run excludes the primary HS (0s sleep), so only index 1 and 2 are processed.
     // Both sleep past the 1s threshold: they are waited for, and succeed.
-    let stats = runner.run().await.unwrap().0;
+    let stats = runner.run().await.unwrap().into_stats();
     assert_eq!(stats.count_ok(), 2);
     assert_eq!(stats.count_error(), 0);
     assert_eq!(stats.count_panic(), 0);
@@ -195,7 +195,7 @@ async fn test_multi_hs_event_processing_with_panic() -> Result<()> {
     let runner = MockEventProcessorRunner::new(event_processor_list, 5, shutdown_rx);
 
     // run excludes the primary HS (first success), so 2 success + 2 panic are processed
-    let stats = runner.run().await.unwrap().0;
+    let stats = runner.run().await.unwrap().into_stats();
     assert_eq!(stats.count_ok(), 2); // 2 expected to succeed (3 - 1 primary)
     assert_eq!(stats.count_error(), 0);
     assert_eq!(stats.count_panic(), 2); // 2 expected to panic

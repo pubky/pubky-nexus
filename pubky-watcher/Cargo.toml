@@ -1,0 +1,25 @@
+[package]
+name = "pubky-watcher"
+# Nexus's version while the crate is a workspace member: the release tag check wants one
+# version for every crate. Its first release, out of the workspace, is 0.1.0 (RFC W2).
+version.workspace = true
+edition = "2021"
+publish = false
+description = "Read events from Pubky homeservers"
+repository = "https://github.com/pubky/pubky-nexus"
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = "1"
+futures = { workspace = true }
+pubky = { workspace = true }
+reqwest = { version = "0.13", default-features = false, features = ["stream"] }
+thiserror = { workspace = true }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+http = "1"
+tokio = { workspace = true, features = ["test-util"] }

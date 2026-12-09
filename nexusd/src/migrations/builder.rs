@@ -27,10 +27,7 @@ impl MigrationBuilder {
             .join(MIGRATIONS_CONFIG_DIR)
             .join(MIGRATIONS_CONFIG_FILE_NAME);
         Self::check_if_file_exists(&config_file_path)?;
-        let config: MigrationConfig = match MigrationConfig::load(config_file_path).await {
-            Ok(c) => c,
-            Err(e) => panic!("Error with migration config file, {e:?}"),
-        };
+        let config = MigrationConfig::load(config_file_path).await?;
         Ok(MigrationBuilder(config))
     }
 

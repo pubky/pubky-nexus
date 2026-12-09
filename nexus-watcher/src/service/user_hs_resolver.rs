@@ -422,7 +422,7 @@ enum Resolution {
         names_homeserver: bool,
     },
     /// The lookup itself failed (a transport error on pubky 0.10+, or an answer
-    /// signed by another key, refused on any version); graph untouched.
+    /// signed by another key, which the client refuses); graph untouched.
     LookupFailed { mapping: MappingState },
 }
 
@@ -748,9 +748,9 @@ impl HsResolverMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nexus_common::db::exec_single_row;
     use nexus_common::db::graph::Query;
-    use nexus_common::db::{exec_single_row, PubkyClientError, PubkyClientResult};
-    use nexus_common::models::user::{set_user_homeserver, StoredRecord};
+    use nexus_common::models::user::{set_user_homeserver, PkdnsLookupError, StoredRecord};
     use nexus_common::types::DynError;
     use nexus_common::utils::test_utils::{random_pk, random_pubky_id, signed_packet_naming};
     use nexus_common::{StackConfig, StackManager};
@@ -787,7 +787,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl PkdnsHomeserverResolver for MockResolver {
-        async fn resolve_record(&self, _user_pk: &PublicKey) -> PubkyClientResult<PkdnsRecord> {
+        async fn resolve_record(
+            &self,
+            _user_pk: &PublicKey,
+        ) -> Result<PkdnsRecord, PkdnsLookupError> {
             Ok(self.record.clone())
         }
     }
@@ -797,10 +800,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl PkdnsHomeserverResolver for FailingResolver {
-        async fn resolve_record(&self, _user_pk: &PublicKey) -> PubkyClientResult<PkdnsRecord> {
-            Err(PubkyClientError::RequestFailed {
-                message: "dht unreachable".into(),
-            })
+        async fn resolve_record(
+            &self,
+            _user_pk: &PublicKey,
+        ) -> Result<PkdnsRecord, PkdnsLookupError> {
+            Err(pubky_watcher::PkdnsLookupError::new("dht unreachable").into())
         }
     }
 
@@ -1165,7 +1169,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl PkdnsHomeserverResolver for CountingResolver {
-        async fn resolve_record(&self, user_pk: &PublicKey) -> PubkyClientResult<PkdnsRecord> {
+        async fn resolve_record(
+            &self,
+            user_pk: &PublicKey,
+        ) -> Result<PkdnsRecord, PkdnsLookupError> {
             let user_id = user_pk.z32();
             *self
                 .calls
@@ -1176,9 +1183,7 @@ mod tests {
             if user_id == self.target {
                 Ok(PkdnsRecord::Missing)
             } else {
-                Err(PubkyClientError::RequestFailed {
-                    message: "not the user under test".into(),
-                })
+                Err(pubky_watcher::PkdnsLookupError::new("not the user under test").into())
             }
         }
     }
@@ -1603,53 +1608,6 @@ mod tests {
         assert_eq!(
             get_user_homeserver(&user_id).await?,
             mapping(true, Some(30))
-        );
-
-        cleanup_test_user(&user_id).await?;
-        Ok(())
-    }
-
-    /// A lookup answered with another key's record fails like any lookup: an
-    /// unbound user stays unbound, a bound one keeps its mapping and record.
-    #[tokio_shared_rt::test(shared)]
-    async fn test_resolve_user_refuses_another_keys_record() -> Result<(), DynError> {
-        setup().await?;
-
-        let user = Keypair::random();
-        let user_pk = user.public_key();
-        let user_id = user_pk.z32();
-        let hs_id = random_pubky_id();
-        let foreign = MockResolver::signed_by(&Keypair::random(), Some(&random_pubky_id()), 20);
-        create_test_user(&user_id).await?;
-
-        let outcome = resolve_user(&foreign, &user_pk).await?;
-        assert_eq!(
-            outcome,
-            Resolution::LookupFailed {
-                mapping: MappingState::Unbound
-            }
-        );
-        assert_eq!(get_user_homeserver(&user_id).await?, None);
-
-        resolve_user(&MockResolver::signed_by(&user, Some(&hs_id), 10), &user_pk).await?;
-        let outcome = resolve_user(&foreign, &user_pk).await?;
-        assert_eq!(
-            outcome,
-            Resolution::LookupFailed {
-                mapping: MappingState::Active
-            }
-        );
-        assert_eq!(
-            get_user_homeserver(&user_id).await?,
-            Some(UserHomeserverMapping {
-                hs_id: hs_id.to_string(),
-                stale: false,
-                record_ts: Some(10),
-            })
-        );
-        assert_eq!(
-            stored_record(&user_id).await?.map(|r| r.timestamp),
-            Some(10)
         );
 
         cleanup_test_user(&user_id).await?;
