@@ -14,8 +14,10 @@ async-trait = { workspace = true }
 base64 = "0.22"
 clap = { workspace = true, features = ["derive"] }
 flate2 = "1"
+nexus-hs-reader = { path = "../nexus-hs-reader" }
 pubky = { workspace = true }
 pubky-common = "0.18.0"
+pubky-social-specs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"

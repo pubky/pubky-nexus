@@ -12,7 +12,9 @@ use tracing::{debug, warn};
 use super::files::IndexFiles;
 use crate::index::layout::{folder_of, full_path, hot_path, pack_path, SOCIAL_GROUPS};
 use crate::index::merge::{compact_runs, merge_runs};
-use crate::index::{decode, Entry, HomeserverRow, IndexFile, IndexFileError, Part, Resolved, Run};
+use crate::index::{
+    decode, Entry, HomeserverRow, IndexFile, IndexFileError, InvalidIndexInput, Part, Resolved, Run,
+};
 
 /// One author's paths in one group on one homeserver.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -195,6 +197,47 @@ impl UserIndex {
             }
         }
         report.applied.push(path);
+    }
+
+    /// Adds runs read since the load, each scope compacted again. Refuses all of them, leaving the index as it was, if
+    /// any would contradict what the index holds.
+    pub fn add_runs(&mut self, runs: &[Run]) -> Result<(), InvalidIndexInput> {
+        let mut incoming: BTreeMap<ScopeKey, Vec<Run>> = BTreeMap::new();
+        for run in runs {
+            incoming
+                .entry(ScopeKey::of(run))
+                .or_default()
+                .push(run.clone());
+        }
+        let mut compacted = Vec::with_capacity(incoming.len());
+        for (key, runs) in incoming {
+            let mut all = self.scopes.get(&key).cloned().unwrap_or_default();
+            all.extend(runs);
+            compacted.push((key, compact_runs(&all)?));
+        }
+        self.scopes.extend(compacted);
+        Ok(())
+    }
+
+    /// Every scope of `author`, on any homeserver and in any group, with its runs.
+    pub fn runs_of<'a>(
+        &'a self,
+        author: &str,
+    ) -> impl Iterator<Item = (&'a ScopeKey, &'a Vec<Run>)> {
+        let first = ScopeKey {
+            author: author.to_owned(),
+            homeserver: String::new(),
+            group: String::new(),
+        };
+        self.scopes
+            .range(first.clone()..)
+            .take_while(move |(key, _)| key.author == first.author)
+    }
+
+    /// Forgets everything read on `homeserver`, as after its mark was refuted: its runs and its row.
+    pub fn drop_homeserver(&mut self, homeserver: &str) {
+        self.scopes.retain(|key, _| key.homeserver != homeserver);
+        self.homeservers.remove(homeserver);
     }
 
     /// The records served for a scope: the winners inside the top contiguous range of what was read.

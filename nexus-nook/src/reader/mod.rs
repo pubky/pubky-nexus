@@ -1,0 +1,1501 @@
+//! The Nook's reader: it reads the people in its users' circles from their homeservers and folds what they write into
+//! every user's index whose circle holds them.
+//!
+//! Each person is read once, however many users' circles hold them, with the key-based loop the watcher uses
+//! (`nexus-hs-reader`): one task per homeserver, up to 50 people per request, quiet people read less often, a failing
+//! homeserver backed off. The loop's lookups come from memory, which the users' saved indexes fill:
+//!
+//! - who a homeserver serves: the people of the circles read there;
+//! - where a person resumes: how far the runs of their scopes reach;
+//! - whether a person is still read there: the homeserver they are read on.
+//!
+//! A person seen for the first time is caught up before the loop reads them, as pubky-app's crawler reads them: their
+//! follows and profile whole from the start of their stream, their posts and tags newest first back to the window's
+//! start, which posts date by their timestamp ids.
+
+mod runs;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use nexus_hs_reader::homeserver::{HomeserverClient, HsError, HsErrorKind, HsOp, HsStreamEvent};
+use nexus_hs_reader::key_based::{
+    HomeserverUsers, KeyBasedReader, ReadError, ReadsHere, RunOutcome, UserCursors, UserEvents,
+};
+use nexus_hs_reader::{
+    EventType, HomeserverBackoff, QuietBackoff, UserNotFoundBackoff, UserResumePoints,
+};
+use pubky::PublicKey;
+use pubky_social_specs::PubkyId;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tracing::{debug, info, warn};
+
+pub use runs::{
+    group_of, run_of, written_at_micros, ACTIVITY_GROUP, ACTIVITY_PATHS, GRAPH_PATHS, SOCIAL_PATHS,
+};
+
+use crate::index::merge::{compact_runs, coverage_of_runs};
+use crate::index::{Mark, Run};
+use crate::store::{IndexStore, UserIndex, GRAPH_GROUP};
+
+/// What a person's public tree is read under, to find their newest event.
+const PUBLIC_ROOT: &str = "/pub/";
+
+/// How the reader reads.
+#[derive(Debug, Clone)]
+pub struct ReaderOptions {
+    /// Most events one request brings, across the people it asks for.
+    pub limit: u16,
+    /// How far back a person's posts and tags are read when they are first seen.
+    pub window_days: u64,
+    /// How long one run may spend on one homeserver.
+    pub budget: Duration,
+    /// How long the reader waits between rounds.
+    pub interval: Duration,
+    /// Most events one person's catch-up may read before it is given up: a homeserver cannot make it read forever.
+    pub max_catch_up_events: usize,
+}
+
+impl Default for ReaderOptions {
+    fn default() -> Self {
+        Self {
+            limit: 1000,
+            window_days: 30,
+            budget: Duration::from_secs(60),
+            interval: Duration::from_secs(10),
+            max_catch_up_events: 100_000,
+        }
+    }
+}
+
+/// One person the reader reads, and how far.
+#[derive(Debug, Default)]
+struct Person {
+    /// The homeserver they are read on, once known.
+    homeserver: Option<String>,
+    /// When the PKARR record naming `homeserver` was signed (ms), 0 when unknown: a newer record moves them.
+    home_signed_at: u64,
+    /// Whether their scopes reach where the loop can read on from: their graph whole, their activity to the window.
+    caught_up: bool,
+    /// Their graph is read whole up to here.
+    graph_head: u64,
+    /// Their activity is read down to here, exclusive: older events are outside the window.
+    activity_floor: u64,
+    /// Their activity is read up to here.
+    activity_head: u64,
+    /// The reader's own runs of them on `homeserver`, per group, compacted: what a user whose circle gains them gets.
+    runs: BTreeMap<String, Vec<Run>>,
+    /// While a run reads them: the cursor it read from, and the events handled since.
+    from: u64,
+    pending: Vec<HsStreamEvent>,
+}
+
+impl Person {
+    /// Where the loop reads them from: past what both groups hold.
+    fn resume(&self) -> u64 {
+        self.graph_head.min(self.activity_head)
+    }
+}
+
+/// The users' indexes and the people read for them.
+#[derive(Debug)]
+struct State {
+    store: IndexStore,
+    people: HashMap<String, Person>,
+}
+
+impl State {
+    /// Adds `runs` of `person` to the reader's own and to every index whose circle holds them, then works out again
+    /// the circles of those users when the runs touched follows.
+    fn fold(&mut self, person: &str, runs: Vec<Run>) {
+        if runs.is_empty() {
+            return;
+        }
+        if let Some(known) = self.people.get_mut(person) {
+            for run in &runs {
+                let held = known.runs.entry(run.group.clone()).or_default();
+                held.push(run.clone());
+                match compact_runs(held) {
+                    Ok(compacted) => *held = compacted,
+                    Err(error) => {
+                        warn!(person, %error, "Runs of a person contradict what the reader holds; reading them again");
+                        known.caught_up = false;
+                    }
+                }
+            }
+        }
+        let users: Vec<String> = self.store.users_of(person).map(str::to_owned).collect();
+        for user in &users {
+            if let Err(error) = self.store.add_runs(user, &runs) {
+                warn!(user, person, %error, "Runs contradict a user's index; left out of it");
+            }
+        }
+        let follows_changed = runs
+            .iter()
+            .any(|run| run.group == GRAPH_GROUP && !run.entries.is_empty());
+        if follows_changed {
+            self.grow(users);
+        }
+    }
+
+    /// Works out again the circles of `users` until none gains anyone. A person a circle gains brings what the reader
+    /// holds of them (or what the indexes hold, adopted), and their follows can bring more, so a user whose index
+    /// gained runs is worked out again too.
+    fn grow(&mut self, users: Vec<String>) {
+        let mut work = users;
+        while let Some(user) = work.pop() {
+            for person in self.store.recircle(&user) {
+                let home = home_of(&self.store, &person);
+                self.place(&person, home);
+                let caught_up = self
+                    .people
+                    .get(&person)
+                    .is_some_and(|known| known.caught_up);
+                if caught_up {
+                    if self.attach(&user, &person) {
+                        work.push(user.clone());
+                    }
+                } else {
+                    work.extend(adopt(self, &person));
+                }
+            }
+        }
+    }
+
+    /// Gives `user`'s index what the reader holds of `person`, who joined their circle. Returns whether it added any
+    /// runs; a person not read yet adds none until caught up.
+    fn attach(&mut self, user: &str, person: &str) -> bool {
+        let known = self.people.entry(person.to_owned()).or_default();
+        if !known.caught_up {
+            return false;
+        }
+        let runs: Vec<Run> = known.runs.values().flatten().cloned().collect();
+        if runs.is_empty() {
+            return false;
+        }
+        match self.store.add_runs(user, &runs) {
+            Ok(()) => true,
+            Err(error) => {
+                warn!(user, person, %error, "Runs contradict a user's index; left out of it");
+                false
+            }
+        }
+    }
+
+    /// Reads `person` on `home`, a homeserver and when the PKARR record naming it was signed (ms, 0 when unknown), when
+    /// they have no homeserver yet or the record is newer than the one they are read on. A move starts their reading
+    /// over on the new homeserver; what the indexes hold of the old one stays there.
+    fn place(&mut self, person: &str, home: Option<(String, u64)>) {
+        let known = self.people.entry(person.to_owned()).or_default();
+        let Some((homeserver, signed_at)) = home else {
+            return;
+        };
+        match known.homeserver.as_deref() {
+            None => {
+                known.homeserver = Some(homeserver);
+                known.home_signed_at = signed_at;
+            }
+            Some(current) if current == homeserver => {
+                known.home_signed_at = known.home_signed_at.max(signed_at);
+            }
+            Some(current) if signed_at > known.home_signed_at => {
+                info!(
+                    person,
+                    from = current,
+                    to = homeserver,
+                    "Person moved; reading them on their new homeserver"
+                );
+                *known = Person {
+                    homeserver: Some(homeserver),
+                    home_signed_at: signed_at,
+                    ..Person::default()
+                };
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Forgets everything read on `homeserver`, whose log no longer holds an event a mark names: every index's runs
+    /// there, and the reader's own reading of the people on it, who are caught up again from the start.
+    fn forget_homeserver(&mut self, homeserver: &str) {
+        self.store.drop_homeserver(homeserver);
+        for known in self.people.values_mut() {
+            if known.homeserver.as_deref() == Some(homeserver) {
+                let home_signed_at = known.home_signed_at;
+                *known = Person {
+                    homeserver: Some(homeserver.to_owned()),
+                    home_signed_at,
+                    ..Person::default()
+                };
+            }
+        }
+        // Dropping a homeserver can bring a person's graph on another one into use, and its follows into circles.
+        // After the reset above, so what the reader held from the dropped homeserver is not attached again.
+        let seeds: Vec<String> = self.store.seeds().map(str::to_owned).collect();
+        self.grow(seeds);
+    }
+}
+
+/// What a homeserver said of a mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkCheck {
+    /// It holds the marked event: the runs read there stand.
+    Holds,
+    /// It answered without the marked event: it was restored, and what was read there may be gone.
+    Refuted,
+    /// The read failed: nothing is known, the runs stay and the mark is checked again.
+    Unknown,
+}
+
+/// What a failed mark read says: a 404 is the homeserver answering that it holds no such user, any other failure
+/// says nothing.
+fn mark_check_of(error: &HsError) -> MarkCheck {
+    if matches!(error.kind, HsErrorKind::NotFound(_)) {
+        MarkCheck::Refuted
+    } else {
+        MarkCheck::Unknown
+    }
+}
+
+/// What a catch-up read of one person.
+struct CaughtUp {
+    runs: Vec<Run>,
+    graph_head: u64,
+    activity_floor: u64,
+    activity_head: u64,
+}
+
+/// Checks that a page of a catch-up moves on from `from` in its direction, so a homeserver repeating a page cannot
+/// keep the catch-up reading.
+fn check_page(
+    hs: &str,
+    person: &str,
+    from: Option<u64>,
+    page: &[HsStreamEvent],
+    reverse: bool,
+) -> Result<(), ReaderError> {
+    let mut previous = from;
+    for event in page {
+        let moves_on = previous.is_none_or(|previous| {
+            if reverse {
+                event.cursor < previous
+            } else {
+                event.cursor > previous
+            }
+        });
+        if !moves_on {
+            return Err(ReaderError::cursor_out_of_order(
+                hs,
+                person,
+                event.cursor,
+                previous.unwrap_or_default(),
+            ));
+        }
+        previous = Some(event.cursor);
+    }
+    Ok(())
+}
+
+/// Reads the people in the circles of the Nook's users.
+pub struct NookReader {
+    client: Arc<dyn HomeserverClient>,
+    options: ReaderOptions,
+    state: Arc<Mutex<State>>,
+    hs_backoff: Arc<HomeserverBackoff>,
+    quiet: Arc<QuietBackoff>,
+    not_found: Arc<UserNotFoundBackoff>,
+    resume_points: Arc<UserResumePoints>,
+    /// Marks whose check failed, by homeserver: checked again each round until the homeserver answers.
+    pending_marks: Mutex<Vec<(String, Mark)>>,
+}
+
+impl NookReader {
+    pub fn new(client: Arc<dyn HomeserverClient>, options: ReaderOptions, hops: u64) -> Self {
+        Self {
+            client,
+            options,
+            state: Arc::new(Mutex::new(State {
+                store: IndexStore::new(hops),
+                people: HashMap::new(),
+            })),
+            hs_backoff: Arc::new(HomeserverBackoff::default()),
+            quiet: Arc::new(QuietBackoff::default()),
+            not_found: Arc::new(UserNotFoundBackoff::default()),
+            resume_points: Arc::new(UserResumePoints::default()),
+            pending_marks: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Backs off failing homeservers with `backoff` instead of the default (a minute, doubling up to an hour).
+    pub fn with_homeserver_backoff(mut self, backoff: HomeserverBackoff) -> Self {
+        self.hs_backoff = Arc::new(backoff);
+        self
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Reads with `f` the index held for `seed`.
+    pub fn with_index<T>(&self, seed: &str, f: impl FnOnce(Option<&UserIndex>) -> T) -> T {
+        let state = self.state();
+        f(state.store.get(seed).map(|loaded| &loaded.index))
+    }
+
+    /// Reads with `f` the users' indexes and circles.
+    pub fn with_store<T>(&self, f: impl FnOnce(&IndexStore) -> T) -> T {
+        f(&self.state().store)
+    }
+
+    /// Takes `index`, a user's loaded saved index, after checking its marks. A homeserver that answers without its
+    /// mark's event was restored: what every index holds of it is dropped and read again. A check that fails keeps the
+    /// runs and is tried again each round. Its circle's people are read from the next round; the user themselves every
+    /// round, never backed off as quiet, so their own writes show at once.
+    pub async fn add_user(&self, mut index: UserIndex) {
+        if let Ok(seed) = index.seed.parse::<PublicKey>() {
+            self.quiet.exempt(&seed).await;
+        }
+        let rows: Vec<(String, Mark)> = index
+            .homeservers
+            .values()
+            .filter_map(|row| row.mark.clone().map(|mark| (row.homeserver.clone(), mark)))
+            .collect();
+        let mut refuted = Vec::new();
+        for (homeserver, mark) in rows {
+            match self.check_mark(&homeserver, &mark).await {
+                MarkCheck::Holds => {}
+                MarkCheck::Refuted => {
+                    info!(
+                        seed = index.seed,
+                        homeserver,
+                        cursor = mark.cursor.0,
+                        "Mark refuted; reading again"
+                    );
+                    index.drop_homeserver(&homeserver);
+                    refuted.push(homeserver);
+                }
+                MarkCheck::Unknown => {
+                    info!(
+                        seed = index.seed,
+                        homeserver,
+                        cursor = mark.cursor.0,
+                        "Mark not checked; trying again"
+                    );
+                    self.pending_marks().push((homeserver, mark));
+                }
+            }
+        }
+
+        let mut state = self.state();
+        for homeserver in &refuted {
+            state.forget_homeserver(homeserver);
+        }
+        let seed = index.seed.clone();
+        state.store.insert(index);
+        let circle: Vec<String> = state
+            .store
+            .get(&seed)
+            .map(|loaded| loaded.circle.keys().cloned().collect())
+            .unwrap_or_default();
+        let mut touched = vec![seed.clone()];
+        for person in circle {
+            let home = home_of(&state.store, &person);
+            state.place(&person, home);
+            let caught_up = state
+                .people
+                .get(&person)
+                .is_some_and(|known| known.caught_up);
+            if caught_up {
+                state.attach(&seed, &person);
+            } else {
+                touched.extend(adopt(&mut state, &person));
+            }
+        }
+        state.grow(touched);
+    }
+
+    fn pending_marks(&self) -> MutexGuard<'_, Vec<(String, Mark)>> {
+        self.pending_marks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Checks again the marks whose check failed, on homeservers not backing off.
+    async fn recheck_marks(&self) {
+        let pending = std::mem::take(&mut *self.pending_marks());
+        let mut keep = Vec::new();
+        for (homeserver, mark) in pending {
+            if self.hs_backoff.should_skip(&homeserver) {
+                keep.push((homeserver, mark));
+                continue;
+            }
+            match self.check_mark(&homeserver, &mark).await {
+                MarkCheck::Holds => {}
+                MarkCheck::Refuted => {
+                    info!(
+                        homeserver,
+                        cursor = mark.cursor.0,
+                        "Mark refuted; reading again"
+                    );
+                    self.state().forget_homeserver(&homeserver);
+                }
+                MarkCheck::Unknown => keep.push((homeserver, mark)),
+            }
+        }
+        self.pending_marks().extend(keep);
+    }
+
+    /// Whether `homeserver`'s log still holds the event of `mark`: if not, it was restored, and what a file read of it
+    /// before may be gone.
+    async fn check_mark(&self, homeserver: &str, mark: &Mark) -> MarkCheck {
+        let (Ok(hs), Ok(author)) = (
+            PubkyId::try_from(homeserver),
+            mark.author.parse::<PublicKey>(),
+        ) else {
+            return MarkCheck::Refuted;
+        };
+        let asked = [(author, Some(mark.cursor.0.saturating_sub(1)))];
+        let read = match self
+            .client
+            .events_under(&hs, &asked, &[mark.path.as_str()], 1, false)
+            .await
+        {
+            Ok(read) => read,
+            Err(error) => return mark_check_of(&error),
+        };
+        let events = match read.users.into_iter().next() {
+            Some((_, Ok(events))) => events,
+            Some((_, Err(error))) => return mark_check_of(&error),
+            None => return MarkCheck::Unknown,
+        };
+        let Some(event) = events.first() else {
+            return MarkCheck::Refuted;
+        };
+        let same_type = matches!(
+            (&event.event_type, mark.event_type),
+            (EventType::Put, crate::index::EventType::Put)
+                | (EventType::Del, crate::index::EventType::Del)
+        );
+        let same_hash = match (runs::entry_of(event), &mark.hash) {
+            (
+                crate::index::Entry::Record {
+                    hash: Some(read), ..
+                },
+                Some(marked),
+            ) => crate::index::short_hash(&read) == crate::index::short_hash(marked),
+            _ => true,
+        };
+        let holds =
+            event.cursor == mark.cursor.0 && event.path() == mark.path && same_type && same_hash;
+        if holds {
+            MarkCheck::Holds
+        } else {
+            MarkCheck::Refuted
+        }
+    }
+
+    /// One round: catches up the people not read yet, then reads every homeserver once, each on its own task.
+    /// Returns how each homeserver's run ended.
+    pub async fn round(
+        &self,
+        shutdown: &watch::Receiver<bool>,
+    ) -> BTreeMap<String, Result<RunOutcome, ReaderError>> {
+        self.recheck_marks().await;
+        // One try per person a round: a person whose catch-up failed waits for the next round.
+        let mut tried = HashSet::new();
+        self.catch_up_all(&mut tried).await;
+
+        let homeservers: Vec<String> = {
+            let state = self.state();
+            let mut homeservers: Vec<String> = state
+                .people
+                .values()
+                .filter(|person| person.caught_up)
+                .filter_map(|person| person.homeserver.clone())
+                .collect();
+            homeservers.sort();
+            homeservers.dedup();
+            homeservers
+        };
+
+        let mut tasks = JoinSet::new();
+        let mut outcomes = BTreeMap::new();
+        for homeserver in homeservers {
+            if self.hs_backoff.should_skip(&homeserver) {
+                debug!(homeserver, "Homeserver backing off; skipped this round");
+                continue;
+            }
+            let Ok(homeserver_id) = PubkyId::try_from(homeserver.as_str()) else {
+                continue;
+            };
+            let lookups = Arc::new(Lookups {
+                state: self.state.clone(),
+            });
+            let reader = KeyBasedReader {
+                homeserver_id,
+                limit: self.options.limit,
+                client: self.client.clone(),
+                users: lookups.clone(),
+                cursors: lookups.clone(),
+                reads_here: lookups.clone(),
+                events: lookups,
+                user_not_found_backoff: self.not_found.clone(),
+                user_resume_points: self.resume_points.clone(),
+                shutdown_rx: shutdown.clone(),
+                budget: self.options.budget,
+                grouped: true,
+                quiet: Some(self.quiet.clone()),
+                paths: Some(&SOCIAL_PATHS),
+            };
+            tasks.spawn(async move { (homeserver, reader.run().await) });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            let Ok((homeserver, outcome)) = joined else {
+                continue;
+            };
+            match &outcome {
+                Err(error) if error.should_not_retry_now() => {
+                    warn!(homeserver, ?error, "Homeserver run failed; backing off");
+                    self.hs_backoff.record_failure(&homeserver);
+                }
+                _ => self.hs_backoff.record_success(&homeserver),
+            }
+            outcomes.insert(homeserver, outcome);
+        }
+        // People the circles gained while reading are caught up now, so the next round reads them.
+        self.catch_up_all(&mut tried).await;
+        outcomes
+    }
+
+    /// Reads round after round until `shutdown` turns true.
+    pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
+        while !*shutdown.borrow() {
+            self.round(&shutdown).await;
+            tokio::select! {
+                _ = tokio::time::sleep(self.options.interval) => {}
+                _ = shutdown.changed() => {}
+            }
+        }
+    }
+
+    /// Catches up every person not read yet, until no circle gains anyone new.
+    async fn catch_up_all(&self, tried: &mut HashSet<String>) {
+        loop {
+            let waiting: Vec<String> = {
+                let state = self.state();
+                state
+                    .people
+                    .iter()
+                    .filter(|(person, known)| !known.caught_up && !tried.contains(*person))
+                    .filter(|(person, _)| state.store.users_of(person).next().is_some())
+                    .map(|(person, _)| person.clone())
+                    .collect()
+            };
+            if waiting.is_empty() {
+                return;
+            }
+            for person in waiting {
+                tried.insert(person.clone());
+                if let Err(error) = self.catch_up(&person).await {
+                    warn!(
+                        person,
+                        ?error,
+                        "Catching a person up failed; trying again next round"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Reads a person seen for the first time as pubky-app's crawler does: their graph whole, their activity newest
+    /// first back to the window's start. A homeserver or person backing off is left for a later round; a failure backs
+    /// them off as the loop would.
+    async fn catch_up(&self, person: &str) -> Result<(), ReaderError> {
+        let user: PublicKey = person
+            .parse()
+            .map_err(|_| ReaderError::Person(format!("{person} is not a public key")))?;
+        let known_home = {
+            let state = self.state();
+            state
+                .people
+                .get(person)
+                .and_then(|known| known.homeserver.clone())
+        };
+        let homeserver = match known_home {
+            Some(homeserver) => homeserver,
+            None => {
+                let record = self
+                    .client
+                    .resolve_own_record(&user)
+                    .await
+                    .map_err(|error| ReaderError::Person(format!("resolving {person}: {error}")))?;
+                let Some(homeserver) = record.homeserver() else {
+                    return Err(ReaderError::Person(format!(
+                        "{person} publishes no homeserver"
+                    )));
+                };
+                let signed_at = record.stored().map_or(0, |stored| {
+                    u64::try_from(stored.timestamp / 1000).unwrap_or(0)
+                });
+                let homeserver = homeserver.to_string();
+                self.state()
+                    .place(person, Some((homeserver.clone(), signed_at)));
+                homeserver
+            }
+        };
+        if self.hs_backoff.should_skip(&homeserver) || self.not_found.consume_skip(&user).await {
+            debug!(
+                person,
+                homeserver, "Backing off; caught up in a later round"
+            );
+            return Ok(());
+        }
+
+        let read = tokio::time::timeout(
+            self.options.budget,
+            self.read_whole(person, &user, &homeserver),
+        )
+        .await;
+        let caught = match read {
+            Ok(Ok(caught)) => {
+                self.not_found.record_success(&user).await;
+                caught
+            }
+            Ok(Err(error)) => {
+                if error.should_not_retry_now() {
+                    self.hs_backoff.record_failure(&homeserver);
+                } else if error.is_not_found() {
+                    self.not_found.record_failure(&user).await;
+                }
+                return Err(error);
+            }
+            Err(_) => {
+                return Err(ReaderError::Person(format!(
+                    "catching {person} up took over {:?}",
+                    self.options.budget
+                )))
+            }
+        };
+        debug!(
+            person,
+            homeserver,
+            graph_head = caught.graph_head,
+            activity_floor = caught.activity_floor,
+            activity_head = caught.activity_head,
+            "Caught a person up"
+        );
+
+        let mut state = self.state();
+        let known = state.people.entry(person.to_owned()).or_default();
+        // Moved or forgotten while reading: what was read belongs to a reading that no longer stands.
+        if known.homeserver.as_deref() != Some(homeserver.as_str()) || known.caught_up {
+            return Ok(());
+        }
+        known.caught_up = true;
+        known.graph_head = caught.graph_head;
+        known.activity_floor = caught.activity_floor;
+        known.activity_head = caught.activity_head;
+        known.runs.clear();
+        state.fold(person, caught.runs);
+        Ok(())
+    }
+
+    /// The reads of a catch-up, at most [`ReaderOptions::max_catch_up_events`] events, each page moving on.
+    async fn read_whole(
+        &self,
+        person: &str,
+        user: &PublicKey,
+        homeserver: &str,
+    ) -> Result<CaughtUp, ReaderError> {
+        let hs = PubkyId::try_from(homeserver)
+            .map_err(|_| ReaderError::Person(format!("{homeserver} is not a homeserver key")))?;
+        let limit = self.options.limit;
+        let too_many = || {
+            ReaderError::Person(format!(
+                "{person} has over {} events to catch up on",
+                self.options.max_catch_up_events
+            ))
+        };
+
+        // Their newest event: both groups are read at least up to it.
+        let newest = self
+            .read_one(&hs, user, None, &[PUBLIC_ROOT], 1, true)
+            .await?
+            .first()
+            .map_or(0, |event| event.cursor);
+
+        let mut events = Vec::new();
+        let mut graph_head = newest;
+        let mut cursor = None;
+        loop {
+            let page = self
+                .read_one(&hs, user, cursor, &GRAPH_PATHS, limit, false)
+                .await?;
+            check_page(homeserver, person, cursor, &page, false)?;
+            let full = page.len() == usize::from(limit);
+            if let Some(last) = page.last() {
+                graph_head = graph_head.max(last.cursor);
+                cursor = Some(last.cursor);
+            }
+            events.extend(page);
+            if events.len() > self.options.max_catch_up_events {
+                return Err(too_many());
+            }
+            if !full {
+                break;
+            }
+        }
+
+        let window_start = now_micros()
+            - i64::try_from(self.options.window_days * 86_400_000_000).unwrap_or(i64::MAX);
+        let mut activity_head = newest;
+        let mut activity_floor = 0;
+        let mut cursor = None;
+        'pages: loop {
+            let page = self
+                .read_one(&hs, user, cursor, &ACTIVITY_PATHS, limit, true)
+                .await?;
+            check_page(homeserver, person, cursor, &page, true)?;
+            let full = page.len() == usize::from(limit);
+            for event in page {
+                activity_head = activity_head.max(event.cursor);
+                cursor = Some(event.cursor);
+                let before_window = event.event_type == EventType::Put
+                    && written_at_micros(event.path()).is_some_and(|at| at < window_start);
+                if before_window {
+                    activity_floor = event.cursor;
+                    break 'pages;
+                }
+                events.push(event);
+            }
+            if events.len() > self.options.max_catch_up_events {
+                return Err(too_many());
+            }
+            if !full {
+                break;
+            }
+        }
+
+        let runs: Vec<Run> = [
+            run_of(person, homeserver, GRAPH_GROUP, 0, graph_head, &events),
+            run_of(
+                person,
+                homeserver,
+                ACTIVITY_GROUP,
+                activity_floor,
+                activity_head,
+                &events,
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        Ok(CaughtUp {
+            runs,
+            graph_head,
+            activity_floor,
+            activity_head,
+        })
+    }
+
+    /// One person's events under `paths` from `cursor`.
+    async fn read_one(
+        &self,
+        hs: &PubkyId,
+        user: &PublicKey,
+        cursor: Option<u64>,
+        paths: &[&str],
+        limit: u16,
+        reverse: bool,
+    ) -> Result<Vec<HsStreamEvent>, ReaderError> {
+        let read = self
+            .client
+            .events_under(hs, &[(user.clone(), cursor)], paths, limit, reverse)
+            .await?;
+        match read.users.into_iter().next() {
+            Some((_, events)) => Ok(events?),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+/// Takes what the loaded indexes hold of `person` as the reader's own reading of them: the union of every index's
+/// runs of them on the homeserver they are read on. They count as caught up when their graph reaches back to the
+/// stream's start and their activity has a range. Returns the users whose indexes it gave runs to.
+fn adopt(state: &mut State, person: &str) -> Vec<String> {
+    let Some(homeserver) = state
+        .people
+        .get(person)
+        .and_then(|known| known.homeserver.clone())
+    else {
+        return Vec::new();
+    };
+    let mut held: BTreeMap<String, Vec<Run>> = BTreeMap::new();
+    for seed in state
+        .store
+        .users_of(person)
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    {
+        let Some(loaded) = state.store.get(&seed) else {
+            continue;
+        };
+        for (key, runs) in loaded.index.runs_of(person) {
+            if key.homeserver == homeserver {
+                held.entry(key.group.clone())
+                    .or_default()
+                    .extend(runs.iter().cloned());
+            }
+        }
+    }
+    let mut compacted = BTreeMap::new();
+    for (group, runs) in held {
+        match compact_runs(&runs) {
+            Ok(runs) => {
+                compacted.insert(group, runs);
+            }
+            Err(error) => {
+                warn!(person, %error, "Users' indexes disagree about a person; reading them again");
+                return Vec::new();
+            }
+        }
+    }
+    let top = |group: &str| {
+        compacted
+            .get(group)
+            .and_then(|runs| coverage_of_runs(runs).ok())
+            .and_then(|coverage| coverage.last().copied())
+    };
+    let (Some(graph), Some(activity)) = (top(GRAPH_GROUP), top(ACTIVITY_GROUP)) else {
+        return Vec::new();
+    };
+    if graph.tail.0 != 0 {
+        return Vec::new();
+    }
+    let runs: Vec<Run> = compacted.values().flatten().cloned().collect();
+    if let Some(known) = state.people.get_mut(person) {
+        known.caught_up = true;
+        known.graph_head = graph.head.0;
+        known.activity_floor = activity.tail.0;
+        known.activity_head = activity.head.0;
+        known.runs = compacted;
+    }
+    // Every index whose circle holds them gets the union, which fills what one index missed.
+    let users: Vec<String> = state.store.users_of(person).map(str::to_owned).collect();
+    for user in &users {
+        if let Err(error) = state.store.add_runs(user, &runs) {
+            warn!(user, person, %error, "Runs contradict a user's index; left out of it");
+        }
+    }
+    users
+}
+
+/// The homeserver a person is read on, from the indexes, with when the PKARR record naming it was signed (ms): the
+/// newest resolution a writer recorded, else the one homeserver an index holds their graph on (signed at 0, unknown).
+fn home_of(store: &IndexStore, person: &str) -> Option<(String, u64)> {
+    let mut newest: Option<(u64, String)> = None;
+    let mut graph_on = None;
+    for seed in store.users_of(person) {
+        let Some(loaded) = store.get(seed) else {
+            continue;
+        };
+        if let Some(resolved) = loaded.index.resolved.get(person) {
+            if newest
+                .as_ref()
+                .is_none_or(|(signed_at, _)| resolved.signed_at > *signed_at)
+            {
+                newest = Some((resolved.signed_at, resolved.homeserver.clone()));
+            }
+        }
+        if let Some(homeserver) = loaded.index.graph_homeserver(person) {
+            graph_on = Some(homeserver.to_owned());
+        }
+    }
+    newest
+        .map(|(signed_at, homeserver)| (homeserver, signed_at))
+        .or(graph_on.map(|homeserver| (homeserver, 0)))
+}
+
+fn now_micros() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_micros()).unwrap_or(i64::MAX)
+        })
+}
+
+/// What a read failed on.
+#[derive(Debug, thiserror::Error)]
+pub enum ReaderError {
+    #[error(transparent)]
+    Homeserver(#[from] HsError),
+    #[error("{hs_id} sent {user_id} an event at {cursor}, at or below {cursor_floor}")]
+    OutOfOrder {
+        hs_id: String,
+        user_id: String,
+        cursor: u64,
+        cursor_floor: u64,
+    },
+    #[error("{hs_id} sent, on {expected_user_id}'s stream, an event of {event_user_id}")]
+    UserIdMismatch {
+        hs_id: String,
+        expected_user_id: String,
+        event_user_id: String,
+    },
+    #[error("{0}")]
+    Person(String),
+}
+
+impl ReadError for ReaderError {
+    /// A failed `/events-stream` stops the homeserver's run, as in the watcher: the homeserver is down, not the
+    /// person.
+    fn should_not_retry_now(&self) -> bool {
+        let Self::Homeserver(error) = self else {
+            return false;
+        };
+        error.op == HsOp::UserEvents
+            && matches!(
+                error.kind,
+                HsErrorKind::ServerError(..)
+                    | HsErrorKind::Transport(_)
+                    | HsErrorKind::Timeout
+                    | HsErrorKind::RateLimited(_)
+            )
+    }
+
+    fn is_not_found(&self) -> bool {
+        matches!(self, Self::Homeserver(error) if matches!(error.kind, HsErrorKind::NotFound(_)))
+    }
+
+    fn cursor_out_of_order(hs_id: &str, user_id: &str, cursor: u64, cursor_floor: u64) -> Self {
+        Self::OutOfOrder {
+            hs_id: hs_id.into(),
+            user_id: user_id.into(),
+            cursor,
+            cursor_floor,
+        }
+    }
+
+    fn user_id_mismatch(hs_id: &str, expected_user_id: &str, event_user_id: String) -> Self {
+        Self::UserIdMismatch {
+            hs_id: hs_id.into(),
+            expected_user_id: expected_user_id.into(),
+            event_user_id,
+        }
+    }
+}
+
+/// The loop's lookups, answered from the reader's memory.
+struct Lookups {
+    state: Arc<Mutex<State>>,
+}
+
+impl Lookups {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[async_trait::async_trait]
+impl HomeserverUsers<ReaderError> for Lookups {
+    async fn users_on(&self, hs_id: &str) -> Result<Vec<String>, ReaderError> {
+        let state = self.state();
+        let mut people: Vec<String> = state
+            .people
+            .iter()
+            .filter(|(person, known)| {
+                known.caught_up
+                    && known.homeserver.as_deref() == Some(hs_id)
+                    && state.store.users_of(person).next().is_some()
+            })
+            .map(|(person, _)| person.clone())
+            .collect();
+        people.sort();
+        Ok(people)
+    }
+}
+
+#[async_trait::async_trait]
+impl UserCursors<ReaderError> for Lookups {
+    async fn read(&self, user_ids: &[&str], _hs_id: &str) -> Result<Vec<u64>, ReaderError> {
+        let mut state = self.state();
+        Ok(user_ids
+            .iter()
+            .map(|person| {
+                let known = state.people.entry((*person).to_owned()).or_default();
+                known.from = known.resume();
+                known.pending.clear();
+                known.from
+            })
+            .collect())
+    }
+
+    /// Folds the events handled since the run read `user_id` from into runs `(from, cursor]` of both groups (the
+    /// activity one above the window's floor), into every index whose circle holds them.
+    async fn write(&self, user_id: &str, hs_id: &str, cursor: u64) -> Result<(), ReaderError> {
+        let mut state = self.state();
+        let Some(known) = state.people.get_mut(user_id) else {
+            return Ok(());
+        };
+        let events = std::mem::take(&mut known.pending);
+        // Forgotten or moved during the run: the reading these events continue no longer stands.
+        if !known.caught_up || known.homeserver.as_deref() != Some(hs_id) {
+            return Ok(());
+        }
+        let from = known.from;
+        let activity_tail = from.max(known.activity_floor);
+        let runs: Vec<Run> = [
+            run_of(user_id, hs_id, GRAPH_GROUP, from, cursor, &events),
+            run_of(
+                user_id,
+                hs_id,
+                ACTIVITY_GROUP,
+                activity_tail,
+                cursor,
+                &events,
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        known.graph_head = known.graph_head.max(cursor);
+        known.activity_head = known.activity_head.max(cursor);
+        known.from = cursor;
+        state.fold(user_id, runs);
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl ReadsHere<ReaderError> for Lookups {
+    async fn reads_here(&self, user_id: &str, hs_id: &PubkyId) -> Result<bool, ReaderError> {
+        let state = self.state();
+        Ok(state
+            .people
+            .get(user_id)
+            .and_then(|known| known.homeserver.as_deref())
+            == Some(hs_id.as_ref()))
+    }
+}
+
+#[async_trait::async_trait]
+impl UserEvents<ReaderError> for Lookups {
+    async fn handle(
+        &self,
+        _hs_id: &str,
+        user_id: &str,
+        event: &HsStreamEvent,
+    ) -> Result<(), ReaderError> {
+        if group_of(event.path()).is_none() {
+            return Ok(());
+        }
+        if let Some(known) = self.state().people.get_mut(user_id) {
+            known.pending.push(event.clone());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    use nexus_hs_reader::homeserver::GroupedEvents;
+    use nexus_hs_reader::pkdns::{PkdnsHomeserverResolver, PkdnsRecord};
+    use nexus_hs_reader::PubkyClientResult;
+    use pubky::{Keypair, PubkyResource};
+
+    use super::*;
+    use crate::index::{Cursor, Entry, HomeserverRow, Resolved};
+    use crate::store::FOLLOWS_PREFIX;
+
+    /// Every read times out.
+    const TIMEOUT: u8 = 0;
+    /// Every read answers with one event that is not the one asked for.
+    const OTHER_EVENT: u8 = 1;
+    /// Every read answers with the same full page.
+    const REPEAT: u8 = 2;
+    /// Every read answers with no events: full, as if another user filled the limit, or not.
+    const EMPTY_FULL: u8 = 3;
+    const EMPTY: u8 = 4;
+
+    /// A homeserver client answering every stream read as `mode` says, counting the reads.
+    struct Scripted {
+        mode: AtomicU8,
+        reads: AtomicUsize,
+    }
+
+    impl Scripted {
+        fn new(mode: u8) -> Arc<Self> {
+            Arc::new(Self {
+                mode: AtomicU8::new(mode),
+                reads: AtomicUsize::new(0),
+            })
+        }
+
+        fn answer(
+            &self,
+            hs: &PubkyId,
+            users: &[PublicKey],
+            limit: u16,
+        ) -> Result<GroupedEvents, HsError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let (count, full) = match self.mode.load(Ordering::SeqCst) {
+                TIMEOUT => {
+                    return Err(HsError::new(hs, HsOp::UserEvents, HsErrorKind::Timeout));
+                }
+                OTHER_EVENT => (1, false),
+                REPEAT => (u64::from(limit), true),
+                EMPTY_FULL => (0, true),
+                _ => (0, false),
+            };
+            let page = |user: &PublicKey| -> Vec<HsStreamEvent> {
+                (1..=count)
+                    .map(|cursor| {
+                        let path = format!("{FOLLOWS_PREFIX}x{cursor}.json");
+                        let resource = PubkyResource::new(user.clone(), path).unwrap();
+                        HsStreamEvent::new(EventType::Put, &resource, cursor)
+                    })
+                    .collect()
+            };
+            Ok(GroupedEvents {
+                users: users
+                    .iter()
+                    .map(|user| (user.clone(), Ok(page(user))))
+                    .collect(),
+                full,
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PkdnsHomeserverResolver for Scripted {
+        async fn resolve_record(&self, _: &PublicKey) -> PubkyClientResult<PkdnsRecord> {
+            Ok(PkdnsRecord::Missing)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HomeserverClient for Scripted {
+        async fn poll_events(&self, _: &PubkyId, _: u64, _: u16) -> Result<Vec<String>, HsError> {
+            unimplemented!()
+        }
+
+        async fn user_events(
+            &self,
+            _: &PubkyId,
+            _: &PublicKey,
+            _: u64,
+            _: u16,
+        ) -> Result<Vec<HsStreamEvent>, HsError> {
+            unimplemented!()
+        }
+
+        async fn user_events_grouped(
+            &self,
+            hs: &PubkyId,
+            users: &[(PublicKey, u64)],
+            limit: u16,
+        ) -> Result<GroupedEvents, HsError> {
+            let users: Vec<PublicKey> = users.iter().map(|(user, _)| user.clone()).collect();
+            self.answer(hs, &users, limit)
+        }
+
+        async fn events_under(
+            &self,
+            hs: &PubkyId,
+            users: &[(PublicKey, Option<u64>)],
+            _: &[&str],
+            limit: u16,
+            _: bool,
+        ) -> Result<GroupedEvents, HsError> {
+            let users: Vec<PublicKey> = users.iter().map(|(user, _)| user.clone()).collect();
+            self.answer(hs, &users, limit)
+        }
+
+        async fn get_resource(&self, _: &PubkyId, _: &PubkyResource) -> Result<Vec<u8>, HsError> {
+            unimplemented!()
+        }
+
+        async fn get_blob(
+            &self,
+            _: Option<&PubkyId>,
+            _: &PubkyResource,
+        ) -> Result<Vec<u8>, HsError> {
+            unimplemented!()
+        }
+    }
+
+    fn key() -> String {
+        Keypair::random().public_key().z32()
+    }
+
+    fn follows(author: &str, homeserver: &str, head: u64, followees: &[&str]) -> Run {
+        Run {
+            author: author.into(),
+            homeserver: homeserver.into(),
+            group: GRAPH_GROUP.into(),
+            tail: Cursor(0),
+            head: Cursor(head),
+            entries: followees
+                .iter()
+                .map(|followee| Entry::Record {
+                    path: format!("{FOLLOWS_PREFIX}{followee}.json"),
+                    cursor: Cursor(1),
+                    hash: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn reader(client: Arc<Scripted>) -> NookReader {
+        let options = ReaderOptions {
+            limit: 2,
+            ..ReaderOptions::default()
+        };
+        NookReader::new(client, options, 2)
+    }
+
+    /// `person` as already read on `homeserver`, with `runs`, and held in their own index so the reader keeps them.
+    fn caught_up(reader: &NookReader, person: &str, homeserver: &str, runs: Vec<Run>) {
+        let mut state = reader.state();
+        state.store.insert(UserIndex::empty(person));
+        let mut held: BTreeMap<String, Vec<Run>> = BTreeMap::new();
+        for run in runs {
+            held.entry(run.group.clone()).or_default().push(run);
+        }
+        state.people.insert(
+            person.to_owned(),
+            Person {
+                homeserver: Some(homeserver.to_owned()),
+                caught_up: true,
+                graph_head: 5,
+                activity_head: 5,
+                runs: held,
+                ..Person::default()
+            },
+        );
+    }
+
+    fn circle(reader: &NookReader, seed: &str) -> Vec<String> {
+        reader.with_store(|store| store.get(seed).unwrap().circle.keys().cloned().collect())
+    }
+
+    /// A slow homeserver at load time keeps a user's runs; once it answers without the marked event, every index
+    /// drops what it holds of it.
+    #[tokio::test]
+    async fn a_failed_mark_check_keeps_the_runs_and_a_refuted_one_drops_them() {
+        let client = Scripted::new(TIMEOUT);
+        let reader = reader(client.clone());
+        let (alice, carol, hs) = (key(), key(), key());
+        let follow = format!("{FOLLOWS_PREFIX}{carol}.json");
+        let mut index = UserIndex::empty(&alice);
+        index
+            .add_runs(&[follows(&alice, &hs, 5, &[&carol])])
+            .unwrap();
+        index.homeservers.insert(
+            hs.clone(),
+            HomeserverRow {
+                homeserver: hs.clone(),
+                epoch: "epoch".into(),
+                mark: Some(Mark {
+                    cursor: Cursor(5),
+                    author: alice.clone(),
+                    event_type: crate::index::EventType::Put,
+                    path: follow,
+                    hash: None,
+                }),
+            },
+        );
+
+        reader.add_user(index).await;
+        let runs = |reader: &NookReader| {
+            reader.with_index(&alice, |index| index.unwrap().runs_of(&alice).count())
+        };
+        assert_eq!(runs(&reader), 1, "a timed-out check refutes nothing");
+        assert_eq!(reader.pending_marks().len(), 1);
+        assert!(circle(&reader, &alice).contains(&carol));
+
+        client.mode.store(OTHER_EVENT, Ordering::SeqCst);
+        reader.recheck_marks().await;
+        assert_eq!(
+            runs(&reader),
+            0,
+            "the homeserver no longer holds the marked event"
+        );
+        assert!(reader.pending_marks().is_empty());
+        assert!(!circle(&reader, &alice).contains(&carol));
+    }
+
+    /// A homeserver serving the same full page again stops the catch-up instead of filling memory.
+    #[tokio::test]
+    async fn a_repeated_page_stops_a_catch_up() {
+        let client = Scripted::new(REPEAT);
+        let reader = reader(client.clone());
+        let (carol, hs) = (key(), key());
+        {
+            let mut state = reader.state();
+            state.store.insert(UserIndex::empty(&carol));
+            state.place(&carol, Some((hs.clone(), 0)));
+        }
+        let error = reader.catch_up(&carol).await.unwrap_err();
+        assert!(matches!(error, ReaderError::OutOfOrder { .. }), "{error:?}");
+        assert!(client.reads.load(Ordering::SeqCst) <= 3);
+    }
+
+    /// A catch-up that fails backs its homeserver off, and a homeserver backing off is not asked at all.
+    #[tokio::test]
+    async fn catch_up_follows_the_homeserver_backoff() {
+        let client = Scripted::new(TIMEOUT);
+        let reader = reader(client.clone());
+        let (carol, hs) = (key(), key());
+        {
+            let mut state = reader.state();
+            state.store.insert(UserIndex::empty(&carol));
+            state.place(&carol, Some((hs.clone(), 0)));
+        }
+        assert!(reader.catch_up(&carol).await.is_err());
+        assert!(reader.hs_backoff.should_skip(&hs));
+
+        let reads = client.reads.load(Ordering::SeqCst);
+        assert!(reader.catch_up(&carol).await.is_ok());
+        assert_eq!(
+            client.reads.load(Ordering::SeqCst),
+            reads,
+            "a backing-off homeserver is not asked"
+        );
+        assert!(!reader.state().people[&carol].caught_up);
+    }
+
+    /// A user added later, following someone the reader already holds, gains the people behind them too.
+    #[tokio::test]
+    async fn a_late_user_gains_the_people_behind_a_person_already_read() {
+        let reader = reader(Scripted::new(TIMEOUT));
+        let (alice, carol, dave, hs) = (key(), key(), key(), key());
+        caught_up(
+            &reader,
+            &carol,
+            &hs,
+            vec![follows(&carol, &hs, 5, &[&dave])],
+        );
+
+        let mut index = UserIndex::empty(&alice);
+        index
+            .add_runs(&[follows(&alice, &hs, 5, &[&carol])])
+            .unwrap();
+        reader.add_user(index).await;
+        let circle = circle(&reader, &alice);
+        assert!(
+            circle.contains(&carol) && circle.contains(&dave),
+            "{circle:?}"
+        );
+    }
+
+    /// Dropping the homeserver a person's graph was used from brings their graph on another homeserver into use: the
+    /// people it follows join the circle and are read.
+    #[tokio::test]
+    async fn a_dropped_homeserver_reads_the_people_behind_the_graph_left() {
+        let reader = reader(Scripted::new(TIMEOUT));
+        let (alice, carol, dave, erin) = (key(), key(), key(), key());
+        let (home, chosen, other) = (key(), key(), key());
+        let mut index = UserIndex::empty(&alice);
+        index
+            .add_runs(&[
+                follows(&alice, &home, 5, &[&carol]),
+                follows(&carol, &chosen, 5, &[&dave]),
+                follows(&carol, &other, 5, &[&erin]),
+            ])
+            .unwrap();
+        index.resolved.insert(
+            carol.clone(),
+            Resolved {
+                homeserver: chosen.clone(),
+                signed_at: 10,
+                resolved_at: 10,
+            },
+        );
+        reader.add_user(index).await;
+        assert!(circle(&reader, &alice).contains(&dave));
+
+        reader.state().forget_homeserver(&chosen);
+        let circle = circle(&reader, &alice);
+        assert!(
+            circle.contains(&erin) && !circle.contains(&dave),
+            "{circle:?}"
+        );
+        assert!(
+            reader.state().people.contains_key(&erin),
+            "a person who joins a circle is someone the reader reads"
+        );
+    }
+
+    /// An index recording that a person moved, signed after the record they are read by, moves them.
+    #[tokio::test]
+    async fn a_newer_resolution_moves_a_person() {
+        let reader = reader(Scripted::new(TIMEOUT));
+        let (bob, carol, old, new) = (key(), key(), key(), key());
+        caught_up(&reader, &carol, &old, Vec::new());
+
+        let mut index = UserIndex::empty(&bob);
+        index
+            .add_runs(&[follows(&bob, &old, 5, &[&carol])])
+            .unwrap();
+        index.resolved.insert(
+            carol.clone(),
+            Resolved {
+                homeserver: new.clone(),
+                signed_at: 10,
+                resolved_at: 10,
+            },
+        );
+        reader.add_user(index).await;
+        let state = reader.state();
+        let known = &state.people[&carol];
+        assert_eq!(known.homeserver.as_deref(), Some(new.as_str()));
+        assert!(
+            !known.caught_up,
+            "read again from the start on the new homeserver"
+        );
+    }
+
+    /// The Nook's own users are read every round, however quiet; the people in their circles back off.
+    #[tokio::test]
+    async fn the_nooks_own_users_are_never_quiet() {
+        let reader = reader(Scripted::new(EMPTY));
+        let (alice, hs) = (key(), key());
+        caught_up(&reader, &alice, &hs, Vec::new());
+        reader.add_user(UserIndex::empty(&alice)).await;
+        let (_stop, shutdown) = watch::channel(false);
+        for _ in 0..3 {
+            reader.round(&shutdown).await;
+        }
+        let alice_pk: PublicKey = alice.parse().unwrap();
+        assert!(!reader.quiet.consume_skip(&alice_pk).await);
+    }
+
+    /// A user a capped grouped response brought nothing of is not taken for quiet; one an uncapped response brought
+    /// nothing of is.
+    #[tokio::test]
+    async fn only_an_uncapped_empty_read_counts_as_quiet() {
+        for (mode, quiet) in [(EMPTY_FULL, false), (EMPTY, true)] {
+            let reader = reader(Scripted::new(mode));
+            let (carol, hs) = (key(), key());
+            caught_up(&reader, &carol, &hs, Vec::new());
+            let (_stop, shutdown) = watch::channel(false);
+            let outcomes = reader.round(&shutdown).await;
+            assert!(outcomes.values().all(Result::is_ok), "{outcomes:?}");
+            let carol_pk: PublicKey = carol.parse().unwrap();
+            assert_eq!(
+                reader.quiet.consume_skip(&carol_pk).await,
+                quiet,
+                "mode {mode}"
+            );
+        }
+    }
+}
