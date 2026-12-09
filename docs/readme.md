@@ -23,7 +23,7 @@ How and when to write one is in [adr/README.md](adr/README.md).
 | Guide | For | Covers |
 |---|---|---|
 | [development.md](guides/development.md) | Contributors | The local databases, running Nexus, the mock data, the tests and the benchmarks |
-| [homeservers.md](guides/homeservers.md) | Operators | How the watcher indexes the primary homeserver and externally-hosted users, resolves each user's homeserver and retries events, with the config fields, metrics and alerts of each |
+| [homeservers.md](guides/homeservers.md) | Operators | How the watcher indexes every homeserver by user key, resolves each user's homeserver and retries events, with the config fields, metrics and alerts of each |
 | [jobs.md](guides/jobs.md) | Operators | The jobs `nexusd` runs on a schedule or on demand, and how to configure them |
 | [migrations.md](guides/migrations.md) | Operators, contributors | Running the pending migrations before a release, how the phases advance, and writing a new migration |
 | [observability.md](guides/observability.md) | Operators | OTLP telemetry, the local Grafana stack, the alerting rules, SigNoz |

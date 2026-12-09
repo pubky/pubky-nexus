@@ -61,7 +61,7 @@ impl UserHsCursor {
     /// Advances a user's event cursor for `hs_id`, rejecting a value that would
     /// move it backward.
     ///
-    /// Read-then-write is not atomic but is race-free in practice: the external-HS
+    /// Read-then-write is not atomic but is race-free in practice: the key-based
     /// event processor is its only caller, and it writes a given `(user_id, hs_id)`
     /// pair from one run at a time (users are processed sequentially within a run,
     /// and the watcher waits for each run to end before starting the next).
@@ -84,10 +84,10 @@ impl UserHsCursor {
     ///
     /// Seeded atomically (`ZADD NX`) rather than under [`Self::write`]'s
     /// single-writer invariant, which does not reach here: the caller is the user
-    /// ingestor, running on the primary-HS and retry-processor tasks, and it
-    /// publishes the user's `HOSTED_BY` edge before seeding — so the concurrent
-    /// external-HS task can fetch, index and `write` a real cursor in between. A
-    /// read-then-write would clobber that with 0 and re-index the user's history.
+    /// ingestor, running on the retry-processor task and in the API as well as on the
+    /// key-based task, and it publishes the user's `HOSTED_BY` edge before seeding —
+    /// so the key-based task can fetch, index and `write` a real cursor in between.
+    /// A read-then-write would clobber that with 0 and re-index the user's history.
     pub async fn init(user_id: &str, hs_id: &str) -> RedisResult<()> {
         let key = user_hs_cursor_key(user_id);
         Self::add_index_sorted_set_if_absent(&key, 0.0, hs_id, None).await

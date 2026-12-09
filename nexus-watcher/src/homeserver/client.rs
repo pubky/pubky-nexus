@@ -62,8 +62,7 @@ impl From<pubky::Event> for HsStreamEvent {
 /// its owner's key.
 ///
 /// It also resolves the homeserver a user publishes ([`PkdnsHomeserverResolver`]), for the
-/// user ingestor, the periodic user-to-homeserver resolver, and the primary homeserver's
-/// processor, which checks users without a `HOSTED_BY` edge.
+/// user ingestor and the periodic user-to-homeserver resolver.
 #[async_trait::async_trait]
 pub trait HomeserverClient: PkdnsHomeserverResolver + Send + Sync + 'static {
     /// Per-user `GET /events-stream?user=<pk>:<cursor>&limit=&path=/pub/`, not live.

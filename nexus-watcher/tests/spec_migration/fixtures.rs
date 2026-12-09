@@ -38,7 +38,7 @@ pub struct Neighbourhood {
 }
 
 impl Neighbourhood {
-    /// Alice on the external homeserver, read per user, and Bob on the primary, read in bulk,
+    /// Alice on the external homeserver and Bob on the primary, both read per user,
     /// all of it written through `pubky.app` and indexed by nexus, nothing left to retry.
     pub async fn build(test: &SpecMigrationTest) -> Result<Self> {
         let alice = test.user("Alice", &test.external).await?;

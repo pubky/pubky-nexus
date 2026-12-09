@@ -26,7 +26,7 @@ use crate::events::inputs::{FileInput, ResourceKey};
 /// `.tmp` beside the variants, which it sweeps by age and treats as its own.
 const V1_TEMP_DIR: &str = ".tmp";
 
-/// Distinguishes the temp files of the loops (primary, external, retry) that may write one file
+/// Distinguishes the temp files of the loops (key-based, retry) that may write one file
 /// at once in this process; the process id separates processes sharing the folder.
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
