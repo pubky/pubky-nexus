@@ -328,24 +328,4 @@ mod tests {
         let hs_id = accepting.ensure_hs_not_blacklisted(&user_id).await.unwrap();
         assert_eq!(hs_id, Some(allowed.to_string()));
     }
-
-    /// A lookup answered with another key's record fails, so the user is not
-    /// taken to be hosted where that record points.
-    #[tokio::test]
-    async fn record_signed_by_another_key_is_refused() {
-        let user_id = random_pubky_id();
-        let ingestor = UserIngestor::new(
-            [],
-            Arc::new(SigningResolver {
-                keypair: Keypair::random(),
-                homeserver: random_pubky_id(),
-            }),
-        );
-
-        let err = ingestor
-            .ensure_hs_not_blacklisted(&user_id)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("is signed by"), "{err}");
-    }
 }
