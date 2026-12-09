@@ -17,7 +17,7 @@ use pubky_social_specs::PubkyId;
 use tokio::sync::watch::Receiver;
 use tracing::{debug, error, info, warn};
 
-use super::homeserver::HsMapping;
+use super::hs_mapping::HsMapping;
 use super::{RunOutcome, TEventProcessor};
 use crate::events::retry::RetryScheduler;
 use crate::events::EventHandler;
