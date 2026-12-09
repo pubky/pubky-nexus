@@ -82,13 +82,10 @@ impl TryFrom<&SignedPacket> for StoredRecord {
 /// failure: that is [`PkdnsRecord::Missing`].
 #[derive(Debug, thiserror::Error)]
 pub enum PkdnsLookupError {
-    /// The lookup failed: no DHT node or relay gave a usable answer.
+    /// The lookup failed: no DHT node or relay gave a usable answer, or the answer is a
+    /// packet signed by another key than the user's, which the client refuses.
     #[error("Pkarr failed: {0}")]
     LookupFailed(#[from] pubky_watcher::PkdnsLookupError),
-
-    /// The answer is a packet signed by another key than the user's.
-    #[error("Request failed: PKDNS answer for {user} is signed by {signer}")]
-    SignedByAnotherKey { user: String, signer: String },
 }
 
 /// Resolves a user's currently published homeserver from PKDNS/DHT.
@@ -100,15 +97,11 @@ pub trait PkdnsHomeserverResolver: Send + Sync {
     /// Looks up the PKDNS record of `user_pk`.
     async fn resolve_record(&self, user_pk: &PublicKey) -> Result<PkdnsRecord, PkdnsLookupError>;
 
-    /// Looks up the PKDNS record of `user_pk`, refusing a packet nexus cannot
-    /// apply:
-    /// - One signed by another key fails the lookup. pkarr 6.0.1 on mainline
-    ///   6.2.0 checks a DHT answer against the key the answer carries, not the
-    ///   key asked for, so any DHT node can answer with another key's packet.
-    /// - One whose timestamp does not fit the graph counts as no record. pkarr
-    ///   reads a DHT item's `seq` as a `u64`, so an item signed with a negative
-    ///   `seq` arrives with such a timestamp; its signature does not verify as a
-    ///   pkarr packet, so it could not be kept as proof either.
+    /// Looks up the PKDNS record of `user_pk` (the client refuses one signed by
+    /// another key). A packet whose timestamp does not fit the graph counts as
+    /// no record. pkarr reads a DHT item's `seq` as a `u64`, so an item signed
+    /// with a negative `seq` arrives with such a timestamp; its signature does
+    /// not verify as a pkarr packet, so it could not be kept as proof either.
     async fn resolve_own_record(
         &self,
         user_pk: &PublicKey,
@@ -117,12 +110,6 @@ pub trait PkdnsHomeserverResolver: Send + Sync {
         let PkdnsRecord::Published(packet) = &record else {
             return Ok(record);
         };
-        if packet.public_key() != *user_pk.as_inner() {
-            return Err(PkdnsLookupError::SignedByAnotherKey {
-                user: user_pk.z32(),
-                signer: packet.public_key().to_z32(),
-            });
-        }
         if StoredRecord::try_from(packet).is_err() {
             tracing::warn!(
                 user_id = %user_pk.z32(),
@@ -292,37 +279,6 @@ mod tests {
         async fn resolve_record(&self, _: &PublicKey) -> Result<PkdnsRecord, PkdnsLookupError> {
             Ok(self.0.clone())
         }
-    }
-
-    /// A lookup answered with another key's packet fails; the user's own packet
-    /// and a missing record pass through.
-    #[tokio::test]
-    async fn own_record_refuses_another_key() {
-        let user = Keypair::random();
-        let homeserver = random_pubky_id();
-
-        let foreign = FixedRecordResolver(PkdnsRecord::Published(signed_packet_naming(
-            &Keypair::random(),
-            Some(&homeserver),
-            42,
-        )));
-        assert!(foreign
-            .resolve_own_record(&user.public_key())
-            .await
-            .is_err());
-
-        let own_record = PkdnsRecord::Published(signed_packet_naming(&user, Some(&homeserver), 42));
-        let own = FixedRecordResolver(own_record.clone());
-        assert_eq!(
-            own.resolve_own_record(&user.public_key()).await.ok(),
-            Some(own_record)
-        );
-
-        let missing = FixedRecordResolver(PkdnsRecord::Missing);
-        assert_eq!(
-            missing.resolve_own_record(&user.public_key()).await.ok(),
-            Some(PkdnsRecord::Missing)
-        );
     }
 
     /// The user's own packet with a timestamp past `i64::MAX` is not stored,

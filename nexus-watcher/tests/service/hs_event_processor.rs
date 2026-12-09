@@ -611,41 +611,6 @@ async fn test_failed_homeserver_lookup_processes_event() -> Result<()> {
     Ok(())
 }
 
-#[tokio_shared_rt::test(shared)]
-async fn test_answer_signed_by_another_key_processes_event() -> Result<()> {
-    setup().await?;
-
-    // The lookup for the event's author is answered with another user's record, which
-    // names another homeserver. `resolve_own_record` refuses it, so it must not skip the event.
-    let uri = post_uri_builder(random_user_id(), "foreignanswer".to_string());
-
-    let store = new_in_memory_store();
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let handler = create_mock_handler(Ok(()), None);
-    let processor = build_processor_at_cursor_with_client(
-        10,
-        MockHomeserverClient::default().with_homeserver_of(Keypair::random(), random_pubky_id()),
-        store.clone(),
-        handler.clone(),
-        shutdown_rx,
-    )
-    .await?;
-
-    processor
-        .process_event_lines(vec![format!("DEL {uri}"), "cursor: 11".to_string()])
-        .await?;
-
-    assert_eq!(
-        handler.get_handle_count(),
-        1,
-        "An answer signed by another key must not make the event skipped"
-    );
-    assert_eq!(stored_cursor(&processor.homeserver.id).await?, 11);
-
-    let _ = shutdown_tx.send(true);
-    Ok(())
-}
-
 // ============================================================================
 // HOSTED_BY guard: the mapping is cached for the processor's lifetime
 // The first event resolves the user's mapping and caches it; later events reuse

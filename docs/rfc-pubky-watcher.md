@@ -286,10 +286,12 @@ Why each choice:
 
   Rejected: `main`'s `Option<&PublicKey>` argument, and a `ReadFrom` enum. Both hide at the call
   site which Homeserver is asked.
-- **The PKDNS lookup returns the signed packet, not only the key.** The caller can keep it,
-  check who signed it and when, and refuse an older answer that is replayed or lagging.
+- **The PKDNS lookup returns the signed packet, not only the key.** The caller can keep it as
+  proof and refuse an older answer that is replayed or lagging (`SignedPacket::more_recent_than`).
   `published_homeserver(&packet)` reads the Homeserver pubkey it names. `None` means no record,
   never an unknown: a DHT or relay failure is a `PkdnsLookupError`.
+- **The PKDNS lookup refuses a packet signed by another key**, as a `PkdnsLookupError`, so no
+  Indexer has to check the signer. Rejected: leaving that check to each caller, as Nexus did.
 - **The Client is built from plain values.** An Indexer passes its own settings without setting
   up the SDK. The crate takes no config type.
 - **A rate-limited stream Read is sent again by the Client.** Up to three more times, after 1,
@@ -532,7 +534,7 @@ One typed `thiserror` error per layer. No catch-all variant.
 |---|---|---|
 | `ClientError` | The SDK could not build its HTTP or PKARR client. Opaque | `WatcherClient` constructors |
 | `HsError { hs, op, kind }` | A Read of a Homeserver failed: which Homeserver, which Read (`HsOp`), why (`HsErrorKind`) | The three Homeserver Reads |
-| `PkdnsLookupError` | No DHT node or relay gave a usable answer. Opaque | `PkdnsLookup` |
+| `PkdnsLookupError` | No DHT node or relay gave a usable answer, or the answer is signed by another key. Opaque | `PkdnsLookup` |
 | `ProtocolViolation` | A Homeserver's answer broke a rule | The Protocol checks |
 | `ConfigError` | A builder refused to build a Consumer | `build()` |
 | `WatcherError<Err>` | A Consumer's Run failed; `Err` is the Handler's own error | `FeedConsumer::run`, `StreamConsumer::run` |

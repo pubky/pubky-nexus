@@ -14,6 +14,7 @@ use super::fetch::{
     fetch_capped, read_stream_capped, MAX_ERROR_BODY, MAX_EVENTS_BODY, MAX_RESOURCE_SIZE,
     MAX_STREAM_EVENT_SIZE,
 };
+use super::pkdns_lookup::own_record;
 use super::{ClientError, EventType, HsError, HsErrorKind, HsOp, PkdnsLookup, PkdnsLookupError};
 
 /// The blob cap of a Client that sets none ([`WatcherClient::with_max_file_size`]): 100 MiB,
@@ -448,7 +449,7 @@ impl PkdnsLookup for WatcherClient {
             .resolve(user_pubkey, ResolvePolicy::CacheFirst)
             .await
         {
-            Ok(packet) => Ok(Some(packet)),
+            Ok(packet) => own_record(user_pubkey, packet).map(Some),
             Err(PkarrResolveError::NotFound) => Ok(None),
             Err(e) => Err(PkdnsLookupError::new(e)),
         }
