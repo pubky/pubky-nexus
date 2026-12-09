@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::index::{InvalidIndexInput, Run};
 
 pub use circles::{followee_of, FOLLOWS_PREFIX, GRAPH_GROUP};
-pub use files::{IndexFiles, MemoryFiles, SessionFiles};
+pub use files::{FileLock, IndexFiles, IndexWrites, MemoryFiles, SessionFiles, WriteError};
 pub use user_index::{LoadReport, ScopeKey, UserIndex};
 
 /// How far circles reach by default: the user, their follows, and the follows of those.
