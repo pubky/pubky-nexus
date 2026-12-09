@@ -95,13 +95,7 @@ mod tests {
 
         assert!(!c.stack.net.testnet);
         assert_eq!(c.stack.net.testnet_host, "localhost");
-        assert_eq!(
-            c.watcher.homeserver,
-            PubkyId::try_from("8um71us3fyw6h8wbcxb5ar3rwusy1a6u49956ikzojg3gcwd1dty").unwrap()
-        );
-        assert_eq!(c.watcher.events_limit, 50);
         assert_eq!(c.watcher.key_based_events_limit, 50);
-        assert_eq!(c.watcher.primary_hs_monitoring_interval_ms, 5_000);
         assert_eq!(c.watcher.external_hs_monitoring_interval_ms, 5_000);
         assert_eq!(c.watcher.hs_resolver_interval_ms, 10_000);
         assert_eq!(c.watcher.retry_processor_interval_ms, 10_000);
@@ -531,36 +525,25 @@ mod tests {
         assert_eq!(config.stack.net.pubky_http_request_timeout_secs, 300);
     }
 
-    /// Legacy `watcher_sleep` / `hs_resolver_sleep` field names (renamed to
-    /// `*_interval_ms` to clarify they are scheduling intervals, not post-run
-    /// sleeps) must still parse via serde aliases.
+    /// The legacy `hs_resolver_sleep` field name (renamed to `hs_resolver_interval_ms`
+    /// to clarify it is a scheduling interval, not a post-run sleep) must still parse
+    /// via its serde alias.
     #[test]
-    fn test_legacy_watcher_interval_aliases_still_parse() {
-        let toml = DEFAULT_CONFIG_TOML
-            .replace(
-                "primary_hs_monitoring_interval_ms = 5000",
-                "watcher_sleep = 7000",
-            )
-            .replace(
-                "hs_resolver_interval_ms = 10000",
-                "hs_resolver_sleep = 20000",
-            );
-
-        let c = DaemonConfig::try_from_str(&toml).expect(
-            "legacy watcher_sleep / hs_resolver_sleep field names must still parse via aliases",
+    fn test_legacy_hs_resolver_interval_alias_still_parses() {
+        let toml = DEFAULT_CONFIG_TOML.replace(
+            "hs_resolver_interval_ms = 10000",
+            "hs_resolver_sleep = 20000",
         );
 
-        assert_eq!(c.watcher.primary_hs_monitoring_interval_ms, 7_000);
+        let c = DaemonConfig::try_from_str(&toml)
+            .expect("legacy hs_resolver_sleep field name must still parse via its alias");
+
         assert_eq!(c.watcher.hs_resolver_interval_ms, 20_000);
     }
 
     #[test]
     fn test_periodic_watcher_intervals_reject_zero() {
         let zero_intervals = [
-            (
-                "primary_hs_monitoring_interval_ms = 5000",
-                "primary_hs_monitoring_interval_ms = 0",
-            ),
             (
                 "external_hs_monitoring_interval_ms = 5000",
                 "external_hs_monitoring_interval_ms = 0",

@@ -157,6 +157,8 @@ mod tests {
     /// An invalid config file is an error. It's left as it is, and nothing else is written next to it.
     #[tokio::test]
     async fn test_start_from_path_rejects_an_invalid_config() {
+        // A wrong type on a field the config still has
+        const INVALID_CONFIG: &str = "monitored_homeservers_limit = \"many\"";
         let dir = tempfile::tempdir().unwrap();
         let config_dir = dir.path().to_path_buf();
         let config_file_path = config_dir.join(WATCHER_CONFIG_FILE_NAME);
@@ -164,7 +166,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         shutdown_tx.send(true).unwrap();
 
-        std::fs::write(&config_file_path, "homeserver = 1").unwrap();
+        std::fs::write(&config_file_path, INVALID_CONFIG).unwrap();
         let err = NexusWatcher::start_from_path(config_dir.clone(), Some(shutdown_rx))
             .await
             .expect_err("an invalid config file must be an error");
@@ -172,7 +174,7 @@ mod tests {
 
         assert_eq!(
             std::fs::read_to_string(&config_file_path).unwrap(),
-            "homeserver = 1"
+            INVALID_CONFIG
         );
         let files: Vec<_> = std::fs::read_dir(&config_dir)
             .unwrap()
