@@ -3111,6 +3111,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "clap",
  "flate2",
@@ -3119,6 +3120,7 @@ dependencies = [
  "pubky-common",
  "pubky-social-specs",
  "pubky-testnet",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3126,6 +3128,7 @@ dependencies = [
  "tokio",
  "tokio-shared-rt",
  "toml",
+ "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
 ]

@@ -4,8 +4,10 @@
 
 # The Nook's delta in each user's index folder is d/<writer_id>.
 writer_id = "nook-local"
-# Local files only (grant credentials, from N8). No database.
+# Local files only: the Nook's key and its users' grant credentials. No database.
 data_dir = "./nook-data"
+# Where pubky-app asks for an enrollment link (POST /enroll).
+listen = "127.0.0.1:7878"
 # The homeserver checked at start: the testnet's fixed homeserver key.
 homeserver = "8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo"
 

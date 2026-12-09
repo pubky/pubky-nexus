@@ -11,6 +11,7 @@ license = "MIT"
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+axum = "0.8.9"
 base64 = "0.22"
 clap = { workspace = true, features = ["derive"] }
 flate2 = "1"
@@ -23,11 +24,13 @@ serde_json = { workspace = true }
 sha2 = "0.10"
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tower-http = { version = "0.7", features = ["cors"] }
 toml = "1.0.7"
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+reqwest = { version = "0.13", default-features = false }
 tokio = { workspace = true, features = ["test-util"] }
 pubky-testnet = { workspace = true }
 tokio-shared-rt = { workspace = true }

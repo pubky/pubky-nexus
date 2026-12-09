@@ -7,10 +7,11 @@
 //! So far the Nook starts, joins the network and checks the homeserver it is given, reads and writes the index format
 //! ([`index`]), loads users' indexes into memory with their circles ([`store`]), reads their circles' events
 //! ([`reader`]), saves each index into the user's folder as deltas and folds ([`writer`]), and runs both for every
-//! user it indexes, holding their indexer lock ([`schedule`]). Users join with their grants in a later stage; until
-//! then [`Indexing::add_user`] takes a user's session.
+//! user it indexes, holding their indexer lock ([`schedule`]). Users join by approving the Nook's own grant request, and
+//! are indexed again after a restart from their stored credentials ([`enroll`]).
 
 pub mod config;
+pub mod enroll;
 pub mod homeserver;
 pub mod index;
 pub mod reader;
@@ -28,6 +29,8 @@ use pubky::{Pubky, PubkyHttpClient};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+use enroll::credentials::Credentials;
+use enroll::Enroller;
 use reader::{NookReader, ReaderOptions};
 use schedule::{ScheduleOptions, Scheduler};
 use store::{IndexWrites, LoadReport, UserIndex};
@@ -67,6 +70,11 @@ impl Nook {
         Self { config, pubky }
     }
 
+    /// The client the Nook joined the network with.
+    pub fn pubky(&self) -> &Pubky {
+        &self.pubky
+    }
+
     /// Asks the configured homeserver what it supports, and says what the Nook can't do without.
     pub async fn check_homeserver(&self) -> anyhow::Result<Features> {
         let homeserver = self.config.homeserver_key()?;
@@ -98,17 +106,38 @@ impl Nook {
             reader_options,
             schedule_options,
         ));
+        let credentials = Credentials::open(&self.config.data_dir)?;
+        let enroller = Arc::new(Enroller::new(
+            self.pubky.clone(),
+            indexing.clone(),
+            credentials,
+        ));
+        let listener = tokio::net::TcpListener::bind(self.config.listen)
+            .await
+            .with_context(|| format!("listening on {}", self.config.listen))?;
         let (stop, shutdown) = watch::channel(false);
         let running = tokio::spawn({
             let indexing = indexing.clone();
+            let shutdown = shutdown.clone();
             async move { indexing.run(shutdown).await }
         });
-        info!("Nook ready; nothing to index until users enroll");
+        let restored = enroller.restore().await?;
+        let retrying = tokio::spawn({
+            let (enroller, shutdown) = (enroller.clone(), shutdown.clone());
+            async move { enroller.run(shutdown).await }
+        });
+        let serving = tokio::spawn(enroll::http::serve(listener, enroller, shutdown));
+        info!(restored, listen = %self.config.listen, "Nook ready");
         tokio::signal::ctrl_c()
             .await
             .context("waiting for Ctrl-C")?;
         info!("Nook stopping");
         let _ = stop.send(true);
+        serving
+            .await
+            .context("the enrollment endpoint")?
+            .context("serving the enrollment endpoint")?;
+        retrying.await.context("the enrollment retries")?;
         running.await.context("the indexing task")?;
         Ok(())
     }
