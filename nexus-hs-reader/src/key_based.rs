@@ -18,8 +18,8 @@ use tokio::sync::watch::Receiver;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
-use crate::homeserver::{HomeserverClient, HsError, HsStreamEvent};
-use crate::{UserNotFoundBackoff, UserResumePoints, METER_NAME};
+use crate::homeserver::{HomeserverClient, HsError, HsStreamEvent, MAX_GROUPED_USERS};
+use crate::{QuietBackoff, UserNotFoundBackoff, UserResumePoints, METER_NAME};
 
 /// Counter for per-user stream events an External HS returned at or below the
 /// ordering floor — a replay of already-indexed data, or a regression against an
@@ -107,6 +107,12 @@ pub struct KeyBasedReader<E> {
     /// progress, keeps the cursors it reached, starts no other user, and ends with
     /// [`RunOutcome::BudgetSpent`].
     pub budget: Duration,
+    /// Read up to [`MAX_GROUPED_USERS`] users per request instead of one: `limit` then caps the
+    /// whole request. The watcher reads one user per request.
+    pub grouped: bool,
+    /// Skips users whose reads keep bringing nothing for more and more runs; `None` reads every
+    /// user every run, as the watcher does.
+    pub quiet: Option<Arc<QuietBackoff>>,
 }
 
 impl<E: ReadError> KeyBasedReader<E> {
@@ -128,67 +134,172 @@ impl<E: ReadError> KeyBasedReader<E> {
         info!(user_count = users.len(), "Found users");
         self.user_resume_points.order(&hs_id, &mut users).await;
 
+        if self.grouped {
+            return self.run_grouped(&hs_id, &users, deadline).await;
+        }
+
         for (index, (user_pk, cursor)) in users.iter().enumerate() {
             if *self.shutdown_rx.borrow() {
                 debug!("Shutdown detected; stopping user iteration");
                 return Ok(RunOutcome::Completed);
             }
-            let user_id = user_pk.z32();
-
-            // Users whose event fetch previously returned 404 are skipped for an
-            // increasing number of runs (see `UserNotFoundBackoff`).
-            if self.user_not_found_backoff.consume_skip(user_pk).await {
-                debug!(
-                    %user_id, action = "skip_user",
-                    "Skipping user due to prior 404 (NotFound404) backoff",
-                );
+            if self.skips(user_pk).await {
                 continue;
             }
 
-            match self.process_user(user_pk, *cursor, deadline).await {
-                Ok(()) => self.user_not_found_backoff.record_success(user_pk).await,
-                Err(err) => {
-                    if err.should_not_retry_now() {
-                        error!(
-                            %user_id, action = "abort_hs", ?err,
-                            "Got should-not-retry-now error while processing user; aborting homeserver run",
-                        );
-                        return Err(err);
-                    }
-
-                    if err.is_not_found() {
-                        self.user_not_found_backoff.record_failure(user_pk).await;
-                        warn!(
-                            %user_id, action = "skip_user", ?err,
-                            "User event fetch returned 404; backing off this user for future runs",
-                        );
-                    } else {
-                        error!(
-                            %user_id, action = "skip_user", ?err,
-                            "Got error while processing user; continuing with next user",
-                        );
-                    }
-                }
-            }
+            let result = self.process_user(user_pk, *cursor, deadline).await;
+            self.settle(user_pk, result).await?;
 
             // Checked after a user, not before, so a run makes progress even when finding its
             // users spent the budget. A batch the budget cut short also ends here.
-            if Instant::now() >= deadline {
-                info!(
-                    action = "stop_hs",
-                    budget_secs = self.budget.as_secs(),
-                    users_left = users.len() - index - 1,
-                    "Run budget spent; the next run starts from the next user",
-                );
-                self.user_resume_points
-                    .record_stop_after(&hs_id, &users, index)
-                    .await;
+            if self.budget_spent(&hs_id, &users, index, deadline).await {
                 return Ok(RunOutcome::BudgetSpent);
             }
         }
 
         self.user_resume_points.record_full_pass(&hs_id).await;
         Ok(RunOutcome::Completed)
+    }
+
+    /// [`KeyBasedReader::run`] reading up to [`MAX_GROUPED_USERS`] users per request.
+    async fn run_grouped(
+        &self,
+        hs_id: &str,
+        users: &[(PublicKey, EventCursor)],
+        deadline: Instant,
+    ) -> Result<RunOutcome, E> {
+        let mut due = Vec::with_capacity(users.len());
+        for (index, (user_pk, cursor)) in users.iter().enumerate() {
+            if !self.skips(user_pk).await {
+                due.push((index, user_pk, *cursor));
+            }
+        }
+
+        for chunk in due.chunks(MAX_GROUPED_USERS) {
+            if *self.shutdown_rx.borrow() {
+                debug!("Shutdown detected; stopping user iteration");
+                return Ok(RunOutcome::Completed);
+            }
+            let asked: Vec<(PublicKey, u64)> = chunk
+                .iter()
+                .map(|(_, user_pk, cursor)| ((*user_pk).clone(), cursor.id()))
+                .collect();
+            let read = self
+                .client
+                .user_events_grouped(&self.homeserver_id, &asked, self.limit)
+                .await;
+            let read = match read {
+                Ok(read) => read,
+                Err(error) => {
+                    let err = E::from(error);
+                    if err.should_not_retry_now() {
+                        error!(
+                            action = "abort_hs",
+                            ?err,
+                            "Grouped read failed; aborting homeserver run"
+                        );
+                        return Err(err);
+                    }
+                    error!(
+                        action = "skip_users",
+                        ?err,
+                        "Grouped read failed; continuing with the next users"
+                    );
+                    continue;
+                }
+            };
+            for ((_, user_pk, cursor), (_, events)) in chunk.iter().zip(read.users) {
+                let result = match events {
+                    Ok(events) => {
+                        self.process_fetched(user_pk, *cursor, events, deadline)
+                            .await
+                    }
+                    Err(error) => Err(E::from(error)),
+                };
+                self.settle(user_pk, result).await?;
+            }
+
+            let last = chunk.last().map_or(0, |(index, _, _)| *index);
+            if self.budget_spent(hs_id, users, last, deadline).await {
+                return Ok(RunOutcome::BudgetSpent);
+            }
+        }
+
+        self.user_resume_points.record_full_pass(hs_id).await;
+        Ok(RunOutcome::Completed)
+    }
+
+    /// Whether the user sits this run out: a 404 backoff, or a quiet one.
+    async fn skips(&self, user_pk: &PublicKey) -> bool {
+        // Users whose event fetch previously returned 404 are skipped for an
+        // increasing number of runs (see `UserNotFoundBackoff`).
+        if self.user_not_found_backoff.consume_skip(user_pk).await {
+            debug!(
+                user_id = %user_pk.z32(), action = "skip_user",
+                "Skipping user due to prior 404 (NotFound404) backoff",
+            );
+            return true;
+        }
+        match &self.quiet {
+            Some(quiet) => quiet.consume_skip(user_pk).await,
+            None => false,
+        }
+    }
+
+    /// Settles one user's read: backs them off on a 404, and stops the run on a failure that
+    /// should not be retried now.
+    async fn settle(&self, user_pk: &PublicKey, result: Result<(), E>) -> Result<(), E> {
+        let user_id = user_pk.z32();
+        match result {
+            Ok(()) => self.user_not_found_backoff.record_success(user_pk).await,
+            Err(err) => {
+                if err.should_not_retry_now() {
+                    error!(
+                        %user_id, action = "abort_hs", ?err,
+                        "Got should-not-retry-now error while processing user; aborting homeserver run",
+                    );
+                    return Err(err);
+                }
+
+                if err.is_not_found() {
+                    self.user_not_found_backoff.record_failure(user_pk).await;
+                    warn!(
+                        %user_id, action = "skip_user", ?err,
+                        "User event fetch returned 404; backing off this user for future runs",
+                    );
+                } else {
+                    error!(
+                        %user_id, action = "skip_user", ?err,
+                        "Got error while processing user; continuing with next user",
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the run's budget is spent after the user at `index`; if so, the next run starts
+    /// from the user after it.
+    async fn budget_spent(
+        &self,
+        hs_id: &str,
+        users: &[(PublicKey, EventCursor)],
+        index: usize,
+        deadline: Instant,
+    ) -> bool {
+        if Instant::now() < deadline {
+            return false;
+        }
+        info!(
+            action = "stop_hs",
+            budget_secs = self.budget.as_secs(),
+            users_left = users.len() - index - 1,
+            "Run budget spent; the next run starts from the next user",
+        );
+        self.user_resume_points
+            .record_stop_after(hs_id, users, index)
+            .await;
+        true
     }
 
     /// Resolves the homeserver's users and reads where each resumes.
@@ -230,13 +341,31 @@ impl<E: ReadError> KeyBasedReader<E> {
         cursor: EventCursor,
         deadline: Instant,
     ) -> Result<(), E> {
-        let hs_id: &str = self.homeserver_id.as_ref();
         let stream_events = self
             .client
             .user_events(&self.homeserver_id, user_pk, cursor.id(), self.limit)
             .await?;
+        self.process_fetched(user_pk, cursor, stream_events, deadline)
+            .await
+    }
 
+    /// Processes one user's fetched events from their cursor.
+    async fn process_fetched(
+        &self,
+        user_pk: &PublicKey,
+        cursor: EventCursor,
+        stream_events: Vec<HsStreamEvent>,
+        deadline: Instant,
+    ) -> Result<(), E> {
+        let hs_id: &str = self.homeserver_id.as_ref();
         let user_id = user_pk.z32();
+        if let Some(quiet) = &self.quiet {
+            if stream_events.is_empty() {
+                quiet.record_empty(user_pk).await;
+            } else {
+                quiet.record_active(user_pk).await;
+            }
+        }
         if stream_events.is_empty() {
             return Ok(());
         }

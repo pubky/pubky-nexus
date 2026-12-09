@@ -103,6 +103,8 @@ impl TEventProcessor for KeyBasedEventProcessor {
             user_resume_points: self.user_resume_points.clone(),
             shutdown_rx: self.shutdown_rx.clone(),
             budget: self.budget,
+            grouped: false,
+            quiet: None,
         };
         reader.run().await
     }

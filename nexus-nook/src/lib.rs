@@ -11,6 +11,7 @@
 pub mod config;
 pub mod homeserver;
 pub mod index;
+pub mod reader;
 pub mod store;
 
 pub use config::Config;

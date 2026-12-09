@@ -7,6 +7,8 @@ mod user_index;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use crate::index::{InvalidIndexInput, Run};
+
 pub use circles::{followee_of, FOLLOWS_PREFIX, GRAPH_GROUP};
 pub use files::{IndexFiles, MemoryFiles, SessionFiles};
 pub use user_index::{LoadReport, ScopeKey, UserIndex};
@@ -77,6 +79,47 @@ impl IndexStore {
             }
         }
         Some(loaded.index)
+    }
+
+    /// The users whose indexes are held, in no order.
+    pub fn seeds(&self) -> impl Iterator<Item = &str> {
+        self.users.keys().map(String::as_str)
+    }
+
+    /// Adds runs to `seed`'s index (see [`UserIndex::add_runs`]). Their circle is not worked out again: see
+    /// [`IndexStore::recircle`].
+    pub fn add_runs(&mut self, seed: &str, runs: &[Run]) -> Result<(), InvalidIndexInput> {
+        match self.users.get_mut(seed) {
+            Some(loaded) => loaded.index.add_runs(runs),
+            None => Ok(()),
+        }
+    }
+
+    /// Works `seed`'s circle out again from their index, as after the follows in it changed, and returns the people
+    /// it gained.
+    pub fn recircle(&mut self, seed: &str) -> Vec<String> {
+        let Some(loaded) = self.users.get_mut(seed) else {
+            return Vec::new();
+        };
+        let circle = loaded.index.circle(self.hops);
+        let old = std::mem::replace(&mut loaded.circle, circle.clone());
+        for person in old.keys().filter(|person| !circle.contains_key(*person)) {
+            if let Some(users) = self.reverse.get_mut(person) {
+                users.remove(seed);
+                if users.is_empty() {
+                    self.reverse.remove(person);
+                }
+            }
+        }
+        let mut gained = Vec::new();
+        for person in circle.keys().filter(|person| !old.contains_key(*person)) {
+            self.reverse
+                .entry(person.clone())
+                .or_default()
+                .insert(seed.to_owned());
+            gained.push(person.clone());
+        }
+        gained
     }
 
     pub fn get(&self, seed: &str) -> Option<&Loaded> {

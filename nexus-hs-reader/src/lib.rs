@@ -16,6 +16,7 @@ pub mod homeserver;
 mod hs_backoff;
 pub mod key_based;
 pub mod pkdns;
+mod quiet;
 mod user_backoff;
 mod user_resume;
 
@@ -27,6 +28,7 @@ pub use event_type::EventType;
 pub use hs_backoff::{
     BackoffConfig, HomeserverBackoff, DEFAULT_INITIAL_BACKOFF_SECS, DEFAULT_MAX_BACKOFF_SECS,
 };
+pub use quiet::QuietBackoff;
 pub use user_backoff::UserNotFoundBackoff;
 pub use user_resume::UserResumePoints;
 

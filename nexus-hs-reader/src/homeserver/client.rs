@@ -18,6 +18,9 @@ use crate::client_error::PubkyClientResult;
 use crate::pkdns::{pkdns_record_of, PkdnsHomeserverResolver, PkdnsRecord};
 use crate::{EventType, METER_NAME};
 
+/// The paths the watcher reads of each user: everything public.
+const PUBLIC_ROOT: &str = "/pub/";
+
 /// Waits between the retries of a rate-limited `/events-stream` request.
 const USER_EVENTS_429_BACKOFF_SECS: [u64; 3] = [1, 2, 3];
 
@@ -37,6 +40,8 @@ pub struct HsStreamEvent {
     pub cursor: u64,
     owner: PublicKey,
     uri: String,
+    path: String,
+    content_hash: Option<[u8; 32]>,
 }
 
 impl HsStreamEvent {
@@ -46,7 +51,25 @@ impl HsStreamEvent {
             cursor,
             owner: resource.owner.clone(),
             uri: resource.to_pubky_url(),
+            path: resource.path.as_str().to_owned(),
+            content_hash: None,
         }
+    }
+
+    /// The event with the BLAKE3 digest of the file a PUT wrote, as the stream sends it.
+    pub fn with_content_hash(mut self, content_hash: [u8; 32]) -> Self {
+        self.content_hash = Some(content_hash);
+        self
+    }
+
+    /// The resource's owner-relative path, such as `/pub/social/v1/posts/<id>/<id>.json`.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The BLAKE3 digest of the file a PUT wrote; `None` for a DEL.
+    pub fn content_hash(&self) -> Option<&[u8; 32]> {
+        self.content_hash.as_ref()
     }
 
     /// Owner of [`Self::uri`], checked against the user whose stream the event is on.
@@ -63,7 +86,15 @@ impl HsStreamEvent {
 
 impl From<pubky::Event> for HsStreamEvent {
     fn from(event: pubky::Event) -> Self {
-        Self::new(event.event_type.into(), &event.resource, event.cursor.id())
+        let content_hash = match &event.event_type {
+            pubky::EventType::Put { content_hash } => Some(*content_hash.as_bytes()),
+            pubky::EventType::Delete => None,
+        };
+        let read = Self::new(event.event_type.into(), &event.resource, event.cursor.id());
+        match content_hash {
+            Some(hash) => read.with_content_hash(hash),
+            None => read,
+        }
     }
 }
 
@@ -111,6 +142,27 @@ pub trait HomeserverClient: PkdnsHomeserverResolver + Send + Sync + 'static {
         limit: u16,
     ) -> Result<GroupedEvents, HsError> {
         Ok(each_alone(self, hs, users, limit).await)
+    }
+
+    /// The events under `paths` of up to [`MAX_GROUPED_USERS`] users on `hs`, in one request, not
+    /// live. Each user reads from their cursor: after it, or with `reverse` newest first and below
+    /// it; `None` starts at the stream's start, or with `reverse` at its newest event. As with
+    /// [`HomeserverClient::user_events_grouped`], `limit` caps the whole request and the events come
+    /// in cursor order across the users (descending with `reverse`), so each user's events are
+    /// complete up to the last cursor returned; an unknown user makes each user read alone.
+    ///
+    /// Not every client reads this way: by default it fails as malformed.
+    async fn events_under(
+        &self,
+        hs: &PubkyId,
+        users: &[(PublicKey, Option<u64>)],
+        paths: &[&str],
+        limit: u16,
+        reverse: bool,
+    ) -> Result<GroupedEvents, HsError> {
+        let _ = (users, paths, limit, reverse);
+        let kind = HsErrorKind::malformed("this client reads no path-scoped streams");
+        Err(HsError::new(hs, HsOp::UserEvents, kind))
     }
 
     /// The JSON resource at `resource`, capped at [`MAX_RESOURCE_SIZE`], read from `hs`, the
@@ -236,28 +288,37 @@ impl PubkyHomeserverClient {
         successful(response).await
     }
 
-    /// One `/events-stream` request for `users`, each from their cursor, without retries.
+    /// One `/events-stream` request for `users` under `paths`, each from their cursor, without
+    /// retries.
     async fn fetch_events(
         &self,
         hs: &PubkyId,
-        users: &[(PublicKey, u64)],
+        users: &[(PublicKey, Option<u64>)],
+        paths: &[&str],
         limit: u16,
+        reverse: bool,
     ) -> Result<Vec<HsStreamEvent>, HsErrorKind> {
         let hs_pk = hs.to_public_key().map_err(HsErrorKind::malformed)?;
         // We are building the stream without the live flag, so it performs an HTTP GET and closes.
         // See rustdoc of EventStreamBuilder::live()
-        let mut stream = self
+        let mut builder = self
             .pubky
             .event_stream_for(&hs_pk)
             .add_users(
                 users
                     .iter()
-                    .map(|(user, cursor)| (user, Some(EventCursor::new(*cursor))))
+                    .map(|(user, cursor)| (user, cursor.map(EventCursor::new)))
                     .collect::<Vec<_>>(),
             )
             .map_err(HsErrorKind::from_sdk)?
-            .limit(limit)
-            .path("/pub/")
+            .limit(limit);
+        for path in paths {
+            builder = builder.path(*path);
+        }
+        if reverse {
+            builder = builder.reverse();
+        }
+        let mut stream = builder
             .subscribe()
             .await
             .map_err(HsErrorKind::from_sdk)
@@ -269,17 +330,71 @@ impl PubkyHomeserverClient {
         };
         read_user_events(&mut stream, limit, hs, &asked).await
     }
+
+    /// One request for up to [`MAX_GROUPED_USERS`] users, split by user; each user read alone,
+    /// with their own result, when the homeserver does not know one of them.
+    async fn grouped(
+        &self,
+        hs: &PubkyId,
+        users: &[(PublicKey, Option<u64>)],
+        paths: &[&str],
+        limit: u16,
+        reverse: bool,
+    ) -> Result<GroupedEvents, HsError> {
+        let Some((first, _)) = users.first() else {
+            return Ok(GroupedEvents {
+                users: Vec::new(),
+                full: false,
+            });
+        };
+        if users.len() > MAX_GROUPED_USERS {
+            let kind = HsErrorKind::malformed(format!(
+                "{} users in one event stream request, at most {MAX_GROUPED_USERS}",
+                users.len()
+            ));
+            return Err(HsError::new(hs, HsOp::UserEvents, kind));
+        }
+        let read = retry_rate_limited(first, || {
+            self.fetch_events(hs, users, paths, limit, reverse)
+        })
+        .await;
+        match read {
+            Ok(events) => {
+                let full = events.len() == usize::from(limit);
+                let users = split_by_user(users.iter().map(|(user, _)| user), events)
+                    .map_err(|kind| HsError::new(hs, HsOp::UserEvents, kind))?;
+                Ok(GroupedEvents { users, full })
+            }
+            Err(HsErrorKind::NotFound(_)) => {
+                let mut read = Vec::with_capacity(users.len());
+                let mut full = false;
+                for (user, cursor) in users {
+                    let alone = [(user.clone(), *cursor)];
+                    let events = user_events_with(hs, user, || {
+                        self.fetch_events(hs, &alone, paths, limit, reverse)
+                    })
+                    .await;
+                    full |= events
+                        .as_ref()
+                        .is_ok_and(|events| events.len() == usize::from(limit));
+                    read.push((user.clone(), events));
+                }
+                Ok(GroupedEvents { users: read, full })
+            }
+            Err(kind) => Err(HsError::new(hs, HsOp::UserEvents, kind)),
+        }
+    }
 }
 
 /// Splits the events of a grouped read among the users asked, in the order asked. An event of a
 /// user not asked for fails the read: the homeserver answered another question.
-fn split_by_user(
-    users: &[(PublicKey, u64)],
+fn split_by_user<'a>(
+    users: impl IntoIterator<Item = &'a PublicKey>,
     events: Vec<HsStreamEvent>,
 ) -> Result<Vec<UserRead>, HsErrorKind> {
     let mut read: Vec<UserRead> = users
-        .iter()
-        .map(|(user, _)| (user.clone(), Ok(Vec::new())))
+        .into_iter()
+        .map(|user| (user.clone(), Ok(Vec::new())))
         .collect();
     for event in events {
         let Some((_, Ok(theirs))) = read.iter_mut().find(|(user, _)| user == event.owner()) else {
@@ -358,8 +473,11 @@ impl HomeserverClient for PubkyHomeserverClient {
         cursor: u64,
         limit: u16,
     ) -> Result<Vec<HsStreamEvent>, HsError> {
-        let asked = [(user.clone(), cursor)];
-        user_events_with(hs, user, || self.fetch_events(hs, &asked, limit)).await
+        let asked = [(user.clone(), Some(cursor))];
+        user_events_with(hs, user, || {
+            self.fetch_events(hs, &asked, &[PUBLIC_ROOT], limit, false)
+        })
+        .await
     }
 
     async fn user_events_grouped(
@@ -368,30 +486,22 @@ impl HomeserverClient for PubkyHomeserverClient {
         users: &[(PublicKey, u64)],
         limit: u16,
     ) -> Result<GroupedEvents, HsError> {
-        let Some((first, _)) = users.first() else {
-            return Ok(GroupedEvents {
-                users: Vec::new(),
-                full: false,
-            });
-        };
-        if users.len() > MAX_GROUPED_USERS {
-            let kind = HsErrorKind::malformed(format!(
-                "{} users in one event stream request, at most {MAX_GROUPED_USERS}",
-                users.len()
-            ));
-            return Err(HsError::new(hs, HsOp::UserEvents, kind));
-        }
-        let read = retry_rate_limited(first, || self.fetch_events(hs, users, limit)).await;
-        match read {
-            Ok(events) => {
-                let full = events.len() == usize::from(limit);
-                let users = split_by_user(users, events)
-                    .map_err(|kind| HsError::new(hs, HsOp::UserEvents, kind))?;
-                Ok(GroupedEvents { users, full })
-            }
-            Err(HsErrorKind::NotFound(_)) => Ok(each_alone(self, hs, users, limit).await),
-            Err(kind) => Err(HsError::new(hs, HsOp::UserEvents, kind)),
-        }
+        let users: Vec<(PublicKey, Option<u64>)> = users
+            .iter()
+            .map(|(user, cursor)| (user.clone(), Some(*cursor)))
+            .collect();
+        self.grouped(hs, &users, &[PUBLIC_ROOT], limit, false).await
+    }
+
+    async fn events_under(
+        &self,
+        hs: &PubkyId,
+        users: &[(PublicKey, Option<u64>)],
+        paths: &[&str],
+        limit: u16,
+        reverse: bool,
+    ) -> Result<GroupedEvents, HsError> {
+        self.grouped(hs, users, paths, limit, reverse).await
     }
 
     async fn get_resource(
