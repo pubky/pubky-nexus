@@ -1441,40 +1441,60 @@ impl crate::writer::IndexSource for NookReader {
     /// answered without the marked event was restored: its runs stay out. One that did not answer leaves the file
     /// pending.
     async fn take_in(&self, seed: &str, files: &[IndexFile]) -> crate::writer::TakenIn {
-        let mut checks: HashMap<(String, u64), MarkCheck> = HashMap::new();
+        // Per homeserver, each mark checked and its answer: two files can name different events at one cursor.
+        let mut checks: Vec<(String, Mark, MarkCheck)> = Vec::new();
         let mut taken = crate::writer::TakenIn::default();
         for file in files {
-            let mut refuted = HashSet::new();
+            let mut left_out = HashSet::new();
+            let mut refuted = false;
             for row in &file.homeservers {
                 let Some(mark) = &row.mark else {
                     continue;
                 };
-                let key = (row.homeserver.clone(), mark.cursor.0);
-                let check = match checks.get(&key) {
-                    Some(check) => *check,
+                let known = checks
+                    .iter()
+                    .find(|(homeserver, checked, _)| {
+                        *homeserver == row.homeserver && checked == mark
+                    })
+                    .map(|(_, _, check)| *check);
+                let check = match known {
+                    Some(check) => check,
                     None => {
                         let check = self.check_mark(&row.homeserver, mark).await;
-                        checks.insert(key, check);
+                        checks.push((row.homeserver.clone(), mark.clone(), check));
                         check
                     }
                 };
                 match check {
                     MarkCheck::Holds => {}
                     MarkCheck::Refuted => {
-                        refuted.insert(row.homeserver.clone());
+                        refuted = true;
+                        left_out.insert(row.homeserver.clone());
                     }
-                    MarkCheck::Unknown => taken.pending = true,
+                    // Its runs wait out of the index; the fold stops, so the file stays to be taken in again.
+                    MarkCheck::Unknown => {
+                        taken.pending = true;
+                        left_out.insert(row.homeserver.clone());
+                    }
                 }
             }
             let runs: Vec<Run> = file
                 .runs
                 .iter()
-                .filter(|run| !refuted.contains(&run.homeserver))
+                .filter(|run| !left_out.contains(&run.homeserver))
                 .cloned()
                 .collect();
             let mut state = self.state();
             let applied = match state.store.add_runs(seed, &runs) {
-                Ok(()) => refuted.is_empty(),
+                Ok(()) => {
+                    // The runs keep the log they were read from and its mark, which the Nook's files then name.
+                    for row in &file.homeservers {
+                        if !left_out.contains(&row.homeserver) {
+                            state.store.note_homeserver(seed, row);
+                        }
+                    }
+                    !refuted && left_out.is_empty()
+                }
                 Err(error) => {
                     warn!(seed, writer = file.writer, %error, "A file contradicts the index; left out");
                     false

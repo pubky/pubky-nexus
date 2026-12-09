@@ -81,7 +81,7 @@ async fn saves_a_seeds_index_into_their_storage() -> anyhow::Result<()> {
             ..WriterOptions::default()
         },
     );
-    let mut state = writer.recover(&files, seed).await;
+    let mut state = writer.recover(&files, seed).await?;
     let flushed = writer
         .flush(&files, &reader, seed, &mut state, true, 1_000)
         .await?;

@@ -7,7 +7,7 @@ mod user_index;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::index::{InvalidIndexInput, Run};
+use crate::index::{HomeserverRow, InvalidIndexInput, Run};
 
 pub use circles::{followee_of, FOLLOWS_PREFIX, GRAPH_GROUP};
 pub use files::{FileLock, IndexFiles, IndexWrites, MemoryFiles, SessionFiles, WriteError};
@@ -128,6 +128,17 @@ impl IndexStore {
             gained.push(person.clone());
         }
         gained
+    }
+
+    /// Records the row of a homeserver whose runs came into `seed`'s index from a file, unless the index has one.
+    pub fn note_homeserver(&mut self, seed: &str, row: &HomeserverRow) {
+        if let Some(loaded) = self.users.get_mut(seed) {
+            loaded
+                .index
+                .homeservers
+                .entry(row.homeserver.clone())
+                .or_insert_with(|| row.clone());
+        }
     }
 
     pub fn get(&self, seed: &str) -> Option<&Loaded> {

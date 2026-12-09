@@ -61,7 +61,8 @@ fn range_of(run: &Run) -> Range {
 
 /// The parts of `runs` (one scope, read from the log `epoch` names) that what is known lacks, each a valid run: every
 /// stretch of a run's range outside the known ranges, with its entries. All of them when what is known was read from
-/// another log. A stretch with no entry only moves a head, which no reader needs, unless the run holds nothing known.
+/// another log. An empty stretch is sent too, as it says nothing happened there, which closes a gap or carries a
+/// history further down; only one above every known range of the run, which just moves the head, is left out.
 pub fn unknown_runs(known: Option<&Known>, epoch: &str, runs: &[Run]) -> Vec<Run> {
     let Some(known) = known.filter(|known| known.epoch == epoch) else {
         return runs.to_vec();
@@ -82,7 +83,6 @@ pub fn unknown_runs(known: Option<&Known>, epoch: &str, runs: &[Run]) -> Vec<Run
         if from < run.head {
             stretches.push((from, run.head));
         }
-        let touched = stretches.len() != 1 || stretches[0] != (run.tail, run.head);
         for (tail, head) in stretches {
             let entries: Vec<_> = run
                 .entries
@@ -90,7 +90,7 @@ pub fn unknown_runs(known: Option<&Known>, epoch: &str, runs: &[Run]) -> Vec<Run
                 .filter(|entry| entry.cursor() > tail && entry.cursor() <= head)
                 .cloned()
                 .collect();
-            if entries.is_empty() && touched {
+            if entries.is_empty() && head == run.head && tail != run.tail {
                 continue;
             }
             out.push(Run {
@@ -168,6 +168,22 @@ mod tests {
         let moved = [run(10, 40, &[15])];
         assert!(unknown_runs(Some(&known), "e", &moved).is_empty());
         assert!(unknown_runs(Some(&known), "e", &[run(10, 20, &[15])]).is_empty());
+    }
+
+    #[test]
+    fn an_empty_stretch_between_known_ranges_is_sent() {
+        let known = Known::of("e", &[run(0, 10, &[5]), run(20, 30, &[25])]).unwrap();
+        let filled = [run(0, 30, &[5, 25])];
+        assert_eq!(
+            spans(&unknown_runs(Some(&known), "e", &filled)),
+            [(10, 20, 0)]
+        );
+        // Below every known range it carries the history down.
+        let known = Known::of("e", &[run(10, 20, &[15])]).unwrap();
+        assert_eq!(
+            spans(&unknown_runs(Some(&known), "e", &[run(0, 20, &[15])])),
+            [(0, 10, 0)]
+        );
     }
 
     #[test]

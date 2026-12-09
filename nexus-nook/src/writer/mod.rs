@@ -197,6 +197,8 @@ enum ReadFile {
     Bad,
     /// Of another format version.
     Unsupported,
+    /// The read failed: the file may be there.
+    Unanswered,
     File(Box<IndexFile>, usize),
 }
 
@@ -229,35 +231,47 @@ impl Writer {
     }
 
     /// What the folder says of the Nook's own writing, as it starts: its generations only grow, so a delta it writes
-    /// is never taken for one a fold already took, though it keeps no state between runs.
-    pub async fn recover(&self, files: &dyn IndexWrites, seed: &str) -> SavedState {
+    /// is never taken for one a fold already took, though it keeps no state between runs. A read that fails, or a
+    /// `hot` or delta of a newer format, may hide a higher generation: it errs, and the user waits for a retry. A file
+    /// that does not decode counts as missing, since no writer could take its generation either.
+    pub async fn recover(
+        &self,
+        files: &dyn IndexWrites,
+        seed: &str,
+    ) -> Result<SavedState, WriterError> {
         let folder = Self::folder();
         let mut state = SavedState::default();
-        if let ReadFile::File(hot, _) = read_file(files, &hot_path(&folder), seed, |part| {
-            matches!(part, Part::Hot { .. })
-        })
-        .await
-        {
-            state.hot_known = true;
-            if let Part::Hot { folded, .. } = &hot.part {
-                if let Some(mine) = folded.iter().find(|folded| folded.writer == self.writer_id) {
-                    state.gen = mine.gen;
-                    state.base_gen = mine.gen;
+        let hot = hot_path(&folder);
+        match read_file(files, &hot, seed, |part| matches!(part, Part::Hot { .. })).await {
+            ReadFile::File(file, _) => {
+                state.hot_known = true;
+                if let Part::Hot { folded, .. } = &file.part {
+                    if let Some(mine) = folded.iter().find(|folded| folded.writer == self.writer_id)
+                    {
+                        state.gen = mine.gen;
+                        state.base_gen = mine.gen;
+                    }
                 }
             }
+            ReadFile::Unanswered | ReadFile::Unsupported => return Err(WriterError::Refused(hot)),
+            // The fold refuses it: the delta keeps every change.
+            ReadFile::Bad => state.hot_known = true,
+            ReadFile::Missing => {}
         }
         let own = delta_path(&folder, &self.writer_id);
-        if let ReadFile::File(delta, _) =
-            read_file(files, &own, seed, |part| matches!(part, Part::Delta { .. })).await
-        {
-            if let Part::Delta { gen, .. } = delta.part {
-                if gen > state.gen {
-                    state.gen = gen;
-                    state.since = Some(delta.written_at);
+        match read_file(files, &own, seed, |part| matches!(part, Part::Delta { .. })).await {
+            ReadFile::File(delta, _) => {
+                if let Part::Delta { gen, .. } = delta.part {
+                    if gen > state.gen {
+                        state.gen = gen;
+                        state.since = Some(delta.written_at);
+                    }
                 }
             }
+            ReadFile::Unanswered | ReadFile::Unsupported => return Err(WriterError::Refused(own)),
+            ReadFile::Bad | ReadFile::Missing => {}
         }
-        state
+        Ok(state)
     }
 
     /// Writes what changed since the shared files: as the delta, or with `may_fold` as a fold when the delta outgrew
@@ -669,7 +683,9 @@ impl Fold<'_> {
             .map_err(WriterError::Listing)?;
         let listed: BTreeSet<String> = listing.iter().cloned().collect();
         let (previous, hot_bytes) = match hot {
-            ReadFile::Bad | ReadFile::Unsupported => return Err(WriterError::Refused(hot_path)),
+            ReadFile::Bad | ReadFile::Unsupported | ReadFile::Unanswered => {
+                return Err(WriterError::Refused(hot_path))
+            }
             ReadFile::Missing if state.hot_known || listed.contains(&hot_path) => {
                 return Err(WriterError::Refused(hot_path))
             }
@@ -949,7 +965,7 @@ impl Fold<'_> {
                     .read(&path, |part| *part == Part::Pack { shards, bucket })
                     .await
                 {
-                    ReadFile::Bad | ReadFile::Unsupported => {
+                    ReadFile::Bad | ReadFile::Unsupported | ReadFile::Unanswered => {
                         return Err(WriterError::Refused(path.clone()))
                     }
                     ReadFile::Missing if listed.contains(&path) => {
@@ -1043,8 +1059,7 @@ async fn read_file(
     let bytes = match files.read(path).await {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return ReadFile::Missing,
-        // An unanswered read is a file the fold cannot vouch for.
-        Err(_) => return ReadFile::Bad,
+        Err(_) => return ReadFile::Unanswered,
     };
     let len = bytes.len();
     match decode(&bytes) {

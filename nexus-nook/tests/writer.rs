@@ -187,7 +187,7 @@ async fn the_first_flush_folds_then_changes_go_into_the_delta() {
         ],
     );
     let nook = writer("nook");
-    let mut state = nook.recover(&files, SEED).await;
+    let mut state = nook.recover(&files, SEED).await.unwrap();
     assert!(!state.hot_known);
 
     // No `hot` yet: the first flush folds, and `hot` holds the whole index.
@@ -235,7 +235,7 @@ async fn the_first_flush_folds_then_changes_go_into_the_delta() {
     same(&loaded(&files).await, &source.scopes());
 
     // Restarted, the Nook carries on from generation 1.
-    let recovered = nook.recover(&files, SEED).await;
+    let recovered = nook.recover(&files, SEED).await.unwrap();
     assert!(recovered.hot_known);
     assert_eq!((recovered.gen, recovered.base_gen), (1, 1));
 }
@@ -251,7 +251,7 @@ async fn a_fold_takes_in_another_writers_delta_and_loses_nothing() {
         ],
     );
     let nook = writer("nook");
-    let mut state = nook.recover(&files, SEED).await;
+    let mut state = nook.recover(&files, SEED).await.unwrap();
     nook.flush(&files, &source, SEED, &mut state, true, 1_000)
         .await
         .unwrap();
@@ -309,7 +309,7 @@ async fn an_unreadable_hot_is_never_written_over() {
     files.put(&hot(), b"not an index file".to_vec());
     let source = Source::new(&[(SEED, 0)], vec![follows(SEED, 0, 10, &[])]);
     let nook = writer("nook");
-    let mut state = nook.recover(&files, SEED).await;
+    let mut state = nook.recover(&files, SEED).await.unwrap();
     let flushed = nook
         .flush(&files, &source, SEED, &mut state, true, 1_000)
         .await
@@ -375,7 +375,7 @@ async fn past_the_hot_bound_authors_spread_over_packs() {
             ..WriterOptions::default()
         },
     );
-    let mut state = nook.recover(&files, SEED).await;
+    let mut state = nook.recover(&files, SEED).await.unwrap();
     let flushed = nook
         .flush(&files, &source, SEED, &mut state, true, 1_000)
         .await

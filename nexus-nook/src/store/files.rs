@@ -291,25 +291,21 @@ impl MemoryFiles {
         self.files.lock().unwrap().keys().cloned().collect()
     }
 
-    /// The token of the live lock on `path`, if any.
-    fn holder(&self, path: &str) -> Option<String> {
+    /// The live locks, held while a call checks one and changes it or the files: each call is one step, as on the
+    /// homeserver. Always taken before `files`.
+    fn locks(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, (String, Instant)>> {
         let mut locks = self.locks.lock().unwrap();
-        match locks.get(path) {
-            Some((_, expires)) if *expires <= Instant::now() => {
-                locks.remove(path);
-                None
-            }
-            Some((token, _)) => Some(token.clone()),
-            None => None,
-        }
+        let now = Instant::now();
+        locks.retain(|_, (_, expires)| *expires > now);
+        locks
     }
+}
 
-    /// Checks `lock` is the live lock on its path.
-    fn check(&self, lock: &FileLock) -> Result<(), WriteError> {
-        match self.holder(&lock.path) {
-            Some(token) if token == lock.token => Ok(()),
-            _ => Err(WriteError::LockLost(lock.path.clone())),
-        }
+/// Checks `lock` is the live lock on its path.
+fn check(locks: &BTreeMap<String, (String, Instant)>, lock: &FileLock) -> Result<(), WriteError> {
+    match locks.get(&lock.path) {
+        Some((token, _)) if *token == lock.token => Ok(()),
+        _ => Err(WriteError::LockLost(lock.path.clone())),
     }
 }
 
@@ -327,7 +323,8 @@ impl IndexWrites for MemoryFiles {
     }
 
     async fn delete(&self, path: &str) -> Result<(), WriteError> {
-        if self.holder(path).is_some() {
+        let locks = self.locks();
+        if locks.contains_key(path) {
             return Err(WriteError::Locked(path.to_owned()));
         }
         self.remove(path);
@@ -335,7 +332,8 @@ impl IndexWrites for MemoryFiles {
     }
 
     async fn write(&self, path: &str, bytes: Vec<u8>) -> Result<(), WriteError> {
-        if self.holder(path).is_some() {
+        let locks = self.locks();
+        if locks.contains_key(path) {
             return Err(WriteError::Locked(path.to_owned()));
         }
         self.put(path, bytes);
@@ -343,7 +341,8 @@ impl IndexWrites for MemoryFiles {
     }
 
     async fn lock(&self, path: &str, timeout: Duration) -> Result<FileLock, WriteError> {
-        if self.holder(path).is_some() {
+        let mut locks = self.locks();
+        if locks.contains_key(path) {
             return Err(WriteError::Locked(path.to_owned()));
         }
         let token = {
@@ -351,10 +350,7 @@ impl IndexWrites for MemoryFiles {
             *tokens += 1;
             format!("opaquelocktoken:memory-{tokens}")
         };
-        self.locks
-            .lock()
-            .unwrap()
-            .insert(path.to_owned(), (token.clone(), Instant::now() + timeout));
+        locks.insert(path.to_owned(), (token.clone(), Instant::now() + timeout));
         Ok(FileLock {
             path: path.to_owned(),
             token,
@@ -364,8 +360,9 @@ impl IndexWrites for MemoryFiles {
     }
 
     async fn refresh_lock(&self, lock: &mut FileLock, timeout: Duration) -> Result<(), WriteError> {
-        self.check(lock)?;
-        self.locks.lock().unwrap().insert(
+        let mut locks = self.locks();
+        check(&locks, lock)?;
+        locks.insert(
             lock.path.clone(),
             (lock.token.clone(), Instant::now() + timeout),
         );
@@ -374,20 +371,23 @@ impl IndexWrites for MemoryFiles {
     }
 
     async fn write_locked(&self, lock: &FileLock, bytes: Vec<u8>) -> Result<(), WriteError> {
-        self.check(lock)?;
+        let locks = self.locks();
+        check(&locks, lock)?;
         self.put(&lock.path, bytes);
         Ok(())
     }
 
     async fn delete_locked(&self, lock: &FileLock) -> Result<(), WriteError> {
-        self.check(lock)?;
+        let locks = self.locks();
+        check(&locks, lock)?;
         self.remove(&lock.path);
         Ok(())
     }
 
     async fn unlock(&self, lock: &FileLock) -> Result<(), WriteError> {
-        self.check(lock)?;
-        self.locks.lock().unwrap().remove(&lock.path);
+        let mut locks = self.locks();
+        check(&locks, lock)?;
+        locks.remove(&lock.path);
         Ok(())
     }
 }
