@@ -144,15 +144,15 @@ struct World {
     running: tokio::task::JoinHandle<()>,
 }
 
-/// A scheduler for the seed, running, once their folder holds its first fold.
+/// A scheduler for the seed, running.
 async fn world(files: Arc<MemoryFiles>) -> World {
+    world_with(files, ScheduleOptions::default()).await
+}
+
+async fn world_with(files: Arc<MemoryFiles>, options: ScheduleOptions) -> World {
     let source = Source::new();
     let writer = Arc::new(Writer::new("nook", WriterOptions::default()));
-    let scheduler = Arc::new(Scheduler::new(
-        writer,
-        source.clone(),
-        ScheduleOptions::default(),
-    ));
+    let scheduler = Arc::new(Scheduler::new(writer, source.clone(), options));
     scheduler.add_user(SEED, files.clone()).await.unwrap();
     let (stop, shutdown) = watch::channel(false);
     let running = tokio::spawn({
@@ -285,4 +285,25 @@ async fn a_change_waiting_at_shutdown_is_written_and_the_lock_released() {
     assert!(delta.is_some(), "the waiting change was written");
     let lock = files.lock(INDEXER_LOCK, Duration::from_secs(30)).await;
     assert!(lock.is_ok(), "the indexer lock was released");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lock_is_kept_while_every_flush_slot_is_busy() {
+    // No flush slot at all: lock calls don't wait on folds.
+    let options = ScheduleOptions {
+        concurrency: 0,
+        ..ScheduleOptions::default()
+    };
+    let files = Arc::new(MemoryFiles::default());
+    let world = world_with(files.clone(), options).await;
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(world.scheduler.lock_state(SEED), Some(LockState::Held));
+    // Well past the 30 s lifetime: the refreshes kept it.
+    sleep(Duration::from_secs(120)).await;
+    assert_eq!(world.scheduler.lock_state(SEED), Some(LockState::Held));
+    assert!(files
+        .lock(INDEXER_LOCK, Duration::from_secs(30))
+        .await
+        .is_err());
+    assert_eq!(world.writes(), 0);
 }

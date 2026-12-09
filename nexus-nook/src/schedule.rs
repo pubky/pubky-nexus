@@ -63,7 +63,7 @@ pub struct ScheduleOptions {
     pub later: Duration,
     /// How often a user with no change has their delta checked for a fold.
     pub idle: Duration,
-    /// Most flushes and lock calls running at once.
+    /// Most flushes running at once. Lock calls don't count: a slow fold must not let a lock lapse.
     pub concurrency: usize,
     /// Lifetime asked for the indexer lock.
     pub lock_timeout: Duration,
@@ -118,6 +118,8 @@ struct Slot {
 enum Done {
     Flushed {
         seed: String,
+        /// The change the flush was for, kept again if it fails.
+        taken: Option<(Urgency, Instant)>,
         state: SavedState,
         result: Result<Flushed, WriterError>,
     },
@@ -236,17 +238,16 @@ impl<S: Changes + 'static> Scheduler<S> {
         }
     }
 
-    /// Starts the flushes and lock calls that are due, up to the concurrency.
+    /// Starts the flushes that are due, up to the concurrency, and every lock call that is due.
     fn start(&self, running: &mut JoinSet<Done>) {
         let now = Instant::now();
         let mut users = self.users();
+        let mut flushes = users.values().filter(|slot| slot.flushing).count();
         for (seed, slot) in users.iter_mut() {
-            if running.len() >= self.options.concurrency {
-                return;
-            }
-            if !slot.flushing && self.due(slot, now) {
+            if flushes < self.options.concurrency && !slot.flushing && self.due(slot, now) {
+                flushes += 1;
                 slot.flushing = true;
-                slot.dirty = None;
+                let taken = slot.dirty.take();
                 slot.checked = now;
                 let (writer, source, files, seed, mut state) = (
                     self.writer.clone(),
@@ -268,14 +269,11 @@ impl<S: Changes + 'static> Scheduler<S> {
                         .await;
                     Done::Flushed {
                         seed,
+                        taken,
                         state,
                         result,
                     }
                 });
-                continue;
-            }
-            if running.len() >= self.options.concurrency {
-                return;
             }
             if !slot.locking && slot.lock_state != LockState::Unsupported && now >= slot.lock_at {
                 slot.locking = true;
@@ -307,6 +305,7 @@ impl<S: Changes + 'static> Scheduler<S> {
         match done {
             Done::Flushed {
                 seed,
+                taken,
                 state,
                 result,
             } => {
@@ -322,13 +321,21 @@ impl<S: Changes + 'static> Scheduler<S> {
                         debug!(seed, ?flushed, "Folder written");
                     }
                     Err(error) => {
-                        warn!(seed, %error, "Writing the folder failed; trying again");
-                        let now = Instant::now();
+                        if matches!(error, WriterError::Unknown(_)) {
+                            debug!(seed, "The reader does not hold the index yet; trying again");
+                        } else {
+                            warn!(seed, %error, "Writing the folder failed; trying again");
+                        }
+                        let retry = taken.unwrap_or((Urgency::Later, Instant::now()));
                         slot.dirty = Some(match slot.dirty {
-                            Some((urgency, since)) => (urgency, since),
-                            None => (Urgency::Later, now),
+                            Some((urgency, since)) => (urgency.max(retry.0), since.min(retry.1)),
+                            None => retry,
                         });
                     }
+                }
+                // A folder still without `hot` (the fold stopped, or could not list) is folded again later.
+                if !slot.state.hot_known && slot.dirty.is_none() {
+                    slot.dirty = Some((Urgency::Later, Instant::now()));
                 }
             }
             Done::Locked { seed, lock, state } => {

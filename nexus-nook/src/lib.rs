@@ -160,16 +160,22 @@ impl Indexing {
         files: Arc<dyn IndexWrites>,
     ) -> Result<LoadReport, WriterError> {
         let (index, report) = UserIndex::load(files.as_ref(), seed).await;
-        self.reader.add_user(index).await;
+        // The scheduler first: a change the reader notes for a user the scheduler has no slot for is dropped.
         self.scheduler.add_user(seed, files).await?;
+        self.reader.add_user(index).await;
         Ok(report)
     }
 
-    /// Reads and writes until `shutdown` turns true.
+    /// Reads and writes until `shutdown` turns true. The reader stops first, so the scheduler's last write holds
+    /// everything it read.
     pub async fn run(&self, shutdown: watch::Receiver<bool>) {
+        let (stop, scheduler_shutdown) = watch::channel(false);
         tokio::join!(
-            self.reader.run(shutdown.clone()),
-            self.scheduler.run(shutdown)
+            async {
+                self.reader.run(shutdown).await;
+                let _ = stop.send(true);
+            },
+            self.scheduler.run(scheduler_shutdown)
         );
     }
 }

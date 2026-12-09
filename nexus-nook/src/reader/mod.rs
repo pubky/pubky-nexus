@@ -555,13 +555,16 @@ impl NookReader {
         std::mem::take(&mut self.state().changes)
     }
 
-    /// Whether reading `seed`'s own homeserver is failing: the reader backs off from it, or has none to read.
+    /// Whether the reader cannot read `seed`: it has no homeserver for them, has not caught them up (a catch-up that
+    /// failed or ran out of time leaves them so until one succeeds), or backs off from their homeserver.
     pub fn reading_fails(&self, seed: &str) -> bool {
-        let homeserver = self
-            .state()
-            .people
-            .get(seed)
-            .and_then(|known| known.homeserver.clone());
+        let homeserver = {
+            let state = self.state();
+            match state.people.get(seed) {
+                Some(known) if known.caught_up => known.homeserver.clone(),
+                _ => None,
+            }
+        };
         homeserver.is_none_or(|homeserver| self.hs_backoff.should_skip(&homeserver))
     }
 
@@ -2107,6 +2110,25 @@ mod tests {
         }
         let alice_pk: PublicKey = alice.parse().unwrap();
         assert!(!reader.quiet.consume_skip(&alice_pk).await);
+    }
+
+    /// Reading a user fails until they are caught up on a homeserver the reader does not back off from: a catch-up
+    /// that failed or ran out of time keeps the Nook from holding their indexer lock.
+    #[tokio::test]
+    async fn reading_a_user_fails_until_they_are_caught_up() {
+        let reader = reader(Scripted::new(EMPTY));
+        let (alice, hs) = (key(), key());
+        assert!(reader.reading_fails(&alice), "unknown");
+        {
+            let mut state = reader.state();
+            state.store.insert(UserIndex::empty(&alice));
+            state.place(&alice, Some((hs.clone(), 0)));
+        }
+        assert!(reader.reading_fails(&alice), "placed, never caught up");
+        caught_up(&reader, &alice, &hs, Vec::new());
+        assert!(!reader.reading_fails(&alice));
+        reader.hs_backoff.record_failure(&hs);
+        assert!(reader.reading_fails(&alice), "their homeserver backs off");
     }
 
     /// A user a capped grouped response brought nothing of is not taken for quiet; one an uncapped response brought
