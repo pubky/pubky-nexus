@@ -2,7 +2,7 @@
 //! idle user, and holds their indexer lock. In memory, on tokio's paused clock.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -65,6 +65,9 @@ struct Source {
     snap: Mutex<Snapshot>,
     changes: Mutex<HashMap<String, Urgency>>,
     fails: AtomicBool,
+    /// The source does not hold the user's index: every flush fails.
+    unknown: AtomicBool,
+    snapshots: AtomicUsize,
 }
 
 impl Source {
@@ -87,6 +90,8 @@ impl Source {
             }),
             changes: Mutex::new(HashMap::new()),
             fails: AtomicBool::new(false),
+            unknown: AtomicBool::new(false),
+            snapshots: AtomicUsize::new(0),
         });
         source.add(
             &[follows(SEED, 10, &["ann"]), follows("ann", 10, &[])],
@@ -115,6 +120,10 @@ impl Source {
 #[async_trait]
 impl IndexSource for Source {
     fn snapshot(&self, _seed: &str) -> Option<Snapshot> {
+        self.snapshots.fetch_add(1, Ordering::SeqCst);
+        if self.unknown.load(Ordering::SeqCst) {
+            return None;
+        }
         Some(self.snap.lock().unwrap().clone())
     }
 
@@ -306,4 +315,19 @@ async fn the_lock_is_kept_while_every_flush_slot_is_busy() {
         .await
         .is_err());
     assert_eq!(world.writes(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_write_waits_its_delay_before_trying_again() {
+    let world = world(Arc::new(MemoryFiles::default())).await;
+    world.source.unknown.store(true, Ordering::SeqCst);
+    // The first fold fails every time; each try waits the 5 s of a change near the user.
+    sleep(Duration::from_secs(31)).await;
+    let tries = world.source.snapshots.load(Ordering::SeqCst);
+    assert!((5..=7).contains(&tries), "{tries} tries in 31 s");
+    assert_eq!(world.writes(), 0);
+
+    world.source.unknown.store(false, Ordering::SeqCst);
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(world.writes(), 1, "written once the source holds the index");
 }

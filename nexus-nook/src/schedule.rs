@@ -326,11 +326,11 @@ impl<S: Changes + 'static> Scheduler<S> {
                         } else {
                             warn!(seed, %error, "Writing the folder failed; trying again");
                         }
-                        let retry = taken.unwrap_or((Urgency::Later, Instant::now()));
-                        slot.dirty = Some(match slot.dirty {
-                            Some((urgency, since)) => (urgency.max(retry.0), since.min(retry.1)),
-                            None => retry,
-                        });
+                        // Tried again after its tier's delay, counted from now: a homeserver refusing writes is not
+                        // asked again at once, and the users after this one get the flush slots meanwhile.
+                        let urgency = taken.map_or(Urgency::Later, |(urgency, _)| urgency);
+                        let urgency = slot.dirty.map_or(urgency, |(noted, _)| noted.max(urgency));
+                        slot.dirty = Some((urgency, Instant::now()));
                     }
                 }
                 // A folder still without `hot` (the fold stopped, or could not list) is folded again later.
