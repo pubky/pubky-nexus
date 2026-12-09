@@ -130,14 +130,19 @@ impl IndexStore {
         gained
     }
 
-    /// Records the row of a homeserver whose runs came into `seed`'s index from a file, unless the index has one.
+    /// Records the row of a homeserver whose runs came into `seed`'s index from a file whose mark holds: the row when
+    /// the index has none, else the file's mark when it is higher, since a mark must lie at or above every run kept.
     pub fn note_homeserver(&mut self, seed: &str, row: &HomeserverRow) {
         if let Some(loaded) = self.users.get_mut(seed) {
-            loaded
-                .index
-                .homeservers
-                .entry(row.homeserver.clone())
-                .or_insert_with(|| row.clone());
+            match loaded.index.homeservers.get_mut(&row.homeserver) {
+                Some(kept) => raise_mark(kept, row),
+                None => {
+                    loaded
+                        .index
+                        .homeservers
+                        .insert(row.homeserver.clone(), row.clone());
+                }
+            }
         }
     }
 
@@ -157,5 +162,59 @@ impl IndexStore {
     /// Everyone in some user's circle: the people the reader follows.
     pub fn people(&self) -> impl Iterator<Item = &str> {
         self.reverse.keys().map(String::as_str)
+    }
+}
+
+/// Raises `kept`'s mark to `row`'s when that is higher. Both name the live log once `row`'s mark held, so `kept`
+/// keeps its own name for it.
+pub fn raise_mark(kept: &mut HomeserverRow, row: &HomeserverRow) {
+    let Some(mark) = &row.mark else {
+        return;
+    };
+    if kept
+        .mark
+        .as_ref()
+        .is_none_or(|kept| kept.cursor < mark.cursor)
+    {
+        kept.mark = Some(mark.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::{Cursor, EventType, Mark};
+
+    fn row(epoch: &str, cursor: Option<u64>) -> HomeserverRow {
+        HomeserverRow {
+            homeserver: "h".into(),
+            epoch: epoch.into(),
+            mark: cursor.map(|cursor| Mark {
+                cursor: Cursor(cursor),
+                author: "a".into(),
+                event_type: EventType::Put,
+                path: format!("/pub/social/v1/posts/{cursor}"),
+                hash: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_kept_mark_rises_to_a_higher_one_and_keeps_its_log_name() {
+        let mut kept = row("c1.nook", Some(10));
+        raise_mark(&mut kept, &row("c2.phone", Some(30)));
+        assert_eq!(kept.epoch, "c1.nook");
+        assert_eq!(kept.mark.as_ref().map(|mark| mark.cursor), Some(Cursor(30)));
+
+        raise_mark(&mut kept, &row("c2.phone", Some(20)));
+        raise_mark(&mut kept, &row("c2.phone", None));
+        assert_eq!(kept.mark.as_ref().map(|mark| mark.cursor), Some(Cursor(30)));
+
+        let mut unread = row("", None);
+        raise_mark(&mut unread, &row("c2.phone", Some(5)));
+        assert_eq!(
+            unread.mark.as_ref().map(|mark| mark.cursor),
+            Some(Cursor(5))
+        );
     }
 }

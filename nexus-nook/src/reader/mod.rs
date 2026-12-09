@@ -1491,6 +1491,10 @@ impl crate::writer::IndexSource for NookReader {
                     for row in &file.homeservers {
                         if !left_out.contains(&row.homeserver) {
                             state.store.note_homeserver(seed, row);
+                            // The reader's own row names the log in the Nook's files: it too must mark these runs.
+                            if let Some(log) = state.logs.get_mut(&row.homeserver) {
+                                crate::store::raise_mark(log, row);
+                            }
                         }
                     }
                     !refuted && left_out.is_empty()
