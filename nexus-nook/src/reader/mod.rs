@@ -31,7 +31,7 @@ use nexus_hs_reader::key_based::{
 use nexus_hs_reader::{
     EventType, HomeserverBackoff, QuietBackoff, UserNotFoundBackoff, UserResumePoints,
 };
-use pubky::PublicKey;
+use pubky::{PubkyResource, PublicKey};
 use pubky_social_specs::PubkyId;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -39,14 +39,14 @@ use tracing::{debug, info, warn};
 
 pub use clock::{Clock, CLOCK_SKEW_MICROS};
 pub use runs::{
-    dated_micros, group_of, is_post_version, run_of, ACTIVITY_GROUP, ACTIVITY_PATHS, GRAPH_PATHS,
-    SOCIAL_PATHS,
+    dated_micros, group_of, is_post_version, is_tag, run_of, ACTIVITY_GROUP, ACTIVITY_PATHS,
+    GRAPH_PATHS, SOCIAL_PATHS,
 };
 
 use crate::index::merge::{compact_runs, coverage_of_runs};
-use crate::index::{HomeserverRow, IndexFile, InvalidIndexInput, Mark, Run};
+use crate::index::{Entry, HomeserverRow, IndexFile, InvalidIndexInput, Mark, Run};
 use crate::schedule::Urgency;
-use crate::store::{IndexStore, UserIndex, GRAPH_GROUP};
+use crate::store::{IndexStore, UserIndex, FOLLOWS_PREFIX, GRAPH_GROUP};
 
 /// What a person's public tree is read under, to find their newest event.
 const PUBLIC_ROOT: &str = "/pub/";
@@ -125,7 +125,25 @@ struct State {
     logs: HashMap<String, HomeserverRow>,
     /// Per user, how soon their folder should have what their index gained since the scheduler last asked.
     changes: HashMap<String, Urgency>,
+    /// Posts and tags read live from people two hops or more from a user, whose bodies may point at that user.
+    to_check: Vec<Check>,
 }
+
+/// A record whose body is read to tell whether it points at any of `users`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Check {
+    person: String,
+    homeserver: String,
+    path: String,
+    users: Vec<String>,
+}
+
+/// Most bodies one round reads: past it a record waits with the rest of the circle's changes.
+const MAX_CHECKS_PER_ROUND: usize = 200;
+/// Bodies read at once.
+const CHECK_CONCURRENCY: usize = 8;
+/// Longest the body checks of one round may take: past it the rest are dropped and the next round starts on time.
+const CHECK_BUDGET: Duration = Duration::from_secs(5);
 
 impl State {
     /// Adds `person`'s runs to `user`'s index, and notes the change for the scheduler: soon for the user and the people
@@ -133,19 +151,63 @@ impl State {
     fn add_to(&mut self, user: &str, person: &str, runs: &[Run]) -> Result<(), InvalidIndexInput> {
         self.store.add_runs(user, runs)?;
         if runs.iter().any(|run| !run.entries.is_empty()) {
-            let hop = self
-                .store
-                .get(user)
-                .and_then(|loaded| loaded.circle.get(person).copied());
-            let urgency = if hop.is_some_and(|hop| hop <= 1) {
-                Urgency::Soon
-            } else {
-                Urgency::Later
-            };
-            let noted = self.changes.entry(user.to_owned()).or_insert(urgency);
-            *noted = (*noted).max(urgency);
+            let near = self.hop(user, person).is_some_and(|hop| hop <= 1);
+            self.note_change(user, if near { Urgency::Soon } else { Urgency::Later });
         }
         Ok(())
+    }
+
+    /// How far `person` is in `user`'s circle.
+    fn hop(&self, user: &str, person: &str) -> Option<u64> {
+        self.store.get(user)?.circle.get(person).copied()
+    }
+
+    fn note_change(&mut self, user: &str, urgency: Urgency) {
+        let noted = self.changes.entry(user.to_owned()).or_insert(urgency);
+        *noted = (*noted).max(urgency);
+    }
+
+    /// Of `person`'s runs read live, what may point at a user they are two hops or more from (nearer, it is soon
+    /// anyway): a follow of the user, which its path names, is soon at once; a post or tag is checked after the round.
+    fn note_aims(&mut self, person: &str, homeserver: &str, runs: &[Run]) {
+        let far: Vec<String> = self
+            .store
+            .users_of(person)
+            .filter(|user| self.hop(user, person).is_some_and(|hop| hop > 1))
+            .map(str::to_owned)
+            .collect();
+        if far.is_empty() {
+            return;
+        }
+        for path in runs
+            .iter()
+            .flat_map(|run| &run.entries)
+            .filter(|entry| entry.is_record())
+            .map(Entry::path)
+        {
+            if let Some(followed) = path
+                .strip_prefix(FOLLOWS_PREFIX)
+                .and_then(|file| file.strip_suffix(".json"))
+            {
+                if far.iter().any(|user| user == followed) {
+                    self.note_change(followed, Urgency::Soon);
+                }
+            } else if is_post_version(path) || is_tag(path) {
+                if self.to_check.len() >= MAX_CHECKS_PER_ROUND {
+                    debug!(
+                        person,
+                        path, "Too many bodies to check this round; left with the circle's changes"
+                    );
+                    continue;
+                }
+                self.to_check.push(Check {
+                    person: person.to_owned(),
+                    homeserver: homeserver.to_owned(),
+                    path: path.to_owned(),
+                    users: far.clone(),
+                });
+            }
+        }
     }
 
     /// Adds to `homeserver`'s clock the writes of `events` their paths date. Only a write dates its cursor: a delete
@@ -451,6 +513,7 @@ impl NookReader {
                 clocks: HashMap::new(),
                 logs: HashMap::new(),
                 changes: HashMap::new(),
+                to_check: Vec::new(),
             })),
             hs_backoff: Arc::new(HomeserverBackoff::default()),
             quiet: Arc::new(QuietBackoff::default()),
@@ -566,6 +629,74 @@ impl NookReader {
             }
         };
         homeserver.is_none_or(|homeserver| self.hs_backoff.should_skip(&homeserver))
+    }
+
+    /// Reads the bodies of the records noted this round, and makes a user's change soon when one points at them: a
+    /// reply to, repost of or tag on something of theirs. At most [`CHECK_BUDGET`], and no further once `shutdown`
+    /// turns true: a body not read in time, or that fails to read, leaves the change as it was.
+    async fn check_aims(&self, shutdown: &watch::Receiver<bool>) {
+        let mut shutdown = shutdown.clone();
+        tokio::select! {
+            () = self.read_aims() => {}
+            () = tokio::time::sleep(CHECK_BUDGET) => debug!("Body checks ran out of time; the rest wait with the circle's changes"),
+            _ = shutdown.wait_for(|stop| *stop) => {}
+        }
+    }
+
+    /// Dropped part-way, its tasks are aborted with the `JoinSet`.
+    async fn read_aims(&self) {
+        let checks = std::mem::take(&mut self.state().to_check);
+        let mut tasks = JoinSet::new();
+        for check in checks {
+            if self.hs_backoff.should_skip(&check.homeserver) {
+                continue;
+            }
+            let (Ok(homeserver), Ok(person)) = (
+                PubkyId::try_from(check.homeserver.as_str()),
+                check.person.parse::<PublicKey>(),
+            ) else {
+                continue;
+            };
+            let Ok(resource) = PubkyResource::new(person, &check.path) else {
+                continue;
+            };
+            while tasks.len() >= CHECK_CONCURRENCY {
+                if let Some(Ok(done)) = tasks.join_next().await {
+                    self.aimed(done);
+                }
+            }
+            let client = self.client.clone();
+            tasks.spawn(async move {
+                let body = client.get_resource(&homeserver, &resource).await;
+                (check, body)
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok(done) = joined {
+                self.aimed(done);
+            }
+        }
+    }
+
+    fn aimed(&self, (check, body): (Check, Result<Vec<u8>, HsError>)) {
+        let body = match body {
+            Ok(body) => body,
+            Err(error) => {
+                debug!(person = check.person, path = check.path, %error, "Reading a body failed");
+                return;
+            }
+        };
+        let targets = targets_of(&body);
+        let mut state = self.state();
+        for user in check.users.iter().filter(|user| targets.contains(user)) {
+            debug!(
+                user,
+                person = check.person,
+                path = check.path,
+                "A record points at the user"
+            );
+            state.note_change(user, Urgency::Soon);
+        }
     }
 
     fn pending_marks(&self) -> MutexGuard<'_, Vec<(String, Mark)>> {
@@ -722,6 +853,7 @@ impl NookReader {
             }
             outcomes.insert(homeserver, outcome);
         }
+        self.check_aims(shutdown).await;
         // People the circles gained while reading are caught up now, so the next round reads them.
         self.catch_up_all(&mut tried).await;
         outcomes
@@ -1281,6 +1413,25 @@ fn adopt(state: &mut State, person: &str) -> Vec<String> {
     users
 }
 
+/// The authors of what a post or tag body points at: a post's parent and embed, a tag's target. Social v1 gives each
+/// as a `pubky://<author>/...` URI; the older posts' embed is an object holding one.
+fn targets_of(body: &[u8]) -> Vec<String> {
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice::<serde_json::Value>(body)
+    else {
+        return Vec::new();
+    };
+    ["parent", "embed", "uri"]
+        .iter()
+        .filter_map(|field| match fields.get(*field)? {
+            serde_json::Value::String(uri) => Some(uri.as_str()),
+            serde_json::Value::Object(embed) => embed.get("uri")?.as_str(),
+            _ => None,
+        })
+        .filter_map(|uri| uri.strip_prefix("pubky://")?.split('/').next())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The homeserver a person is read on, from the indexes, with when the PKARR record naming it was signed (ms): the
 /// newest resolution a writer recorded, else the one homeserver an index holds their graph on (signed at 0, unknown).
 fn home_of(store: &IndexStore, person: &str) -> Option<(String, u64)> {
@@ -1642,6 +1793,7 @@ impl UserCursors<ReaderError> for Lookups {
         known.graph_head = known.graph_head.max(cursor);
         known.activity_head = known.activity_head.max(cursor);
         known.from = cursor;
+        state.note_aims(user_id, hs_id, &runs);
         state.fold(user_id, runs);
         Ok(())
     }
@@ -1706,6 +1858,10 @@ mod tests {
     struct Scripted {
         mode: AtomicU8,
         reads: AtomicUsize,
+        /// Bodies by `pubky://<owner><path>`, answered by `get_resource`; anything else is a timeout.
+        bodies: std::sync::Mutex<HashMap<String, Vec<u8>>>,
+        /// Body reads never answer.
+        hang: std::sync::atomic::AtomicBool,
     }
 
     impl Scripted {
@@ -1713,7 +1869,16 @@ mod tests {
             Arc::new(Self {
                 mode: AtomicU8::new(mode),
                 reads: AtomicUsize::new(0),
+                bodies: std::sync::Mutex::new(HashMap::new()),
+                hang: std::sync::atomic::AtomicBool::new(false),
             })
+        }
+
+        fn body(&self, owner: &str, path: &str, body: serde_json::Value) {
+            self.bodies.lock().unwrap().insert(
+                format!("pubky://{owner}{path}"),
+                body.to_string().into_bytes(),
+            );
         }
 
         fn answer(
@@ -1796,8 +1961,21 @@ mod tests {
             self.answer(hs, &users, limit)
         }
 
-        async fn get_resource(&self, _: &PubkyId, _: &PubkyResource) -> Result<Vec<u8>, HsError> {
-            unimplemented!()
+        async fn get_resource(
+            &self,
+            hs: &PubkyId,
+            resource: &PubkyResource,
+        ) -> Result<Vec<u8>, HsError> {
+            if self.hang.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            let key = format!("pubky://{}{}", resource.owner.z32(), resource.path);
+            self.bodies
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| HsError::new(hs, HsOp::GetResource, HsErrorKind::Timeout))
         }
 
         async fn get_blob(
@@ -1858,6 +2036,121 @@ mod tests {
                 ..Person::default()
             },
         );
+    }
+
+    /// Alice follows Bob, who follows Carol: Bob is one hop from Alice, Carol two.
+    fn alice_bob_carol(reader: &NookReader, hs: &str) -> (String, String, String) {
+        let (alice, bob, carol) = (key(), key(), key());
+        let mut index = UserIndex::empty(&alice);
+        index
+            .add_runs(&[
+                follows(&alice, hs, 5, &[&bob]),
+                follows(&bob, hs, 5, &[&carol]),
+            ])
+            .unwrap();
+        reader.state().store.insert(index);
+        assert_eq!(reader.state().hop(&alice, &carol), Some(2));
+        (alice, bob, carol)
+    }
+
+    fn activity(author: &str, homeserver: &str, path: &str) -> Run {
+        Run {
+            author: author.into(),
+            homeserver: homeserver.into(),
+            group: ACTIVITY_GROUP.into(),
+            tail: Cursor(5),
+            head: Cursor(6),
+            entries: vec![Entry::Record {
+                path: path.into(),
+                cursor: Cursor(6),
+                hash: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_body_points_at_its_parent_embed_or_tagged_author() {
+        let (alice, bob) = (key(), key());
+        let reply = serde_json::json!({"content": "hi", "kind": "note", "parent": format!("pubky://{alice}/pub/social/v1/posts/0034ABCDEFGHJ/0034ABCDEFGHJ.json")});
+        assert_eq!(
+            targets_of(reply.to_string().as_bytes()),
+            vec![alice.clone()]
+        );
+        let repost = serde_json::json!({"content": "", "kind": "note", "embed": {"kind": "short", "uri": format!("pubky://{bob}/pub/pubky.app/posts/0034ABCDEFGHJ")}});
+        assert_eq!(targets_of(repost.to_string().as_bytes()), vec![bob.clone()]);
+        let tag = serde_json::json!({"uri": format!("pubky://{alice}/pub/social/v1/profile.json"), "label": "friend", "created_at": 1});
+        assert_eq!(targets_of(tag.to_string().as_bytes()), vec![alice]);
+        assert!(targets_of(b"not json").is_empty());
+        assert!(targets_of(br#"{"parent": "https://example.com/x"}"#).is_empty());
+    }
+
+    /// A reply by someone two hops out is soon for the user it answers once its body is read; one to someone else
+    /// stays with the circle's changes, and a follow of the user is soon from its path alone.
+    #[tokio::test]
+    async fn a_reply_from_further_out_is_soon_for_the_user_it_answers() {
+        let client = Scripted::new(EMPTY);
+        let reader = reader(client.clone());
+        let hs = key();
+        let (alice, bob, carol) = alice_bob_carol(&reader, &hs);
+        let (to_alice, to_bob) = (
+            "/pub/social/v1/posts/0034ABCDEFGHJ/0034ABCDEFGHJ.json",
+            "/pub/social/v1/posts/0034ABCDEFGHK/0034ABCDEFGHK.json",
+        );
+        client.body(&carol, to_alice, serde_json::json!({"content": "hi", "kind": "note", "parent": format!("pubky://{alice}/pub/social/v1/posts/0033ABCDEFGHJ/0033ABCDEFGHJ.json")}));
+        client.body(&carol, to_bob, serde_json::json!({"content": "hi", "kind": "note", "parent": format!("pubky://{bob}/pub/social/v1/posts/0033ABCDEFGHJ/0033ABCDEFGHJ.json")}));
+
+        reader
+            .state()
+            .note_aims(&carol, &hs, &[activity(&carol, &hs, to_bob)]);
+        reader.check_aims(&watch::channel(false).1).await;
+        assert_eq!(
+            reader.take_changes().get(&alice),
+            None,
+            "not aimed at Alice"
+        );
+
+        reader
+            .state()
+            .note_aims(&carol, &hs, &[activity(&carol, &hs, to_alice)]);
+        reader.check_aims(&watch::channel(false).1).await;
+        assert_eq!(reader.take_changes().get(&alice), Some(&Urgency::Soon));
+
+        reader
+            .state()
+            .note_aims(&carol, &hs, &[follows(&carol, &hs, 6, &[&alice])]);
+        assert!(reader.state().to_check.is_empty(), "a follow needs no body");
+        assert_eq!(reader.take_changes().get(&alice), Some(&Urgency::Soon));
+
+        // Bob is one hop away: his changes are soon anyway, so nothing of his is read.
+        reader
+            .state()
+            .note_aims(&bob, &hs, &[activity(&bob, &hs, to_alice)]);
+        assert!(reader.state().to_check.is_empty());
+    }
+
+    /// Bodies that never answer hold a round up for [`CHECK_BUDGET`] at most, and not at all once shutdown is asked.
+    #[tokio::test(start_paused = true)]
+    async fn body_checks_stop_at_their_budget_or_at_shutdown() {
+        let client = Scripted::new(EMPTY);
+        client.hang.store(true, Ordering::SeqCst);
+        let reader = reader(client);
+        let hs = key();
+        let (_, _, carol) = alice_bob_carol(&reader, &hs);
+        let path = "/pub/social/v1/posts/0034ABCDEFGHJ/0034ABCDEFGHJ.json";
+        let queue = || {
+            let runs: Vec<Run> = (0..20).map(|_| activity(&carol, &hs, path)).collect();
+            reader.state().note_aims(&carol, &hs, &runs);
+        };
+
+        queue();
+        let start = tokio::time::Instant::now();
+        reader.check_aims(&watch::channel(false).1).await;
+        assert_eq!(start.elapsed(), CHECK_BUDGET);
+
+        queue();
+        let start = tokio::time::Instant::now();
+        reader.check_aims(&watch::channel(true).1).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
     fn circle(reader: &NookReader, seed: &str) -> Vec<String> {
