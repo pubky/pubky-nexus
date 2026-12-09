@@ -1399,15 +1399,18 @@ impl crate::writer::IndexSource for NookReader {
             .map(|(key, runs)| (key.clone(), runs.clone()))
             .collect();
         let named: HashSet<&str> = scopes.keys().map(|key| key.homeserver.as_str()).collect();
-        // A homeserver the reader read is named by its own log; one it only knows from the files, by theirs.
+        // A homeserver the reader read is named by its own log; one it only knows from the files, by theirs. The mark
+        // is the higher of the two: runs came from both, and a mark lies at or above every run, however the reader's
+        // first read of the homeserver and the files' runs fell in time.
         let homeservers = named
             .iter()
             .filter_map(|homeserver| {
-                let row = state
-                    .logs
-                    .get(*homeserver)
-                    .or_else(|| loaded.index.homeservers.get(*homeserver))?;
-                Some((homeserver.to_string(), row.clone()))
+                let loaded_row = loaded.index.homeservers.get(*homeserver);
+                let mut row = state.logs.get(*homeserver).or(loaded_row)?.clone();
+                if let Some(loaded_row) = loaded_row {
+                    crate::store::raise_mark(&mut row, loaded_row);
+                }
+                Some((homeserver.to_string(), row))
             })
             .collect();
         let clocks = named
@@ -1873,6 +1876,52 @@ mod tests {
             !reader.state().clocks.contains_key(&hs),
             "the restored log's dates are forgotten with it"
         );
+    }
+
+    /// Runs taken in from files before the reader first reads their homeserver keep the files' higher mark in what
+    /// the writer is given, under the reader's own name for the log.
+    #[tokio::test]
+    async fn the_snapshot_mark_covers_runs_taken_in_before_first_contact() {
+        use crate::writer::IndexSource;
+        let reader = reader(Scripted::new(EMPTY));
+        let (alice, carol, hs) = (key(), key(), key());
+        let mark = |cursor: u64| Mark {
+            cursor: Cursor(cursor),
+            author: alice.clone(),
+            event_type: crate::index::EventType::Put,
+            path: format!("{FOLLOWS_PREFIX}{carol}.json"),
+            hash: None,
+        };
+        let mut index = UserIndex::empty(&alice);
+        index
+            .add_runs(&[follows(&alice, &hs, 50, &[&carol])])
+            .unwrap();
+        {
+            let mut state = reader.state();
+            state.store.insert(index);
+            // As `take_in` leaves it: the files' row, whose mark held.
+            state.store.note_homeserver(
+                &alice,
+                &HomeserverRow {
+                    homeserver: hs.clone(),
+                    epoch: "c1.phone".into(),
+                    mark: Some(mark(50)),
+                },
+            );
+            // Then the reader's first contact, at a lower event.
+            state.logs.insert(
+                hs.clone(),
+                HomeserverRow {
+                    homeserver: hs.clone(),
+                    epoch: "c2.nook".into(),
+                    mark: Some(mark(10)),
+                },
+            );
+        }
+        let snapshot = reader.snapshot(&alice).unwrap();
+        let row = &snapshot.homeservers[&hs];
+        assert_eq!(row.epoch, "c2.nook");
+        assert_eq!(row.mark.as_ref().map(|mark| mark.cursor), Some(Cursor(50)));
     }
 
     /// A homeserver serving the same full page again stops the catch-up instead of filling memory.
