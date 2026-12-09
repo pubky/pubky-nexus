@@ -121,6 +121,13 @@ async fn a_reply_from_two_hops_out_reaches_the_users_folder_within_seconds() -> 
         async move { files.read(&hot).await.ok().flatten().is_some() }
     })
     .await;
+    // Carl read and no write of the user's folder running or due soon: only the reply's body check can make one.
+    until("startup to settle", Duration::from_secs(30), || {
+        let settled =
+            !indexing.reader.reading_fails(&carl) && !indexing.scheduler.writing_soon(&seed);
+        async move { settled }
+    })
+    .await;
 
     // Carl replies to the user's post.
     let reply = post_path();

@@ -142,6 +142,8 @@ struct Check {
 const MAX_CHECKS_PER_ROUND: usize = 200;
 /// Bodies read at once.
 const CHECK_CONCURRENCY: usize = 8;
+/// Longest the body checks of one round may take: past it the rest are dropped and the next round starts on time.
+const CHECK_BUDGET: Duration = Duration::from_secs(5);
 
 impl State {
     /// Adds `person`'s runs to `user`'s index, and notes the change for the scheduler: soon for the user and the people
@@ -630,8 +632,19 @@ impl NookReader {
     }
 
     /// Reads the bodies of the records noted this round, and makes a user's change soon when one points at them: a
-    /// reply to, repost of or tag on something of theirs. A body that fails to read leaves the change as it was.
-    async fn check_aims(&self) {
+    /// reply to, repost of or tag on something of theirs. At most [`CHECK_BUDGET`], and no further once `shutdown`
+    /// turns true: a body not read in time, or that fails to read, leaves the change as it was.
+    async fn check_aims(&self, shutdown: &watch::Receiver<bool>) {
+        let mut shutdown = shutdown.clone();
+        tokio::select! {
+            () = self.read_aims() => {}
+            () = tokio::time::sleep(CHECK_BUDGET) => debug!("Body checks ran out of time; the rest wait with the circle's changes"),
+            _ = shutdown.wait_for(|stop| *stop) => {}
+        }
+    }
+
+    /// Dropped part-way, its tasks are aborted with the `JoinSet`.
+    async fn read_aims(&self) {
         let checks = std::mem::take(&mut self.state().to_check);
         let mut tasks = JoinSet::new();
         for check in checks {
@@ -840,7 +853,7 @@ impl NookReader {
             }
             outcomes.insert(homeserver, outcome);
         }
-        self.check_aims().await;
+        self.check_aims(shutdown).await;
         // People the circles gained while reading are caught up now, so the next round reads them.
         self.catch_up_all(&mut tried).await;
         outcomes
@@ -1847,6 +1860,8 @@ mod tests {
         reads: AtomicUsize,
         /// Bodies by `pubky://<owner><path>`, answered by `get_resource`; anything else is a timeout.
         bodies: std::sync::Mutex<HashMap<String, Vec<u8>>>,
+        /// Body reads never answer.
+        hang: std::sync::atomic::AtomicBool,
     }
 
     impl Scripted {
@@ -1855,6 +1870,7 @@ mod tests {
                 mode: AtomicU8::new(mode),
                 reads: AtomicUsize::new(0),
                 bodies: std::sync::Mutex::new(HashMap::new()),
+                hang: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
@@ -1950,6 +1966,9 @@ mod tests {
             hs: &PubkyId,
             resource: &PubkyResource,
         ) -> Result<Vec<u8>, HsError> {
+            if self.hang.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             let key = format!("pubky://{}{}", resource.owner.z32(), resource.path);
             self.bodies
                 .lock()
@@ -2083,7 +2102,7 @@ mod tests {
         reader
             .state()
             .note_aims(&carol, &hs, &[activity(&carol, &hs, to_bob)]);
-        reader.check_aims().await;
+        reader.check_aims(&watch::channel(false).1).await;
         assert_eq!(
             reader.take_changes().get(&alice),
             None,
@@ -2093,7 +2112,7 @@ mod tests {
         reader
             .state()
             .note_aims(&carol, &hs, &[activity(&carol, &hs, to_alice)]);
-        reader.check_aims().await;
+        reader.check_aims(&watch::channel(false).1).await;
         assert_eq!(reader.take_changes().get(&alice), Some(&Urgency::Soon));
 
         reader
@@ -2107,6 +2126,31 @@ mod tests {
             .state()
             .note_aims(&bob, &hs, &[activity(&bob, &hs, to_alice)]);
         assert!(reader.state().to_check.is_empty());
+    }
+
+    /// Bodies that never answer hold a round up for [`CHECK_BUDGET`] at most, and not at all once shutdown is asked.
+    #[tokio::test(start_paused = true)]
+    async fn body_checks_stop_at_their_budget_or_at_shutdown() {
+        let client = Scripted::new(EMPTY);
+        client.hang.store(true, Ordering::SeqCst);
+        let reader = reader(client);
+        let hs = key();
+        let (_, _, carol) = alice_bob_carol(&reader, &hs);
+        let path = "/pub/social/v1/posts/0034ABCDEFGHJ/0034ABCDEFGHJ.json";
+        let queue = || {
+            let runs: Vec<Run> = (0..20).map(|_| activity(&carol, &hs, path)).collect();
+            reader.state().note_aims(&carol, &hs, &runs);
+        };
+
+        queue();
+        let start = tokio::time::Instant::now();
+        reader.check_aims(&watch::channel(false).1).await;
+        assert_eq!(start.elapsed(), CHECK_BUDGET);
+
+        queue();
+        let start = tokio::time::Instant::now();
+        reader.check_aims(&watch::channel(true).1).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
     fn circle(reader: &NookReader, seed: &str) -> Vec<String> {

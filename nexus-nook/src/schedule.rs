@@ -187,6 +187,13 @@ impl<S: Changes + 'static> Scheduler<S> {
         self.users().get(seed).map(|slot| slot.lock_state)
     }
 
+    /// Whether a write of `seed`'s folder runs, or one is due within the [`Urgency::Soon`] delay.
+    pub fn writing_soon(&self, seed: &str) -> bool {
+        self.users()
+            .get(seed)
+            .is_some_and(|slot| slot.flushing || matches!(slot.dirty, Some((Urgency::Soon, _))))
+    }
+
     /// How many flushes of `seed`'s folder wrote a file.
     pub fn writes(&self, seed: &str) -> Option<u64> {
         self.users().get(seed).map(|slot| slot.writes)
