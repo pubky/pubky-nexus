@@ -122,6 +122,10 @@ impl Nook {
             async move { indexing.run(shutdown).await }
         });
         let restored = enroller.restore().await?;
+        let retrying = tokio::spawn({
+            let (enroller, shutdown) = (enroller.clone(), shutdown.clone());
+            async move { enroller.run(shutdown).await }
+        });
         let serving = tokio::spawn(enroll::http::serve(listener, enroller, shutdown));
         info!(restored, listen = %self.config.listen, "Nook ready");
         tokio::signal::ctrl_c()
@@ -133,6 +137,7 @@ impl Nook {
             .await
             .context("the enrollment endpoint")?
             .context("serving the enrollment endpoint")?;
+        retrying.await.context("the enrollment retries")?;
         running.await.context("the indexing task")?;
         Ok(())
     }

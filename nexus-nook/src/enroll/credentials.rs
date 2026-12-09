@@ -26,6 +26,13 @@ impl Credentials {
     pub fn open(data_dir: &Path) -> anyhow::Result<Self> {
         let dir = data_dir.join(GRANTS_DIR);
         fs::create_dir_all(&dir).with_context(|| format!("making {}", dir.display()))?;
+        for folder in [data_dir, dir.as_path()] {
+            for entry in fs::read_dir(folder)?.flatten() {
+                if entry.file_name().to_string_lossy().ends_with(TEMPORARY) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
         let key_path = data_dir.join(KEY_FILE);
         let key = match fs::read(&key_path) {
             Ok(bytes) => bytes.try_into().map_err(|bytes: Vec<u8>| {
@@ -104,20 +111,37 @@ fn check_user(user: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Ends the name of a file being written, removed at open if a crash left it.
+const TEMPORARY: &str = ".tmp";
+
 /// Writes `bytes` to `path` readable by the Nook's OS user only, through a temporary file renamed into place, so a
-/// crash leaves the old file or the new one.
+/// crash leaves the old file or the new one. Each write has its own temporary file: two writes of one path at once
+/// each rename a whole file, and the last one wins.
 fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let temporary = path.with_extension("tmp");
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("a file name")?;
+    let suffix: String = random_bytes::<8>()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let temporary = path.with_file_name(format!("{name}.{suffix}{TEMPORARY}"));
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options
+    let written = options
         .open(&temporary)
-        .with_context(|| format!("writing {}", temporary.display()))?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&temporary, path).with_context(|| format!("writing {}", path.display()))?;
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&temporary, path));
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(error).with_context(|| format!("writing {}", path.display()));
+    }
     Ok(())
 }
 
@@ -159,6 +183,44 @@ mod tests {
         again.delete(ANN).unwrap();
         again.delete(ANN).unwrap();
         assert_eq!(again.load_all().unwrap().len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saves_of_one_user_at_once_leave_one_whole_credential() {
+        let dir = data_dir("concurrent");
+        let store = std::sync::Arc::new(Credentials::open(&dir).unwrap());
+        let secrets: Vec<String> = (0..16)
+            .map(|n| format!("secret-{n}-{}", "x".repeat(4096)))
+            .collect();
+        std::thread::scope(|scope| {
+            for secret in &secrets {
+                let store = store.clone();
+                scope.spawn(move || store.save(ANN, secret).unwrap());
+            }
+        });
+        let loaded = store.load_all().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(secrets.contains(&loaded[0].1));
+        let left: Vec<_> = fs::read_dir(dir.join(GRANTS_DIR)).unwrap().collect();
+        assert_eq!(left.len(), 1, "no temporary file is left");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_crashed_write_is_cleaned_at_open() {
+        let dir = data_dir("crashed");
+        Credentials::open(&dir)
+            .unwrap()
+            .save(ANN, "secret")
+            .unwrap();
+        let stale = dir
+            .join(GRANTS_DIR)
+            .join(format!("{ANN}.0011223344556677.tmp"));
+        fs::write(&stale, b"half").unwrap();
+        let store = Credentials::open(&dir).unwrap();
+        assert!(!stale.exists());
+        assert_eq!(store.load_all().unwrap().len(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }
 
