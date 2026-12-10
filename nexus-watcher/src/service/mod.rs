@@ -77,11 +77,12 @@ impl NexusWatcher {
     /// The tasks share one [`HomeserverClient`], one event handler and one retry scheduler.
     ///
     /// Before it builds any task, it seeds the graph with [`seed_graph`]: it ingests
-    /// [`WatcherConfig::moderation_id`] if the graph does not hold it yet, through the same
-    /// ingestor (stack blacklist, PKARR lookup through the [`HomeserverClient`]) that discovers
-    /// users by reference. A moderator that cannot be ingested is logged and the start goes on,
-    /// with takedowns not applied. Seeding fails the start with a [`SeedError`] when the key is
-    /// not a public key, a graph or Redis call fails, or the graph holds no user afterwards.
+    /// [`WatcherConfig::moderation_id`], then each key of [`WatcherConfig::seed`] in order, that
+    /// the graph does not hold yet, through the same ingestor (stack blacklist, PKARR lookup
+    /// through the [`HomeserverClient`]) that discovers users by reference. A key that cannot be
+    /// ingested is logged and the start goes on; for the moderator, takedowns are not applied.
+    /// Seeding fails the start with a [`SeedError`] when a key is not a public key, a graph or
+    /// Redis call fails, or the graph holds no user afterwards.
     ///
     /// Expects [`PubkyConnector`] to be initialised.
     pub async fn start(shutdown_rx: Receiver<bool>, config: WatcherConfig) -> Result<(), DynError> {
@@ -97,13 +98,7 @@ impl NexusWatcher {
         ));
 
         let ingestor = UserIngestor::from_config(&config.stack, client.clone());
-        let moderation_id = &config.moderation_id;
-        seed_graph(
-            &ingestor,
-            moderation_id,
-            std::slice::from_ref(moderation_id),
-        )
-        .await?;
+        seed_graph(&ingestor, &config.moderation_id, &config.seed).await?;
 
         let event_handler: Arc<dyn EventHandler> =
             Arc::new(DefaultEventHandler::from_config(&config, client.clone()));

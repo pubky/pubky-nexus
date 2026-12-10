@@ -6,6 +6,7 @@ use nexus_common::db::GraphError;
 use nexus_common::models::error::ModelError;
 use nexus_common::models::user::{any_user_exists, IngestOutcome, UserIngestor};
 use pubky_social_specs::PubkyId;
+use std::collections::HashSet;
 use tracing::{debug, error, info};
 
 /// Why seeding stopped the watcher's start.
@@ -28,8 +29,8 @@ pub enum SeedError {
     Redis(#[from] RedisError),
 }
 
-/// Ingests each of `keys` the graph does not hold yet, one at a time and in order, then checks
-/// that the graph holds a user.
+/// Ingests `moderation_id`, then each key of `seed` in order, one at a time, then checks that the
+/// graph holds a user. A key listed twice is handled once.
 ///
 /// A key already in the graph is skipped without a lookup. A key that publishes no homeserver,
 /// names a blacklisted one or whose lookup fails is not written: it is logged at error level and
@@ -43,8 +44,12 @@ pub enum SeedError {
 pub async fn seed_graph(
     ingestor: &UserIngestor,
     moderation_id: &PubkyId,
-    keys: &[PubkyId],
+    seed: &[PubkyId],
 ) -> Result<(), SeedError> {
+    let mut seen = HashSet::new();
+    let keys = std::iter::once(moderation_id)
+        .chain(seed)
+        .filter(|key| seen.insert(*key));
     for key in keys {
         let skipped = match ingestor.maybe_ingest_user(key).await {
             Ok(IngestOutcome::AlreadyKnown) => {
@@ -243,6 +248,28 @@ mod tests {
             stored.iter().all(Option::is_none),
             "no skipped key is written"
         );
+        Ok(())
+    }
+
+    /// The moderator is ingested like a seed key, and a moderator listed again in `seed` is looked
+    /// up once.
+    #[tokio_shared_rt::test(shared)]
+    async fn the_moderator_is_seeded_once() -> Result<(), DynError> {
+        StackManager::setup(&StackConfig::default()).await?;
+        let (moderator, keypair) = new_key();
+        let homeserver = random_pubky_id();
+        let resolver = Arc::new(
+            MockResolver::default().answering(&moderator, Answer::names(&keypair, &homeserver)),
+        );
+        let ingestor = UserIngestor::new([], resolver.clone());
+
+        let seeded = seed_graph(&ingestor, &moderator, std::slice::from_ref(&moderator)).await;
+        let bound = get_user_ids_by_homeserver(homeserver.as_ref()).await;
+        exec_single_row(queries::del::delete_user(moderator.as_ref())).await?;
+
+        seeded?;
+        assert_eq!(resolver.lookups.load(Ordering::SeqCst), 1);
+        assert_eq!(bound?, [moderator.to_string()]);
         Ok(())
     }
 
