@@ -216,10 +216,10 @@ impl DefaultEventHandler {
             }
             EventType::Del => {
                 // The DEL tells of an older state of its path: a PUT after it wrote the
-                // object that is there, and that PUT's own event indexes it. Applying the DEL
-                // would remove what the index holds, and the PUT, read again, would add it
-                // back as new, with its notifications. The DEL is not applied, but it was
-                // processed: its line is stored as any other's.
+                // object that is there. Applying the DEL would remove what the index holds,
+                // and that PUT, read again, would add it back as new, with its notifications.
+                // So the DEL is not applied, and the object is left to that PUT's own event.
+                // The line of this DEL is stored, as an applied DEL's is.
                 if del_rule == DelRule::AskPath
                     && holds_object(event, self.client.as_ref(), homeserver_id).await?
                 {
