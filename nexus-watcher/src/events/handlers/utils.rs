@@ -2,6 +2,7 @@ use crate::errors::EventProcessorError;
 use nexus_common::models::{
     error::{ModelError, ModelResult},
     post::{PostDetails, PostKind, PostRelationships},
+    user::IngestOutcome,
 };
 use std::hash::{BuildHasher, Hash, RandomState};
 use std::sync::LazyLock;
@@ -13,11 +14,12 @@ use tokio::sync::{Mutex, MutexGuard};
 /// Propagates the failures no retry can cure, so the event is dropped instead of
 /// churning in the retry queue: [`ModelError::HsBlacklisted`] becomes the non-retryable
 /// [`EventProcessorError::HsBlacklisted`], and [`ModelError::InvalidInput`], an id that is
-/// no public key, becomes [`EventProcessorError::SpecValidation`]. Any other ingestion
-/// error is swallowed: the handler returns `MissingDependency` anyway, and the next retry
-/// re-attempts the ingestion. (`maybe_ingest_user` already logs the underlying failure.)
+/// no public key, becomes [`EventProcessorError::SpecValidation`]. The outcome, and any
+/// other ingestion error, is swallowed: the handler returns `MissingDependency` anyway, and
+/// the next retry re-attempts the ingestion. (`maybe_ingest_user` already logs the
+/// underlying failure.)
 pub(super) fn fail_on_permanent_ingest_error(
-    ingest_result: ModelResult<()>,
+    ingest_result: ModelResult<IngestOutcome>,
 ) -> Result<(), EventProcessorError> {
     match ingest_result {
         Err(e @ (ModelError::HsBlacklisted { .. } | ModelError::InvalidInput(_))) => Err(e.into()),
@@ -108,7 +110,7 @@ mod tests {
     /// A failure a retry may cure leaves the handler to report its missing dependency.
     #[test]
     fn other_ingest_outcomes_are_swallowed() {
-        assert!(fail_on_permanent_ingest_error(Ok(())).is_ok());
+        assert!(fail_on_permanent_ingest_error(Ok(IngestOutcome::AlreadyKnown)).is_ok());
         assert!(fail_on_permanent_ingest_error(Err(ModelError::Generic("dht".into()))).is_ok());
     }
 

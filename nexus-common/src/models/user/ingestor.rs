@@ -10,6 +10,22 @@ use crate::models::user::{
 };
 use crate::StackConfig;
 
+/// What [`UserIngestor::maybe_ingest_user`] did with a key that raised no error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IngestOutcome {
+    /// A user row exists, bound or not. No lookup was made and nothing was written.
+    AlreadyKnown,
+    /// The user was resolved, written as a stub, bound from the resolved record and given a
+    /// cursor at 0.
+    Ingested {
+        /// The homeserver the user's record names.
+        hs_id: String,
+    },
+    /// The key publishes no record, its record names no homeserver, or the key is itself a
+    /// homeserver key. Nothing was written.
+    NoHomeserver,
+}
+
 /// Ingests previously-unknown users unless their HS is blacklisted.
 #[derive(Clone)]
 pub struct UserIngestor {
@@ -106,18 +122,21 @@ impl UserIngestor {
         Ok(Some((hs_id, stored)))
     }
 
-    /// Resolves and persists a previously-unknown user.
+    /// Resolves and persists a previously-unknown user, and says which [`IngestOutcome`]
+    /// it reached.
     ///
-    /// Returns [`ModelError::HsBlacklisted`] if the user's resolved HS is blacklisted.
+    /// Returns [`ModelError::HsBlacklisted`] if the user's resolved HS is blacklisted,
+    /// [`ModelError::InvalidInput`] if `user_id` is not a public key and
+    /// [`ModelError::Generic`] if the lookup failed.
     #[tracing::instrument(name = "user.ingest", skip_all)]
-    pub async fn maybe_ingest_user(&self, user_id: &PubkyId) -> ModelResult<()> {
+    pub async fn maybe_ingest_user(&self, user_id: &PubkyId) -> ModelResult<IngestOutcome> {
         let user_id_str = user_id.to_string();
         // Whether the node exists, not whether it reads: one that does not
         // deserialize is still a known user, and must not be looked up and
         // bound to a homeserver again.
         if users_exist(&[&user_id_str]).await? {
             tracing::debug!("Skipping ingestion: {user_id_str} already known");
-            return Ok(());
+            return Ok(IngestOutcome::AlreadyKnown);
         }
 
         let resolved = self
@@ -127,7 +146,7 @@ impl UserIngestor {
 
         let Some((hs_id, record)) = resolved else {
             tracing::warn!("Skipping ingestion: {user_id} has no published HS or is an HS PK");
-            return Ok(());
+            return Ok(IngestOutcome::NoHomeserver);
         };
 
         // Do not add to index, as this would affect the timeline of events for this user.
@@ -145,7 +164,7 @@ impl UserIngestor {
         // Seed the user's HS cursor floor (no-op if we're already tracking them).
         UserHsCursor::init(user_id, &hs_id).await?;
 
-        Ok(())
+        Ok(IngestOutcome::Ingested { hs_id })
     }
 }
 
@@ -194,7 +213,13 @@ mod tests {
             }),
         );
 
-        ingestor.maybe_ingest_user(&user_id).await?;
+        let outcome = ingestor.maybe_ingest_user(&user_id).await?;
+        assert_eq!(
+            outcome,
+            IngestOutcome::Ingested {
+                hs_id: homeserver.to_string()
+            }
+        );
 
         let query = Query::new(
             "ingested_user_record",

@@ -23,7 +23,7 @@ pub use homeserver_resolver::{
     pkdns_record_of, PkdnsHomeserverResolver, PkdnsRecord, PubkyConnectorResolver, StoredRecord,
 };
 pub use influencers::{Influencers, GLOBAL_INFLUENCERS_CACHE_SIZE};
-pub use ingestor::UserIngestor;
+pub use ingestor::{IngestOutcome, UserIngestor};
 pub use relationship::Relationship;
 pub use search::{
     UserSearch, UsersByTagSearch, TAG_GLOBAL_USER_TAGGERS, USER_ID_KEY_PARTS, USER_NAME_KEY_PARTS,
