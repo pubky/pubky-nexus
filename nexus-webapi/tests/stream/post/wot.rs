@@ -60,35 +60,28 @@ fn count_id(body: &Value, id: &str) -> usize {
 }
 
 #[tokio_shared_rt::test(shared)]
-async fn test_wot_post_stream_excludes_spam_and_includes_self() -> Result<()> {
+async fn test_wot_post_stream_excludes_spam_and_self() -> Result<()> {
     let path = format!("{ROOT_PATH}?source=wot&observer_id={OBSERVER}&depth=2&limit=30");
     let body = get_request(&path).await?;
     assert!(body.is_array());
-    // Spammer (no inbound follows) and merely-tagged (not followed)
-    // bitcoiners/artists are absent from the trust network.
-    assert_excludes(&body, &[P_S, P_BTC1, P_BTC5, P_ART1]);
-    // The observer's own post is always part of My network, exactly once even
-    // though the D1->O cycle also reaches O at depth 2.
-    assert_eq!(
-        count_id(&body, P_O),
-        1,
-        "observer's own post must appear once"
-    );
+    // Spammer (no inbound follows), the observer's own post (excluded even though
+    // the D1->O cycle makes O reachable at depth 2), and merely-tagged (not
+    // followed) bitcoiners/artists are all absent from the trust network.
+    assert_excludes(&body, &[P_S, P_O, P_BTC1, P_BTC5, P_ART1]);
     Ok(())
 }
 
 #[tokio_shared_rt::test(shared)]
 async fn test_wot_post_stream_depth_matrix_and_dedup() -> Result<()> {
-    // depth 1: directly-followed authors with posts (D1, D1B) and the observer's
-    // own post; D2 is at depth 2.
+    // depth 1: only directly-followed authors with posts (D1, D1B); D2 is at depth 2.
     let path = format!("{ROOT_PATH}?source=wot&observer_id={OBSERVER}&depth=1&limit=30");
     let body = get_request(&path).await?;
-    assert_exact_set(&body, &[P_D1, P_D1B, P_O]);
+    assert_exact_set(&body, &[P_D1, P_D1B]);
 
     // depth 2: adds D2.
     let path = format!("{ROOT_PATH}?source=wot&observer_id={OBSERVER}&depth=2&limit=30");
     let body = get_request(&path).await?;
-    assert_exact_set(&body, &[P_D1, P_D1B, P_D2, P_O]);
+    assert_exact_set(&body, &[P_D1, P_D1B, P_D2]);
     // D2 is reachable via O->D1->D2 and O->D1B->D2 but must appear exactly once.
     assert_eq!(
         count_id(&body, P_D2),
@@ -268,10 +261,13 @@ async fn test_wot_validation_errors() -> Result<()> {
 
 #[tokio_shared_rt::test(shared)]
 async fn test_wot_cold_start_and_backward_compat() -> Result<()> {
-    // Cold start: an observer with no follows still sees their own posts.
+    // Cold start: an observer with no follows yields an empty (but valid) stream.
     let path = format!("{ROOT_PATH}?source=wot&observer_id={SPAMMER}&depth=2");
     let body = get_request(&path).await?;
-    assert_exact_set(&body, &[P_S]);
+    assert!(
+        body.as_array().expect("array").is_empty(),
+        "cold-start WoT stream should be empty"
+    );
 
     // Backward-compat: `depth` on a non-wot source is ignored; global feed still works.
     let path = format!("{ROOT_PATH}?source=all&depth=2&limit=5");
@@ -302,11 +298,7 @@ async fn test_wot_post_keys_parity() -> Result<()> {
         posts.len(),
         "WoT post-keys and posts streams must align"
     );
-    assert_eq!(
-        posts.len(),
-        4,
-        "observer O has 3 WoT posts at depth 2 plus their own"
-    );
+    assert_eq!(posts.len(), 3, "observer O has 3 WoT posts at depth 2");
     Ok(())
 }
 
@@ -319,7 +311,7 @@ async fn test_wot_post_stream_order_ascending() -> Result<()> {
     let ids = post_ids(&body);
     assert_eq!(
         ids.iter().map(String::as_str).collect::<Vec<_>>(),
-        vec![P_O, P_D1, P_D1B, P_D2],
+        vec![P_D1, P_D1B, P_D2],
         "order=ascending must return oldest-first"
     );
     Ok(())

@@ -1542,7 +1542,6 @@ async fn tombstoned_external_reply_stays_out_of_root_graph_reads() -> Result<()>
         Pagination::default(),
         Some(KindFilter::Kind(PostKind::Short)),
         None,
-        true,
     )?;
     let mut rows = get_neo4j_graph()?.execute(stream).await?;
     let mut streamed = Vec::new();
