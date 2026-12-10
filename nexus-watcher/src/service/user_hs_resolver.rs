@@ -12,13 +12,14 @@
 use nexus_common::db::{fetch_key_from_graph, fetch_row_from_graph, queries, GraphResult};
 use nexus_common::models::user::{
     set_user_homeserver_from_record, set_user_homeserver_stale, PkdnsHomeserverResolver,
-    PkdnsRecord,
+    PkdnsRecord, UserIngestor,
 };
 use nexus_common::types::DynError;
 use nexus_common::WatcherConfig;
 use opentelemetry::metrics::{Counter, Gauge, Histogram};
 use opentelemetry::{global, KeyValue};
 use pubky::PublicKey;
+use pubky_social_specs::PubkyId;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -99,6 +100,8 @@ impl UnboundBackoff {
 
 pub struct UserHsResolverRunner {
     resolver: Arc<dyn PkdnsHomeserverResolver>,
+    ingestor: UserIngestor,
+    moderator: PubkyId,
     ttl_ms: u64,
     unbound_backoff: UnboundBackoff,
     shutdown_rx: Receiver<bool>,
@@ -111,6 +114,8 @@ impl UserHsResolverRunner {
         shutdown_rx: Receiver<bool>,
     ) -> Self {
         Self {
+            ingestor: UserIngestor::from_config(&config.stack, resolver.clone()),
+            moderator: config.moderation_id.clone(),
             resolver,
             ttl_ms: config.hs_resolver_ttl,
             unbound_backoff: UnboundBackoff::default(),
@@ -120,14 +125,43 @@ impl UserHsResolverRunner {
 
     pub async fn run(&self) -> Result<(), DynError> {
         let mut shutdown_rx = self.shutdown_rx.clone();
-        run(
+        let result = run(
             self.resolver.as_ref(),
             self.ttl_ms,
             &self.unbound_backoff,
             &mut shutdown_rx,
         )
-        .await
+        .await;
+        if !*shutdown_rx.borrow() {
+            ingest_moderator(&self.ingestor, &self.moderator).await;
+        }
+        result
     }
+}
+
+/// Ingests the moderator when it has no homeserver binding, and warns while it stays
+/// unbound: the key-based runner reads only bound users, so until then no takedown is
+/// applied. Runs every tick, so a lookup that fails at start-up is tried again on the
+/// next one; a bound moderator costs one graph query.
+async fn ingest_moderator(ingestor: &UserIngestor, moderator: &PubkyId) {
+    let id = moderator.as_ref();
+    let reason = match get_user_homeserver(id).await {
+        Ok(Some(_)) => return,
+        Err(e) => e.to_string(),
+        // Writes nothing when the key publishes no homeserver, or when the user row exists.
+        Ok(None) => match ingestor.maybe_ingest_user(moderator).await {
+            Err(e) => e.to_string(),
+            Ok(()) => match get_user_homeserver(id).await {
+                Ok(Some(_)) => return,
+                Ok(None) => "no homeserver binding".to_string(),
+                Err(e) => e.to_string(),
+            },
+        },
+    };
+    warn!(
+        moderator = id,
+        reason, "Moderator not bound to a homeserver: takedowns are not applied"
+    );
 }
 
 /// Main entry point for one cycle of the periodic task.
@@ -1081,6 +1115,33 @@ mod tests {
         assert!(get_user_ids_by_homeserver(&hs_id).await?.contains(&user_id));
 
         cleanup_test_user(&user_id).await?;
+
+        Ok(())
+    }
+
+    /// An unknown moderator is ingested and bound from the record it publishes.
+    #[tokio_shared_rt::test(shared)]
+    async fn test_ingest_moderator_binds_an_unknown_moderator() -> Result<(), DynError> {
+        setup().await?;
+
+        let moderator = Keypair::random();
+        let moderator_id = PubkyId::from(moderator.public_key());
+        let hs_id = random_pubky_id();
+        let resolver = MockResolver::signed_by(&moderator, Some(&hs_id), 10);
+        let ingestor = UserIngestor::new([], Arc::new(resolver));
+
+        ingest_moderator(&ingestor, &moderator_id).await;
+
+        assert_eq!(
+            get_user_homeserver(moderator_id.as_ref()).await?,
+            Some(UserHomeserverMapping {
+                hs_id: hs_id.to_string(),
+                stale: false,
+                record_ts: Some(10),
+            })
+        );
+
+        cleanup_test_user(moderator_id.as_ref()).await?;
 
         Ok(())
     }
