@@ -3036,7 +3036,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-common"
-version = "0.4.1"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -3071,7 +3071,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-examples"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "nexus-common",
@@ -3082,7 +3082,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-watcher"
-version = "0.4.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3113,7 +3113,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-webapi"
-version = "0.4.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3152,7 +3152,7 @@ dependencies = [
 
 [[package]]
 name = "nexusd"
-version = "0.4.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4163,7 +4163,8 @@ dependencies = [
 [[package]]
 name = "pubky-social-specs"
 version = "1.0.0"
-source = "git+https://github.com/pubky/pubky-social-specs?rev=36f1073a4e5a7ab09fe8e75983730d5ae36bee3b#36f1073a4e5a7ab09fe8e75983730d5ae36bee3b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "80ae38a39952adb021b745037c7f4ac908c3aada67fdb56742648318e0685ecf"
 dependencies = [
  "base32",
  "base64 0.22.1",
@@ -5058,9 +5059,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

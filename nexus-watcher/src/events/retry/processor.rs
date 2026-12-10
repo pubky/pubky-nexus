@@ -2,7 +2,7 @@ use std::cmp::min;
 use std::sync::Arc;
 
 use crate::errors::EventProcessorError;
-use crate::events::{Event, ParseResult};
+use crate::events::{Event, EventType, ParseResult};
 use chrono::{DateTime, Utc};
 use nexus_common::config::EventRetryConfig;
 use nexus_common::WatcherConfig;
@@ -123,9 +123,9 @@ impl RetryProcessor {
 
         // The entry is what its origin homeserver said. A user mapped to another homeserver
         // since is read there, and that homeserver's stream delivers what they hold: a queued
-        // PUT adds nothing, and a queued DEL, which fetches nothing, would remove what they
-        // took along. The cost is a delete of something they did not take along: it is lost
-        // with the entry.
+        // PUT adds nothing, and a queued DEL, which asks only its origin, would remove what
+        // they took along once it is gone from there. The cost is a delete of something they
+        // did not take along: it is lost with the entry.
         if !self
             .event_handler
             .retries(&event, &origin_homeserver_id)
@@ -164,24 +164,44 @@ impl RetryProcessor {
                 .await;
         };
 
-        self.settle_failed_retry(index_key, &retry_event, &event, error)
-            .await
+        let failed = FailedRetry {
+            index_key,
+            retry_event: &retry_event,
+            event: &event,
+            origin_homeserver_id: &origin_homeserver_id,
+        };
+        self.settle_failed_retry(failed, error).await
     }
 
     /// Settles an entry whose retry failed with `error`: removes it, or reschedules it, as
-    /// [`retry_outcome`] says. Returns the error when it stops the batch.
+    /// [`retry_outcome`] says. A DEL that used up its limit is applied first, and settled by
+    /// how that went. Returns the error when it stops the batch.
     async fn settle_failed_retry(
         &self,
-        index_key: &IndexKey,
-        retry_event: &RetryEvent,
-        event: &Event,
+        failed: FailedRetry<'_>,
         error: EventProcessorError,
     ) -> Result<(), EventProcessorError> {
+        let FailedRetry {
+            index_key,
+            retry_event,
+            event,
+            ..
+        } = failed;
         let ev_uri = &retry_event.event_uri;
         let ev_retry_count = retry_event.retry_count;
 
         let limit = self.limit_reached(event, ev_retry_count, &error).await;
-        let (e, outcome) = retry_outcome(error, limit);
+        let (e, outcome) = match retry_outcome(error, limit) {
+            (e, RetryOutcome::DeadLetter) if event.event_type == EventType::Del => {
+                let Err(apply_error) = self.apply_del_at_limit(&failed, &e).await else {
+                    return self
+                        .remove_if_current(index_key, retry_event.nonce, ev_uri)
+                        .await;
+                };
+                retry_outcome(apply_error, Ok(true))
+            }
+            settled => settled,
+        };
         match outcome {
             RetryOutcome::Drop => {
                 // Not worth retrying (ParseFailed, etc.) - dead-letter immediately. No flip is
@@ -211,6 +231,23 @@ impl RetryProcessor {
         }
 
         Ok(())
+    }
+
+    /// Applies the DEL of `failed`, whose retries used up their limit with `error`, without
+    /// asking its homeserver what the path holds. Nothing reads a dead-lettered entry again:
+    /// a delete read while the homeserver could not answer would leave what the user deleted
+    /// indexed for good.
+    async fn apply_del_at_limit(
+        &self,
+        failed: &FailedRetry<'_>,
+        error: &EventProcessorError,
+    ) -> Result<(), EventProcessorError> {
+        let ev_uri = &failed.retry_event.event_uri;
+        let ev_retry_count = failed.retry_event.retry_count;
+        warn!("DEL {ev_uri} exceeded max retries ({ev_retry_count}), applying it unasked: {error}");
+        self.event_handler
+            .handle_del_at_limit(failed.event, failed.origin_homeserver_id)
+            .await
     }
 
     /// Whether `retry_count` attempts have used up the limit `error` gives `event`.
@@ -320,6 +357,15 @@ impl RetryProcessor {
 
         Ok(())
     }
+}
+
+/// A queue entry whose retry failed, with the event it parsed into.
+#[derive(Clone, Copy)]
+struct FailedRetry<'a> {
+    index_key: &'a IndexKey,
+    retry_event: &'a RetryEvent,
+    event: &'a Event,
+    origin_homeserver_id: &'a PubkyId,
 }
 
 /// Logs that `retry_event` used up its limit and is removed.
@@ -618,6 +664,151 @@ mod tests {
         ) -> Result<(), EventProcessorError> {
             Err(self.error.clone())
         }
+    }
+
+    /// Handler whose attempts fail with `error`, and whose application of a DEL at its retry
+    /// limit ends with `at_limit` and is counted.
+    struct DelAtLimitHandler {
+        error: EventProcessorError,
+        at_limit: Result<(), EventProcessorError>,
+        applied: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl EventHandler for DelAtLimitHandler {
+        async fn handle(
+            &self,
+            _event: &Event,
+            _homeserver_id: &PubkyId,
+        ) -> Result<(), EventProcessorError> {
+            Err(self.error.clone())
+        }
+
+        async fn handle_del_at_limit(
+            &self,
+            _event: &Event,
+            _homeserver_id: &PubkyId,
+        ) -> Result<(), EventProcessorError> {
+            self.applied
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.at_limit.clone()
+        }
+    }
+
+    /// Only a DEL that used up its retry limit is applied unasked, once. Applied, it leaves
+    /// the queue. When applying it fails, the entry is settled by that failure: dead-lettered,
+    /// or kept with its attempts uncounted while Neo4j is down, which stops the batch.
+    #[tokio::test]
+    async fn only_a_del_at_its_retry_limit_is_applied_unasked() {
+        let config = EventRetryConfig::default();
+        let limit = config.max_retries;
+        let failure = || EventProcessorError::Generic("the homeserver cannot say".to_string());
+        let graph_down = || EventProcessorError::GraphQueryFailed(true, "refused".to_string());
+        // The entry, how applying it at the limit ends; then how often it is applied, the
+        // attempts of the entry left in the queue, and whether the batch goes on
+        let cases = [
+            (EventType::Del, limit, Ok(()), 1, None, true),
+            (EventType::Del, limit, Err(failure()), 1, None, true),
+            (
+                EventType::Del,
+                limit,
+                Err(graph_down()),
+                1,
+                Some(limit),
+                false,
+            ),
+            (EventType::Del, limit - 1, Ok(()), 0, Some(limit), true),
+            (EventType::Put, limit, Ok(()), 0, None, true),
+        ];
+
+        for (event_type, retry_count, at_limit, applied, queued_at, goes_on) in cases {
+            let case = format!("{event_type:?} after {retry_count} attempts, then {at_limit:?}");
+            let store: Arc<dyn RetryStore> = Arc::new(InMemoryRetryStore::new());
+            store
+                .put(&RetryEvent {
+                    retry_count,
+                    event_type,
+                    event_uri: URI.to_string(),
+                    next_retry_at: Utc::now().timestamp_millis() - 1_000,
+                    origin_homeserver_id: HS.to_string(),
+                    nonce: 1,
+                })
+                .await
+                .unwrap();
+            let handler = Arc::new(DelAtLimitHandler {
+                error: failure(),
+                at_limit,
+                applied: Default::default(),
+            });
+            let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+            let processor = Arc::new(RetryProcessor {
+                event_handler: handler.clone(),
+                shutdown_rx,
+                config: config.clone(),
+                store: store.clone(),
+            });
+
+            let run = processor.run_internal().await;
+
+            assert_eq!(run.is_ok(), goes_on, "{case}: {run:?}");
+            let applied_times = handler.applied.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(applied_times, applied, "{case}");
+            let entry = store.get(&IndexKey::for_uri(URI)).await.unwrap();
+            assert_eq!(entry.map(|entry| entry.retry_count), queued_at, "{case}");
+        }
+    }
+
+    /// Handler that asks nothing of a homeserver: it fails every attempt, and counts them.
+    #[derive(Default)]
+    struct CountingHandler {
+        attempts: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl EventHandler for CountingHandler {
+        async fn handle(
+            &self,
+            _event: &Event,
+            _homeserver_id: &PubkyId,
+        ) -> Result<(), EventProcessorError> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(EventProcessorError::Generic("failed".to_string()))
+        }
+    }
+
+    /// A handler that asks nothing has nothing to leave out at the limit: the DEL is handled
+    /// once more as it was before, and dead-lettered when that fails too.
+    #[tokio::test]
+    async fn a_handler_that_asks_nothing_handles_a_del_at_its_limit_once_more() {
+        let config = EventRetryConfig::default();
+        let store: Arc<dyn RetryStore> = Arc::new(InMemoryRetryStore::new());
+        store
+            .put(&RetryEvent {
+                retry_count: config.max_retries,
+                event_type: EventType::Del,
+                event_uri: URI.to_string(),
+                next_retry_at: Utc::now().timestamp_millis() - 1_000,
+                origin_homeserver_id: HS.to_string(),
+                nonce: 1,
+            })
+            .await
+            .unwrap();
+        let handler = Arc::new(CountingHandler::default());
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let processor = Arc::new(RetryProcessor {
+            event_handler: handler.clone(),
+            shutdown_rx,
+            config,
+            store: store.clone(),
+        });
+
+        processor.run_internal().await.expect("the batch goes on");
+
+        let attempts = handler.attempts.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(attempts, 2);
+        let entry = store.get(&IndexKey::for_uri(URI)).await.unwrap();
+        assert!(entry.is_none(), "dead-lettered");
     }
 
     /// A flip step only fails for a user at `v0`, so a `FlipFailed` entry whose user is `v1`

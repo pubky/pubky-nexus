@@ -8,12 +8,6 @@ use anyhow::Result;
 
 // ##### REACH: FOLLOWING ####
 
-// Post order by timeline
-pub const POST_EA_ING: &str = "00000039YD9DP";
-pub const POST_EB_ING: &str = "00000039YD9BM";
-pub const POST_EC_ING: &str = "00000039YD9CE";
-pub const POST_ED_ING: &str = "00000039YD9C0";
-
 const START_SCORE: &str = "5";
 
 #[tokio_shared_rt::test(shared)]
@@ -27,7 +21,14 @@ async fn test_stream_posts_by_engagement_reach_following_with_tag() -> Result<()
         None,
         None,
         None,
-        &[POST_EA_ING, POST_EB_ING, POST_EC_ING, POST_ED_ING],
+        &[
+            "00000039YD99Y",
+            "00000039YD9DP",
+            "00000039YD9BM",
+            "00000039YD9B2",
+            "00000039YD9CE",
+            "00000039YD9C0",
+        ],
     )
     .await
 }
@@ -43,7 +44,12 @@ async fn test_stream_posts_by_engagement_reach_following_with_tag_and_start() ->
         None,
         None,
         None,
-        &[POST_EB_ING, POST_EC_ING, POST_ED_ING],
+        &[
+            "00000039YD9BM",
+            "00000039YD9B2",
+            "00000039YD9CE",
+            "00000039YD9C0",
+        ],
     )
     .await
 }
@@ -59,7 +65,7 @@ async fn test_stream_posts_by_engagement_reach_following_with_tag_start_and_skip
         None,
         Some(2),
         None,
-        &[POST_ED_ING],
+        &["00000039YD9CE", "00000039YD9C0"],
     )
     .await
 }
@@ -76,10 +82,9 @@ async fn test_stream_posts_by_engagement_reach_following_with_tag_start_skip_and
         None,
         Some(1),
         Some(1),
-        // POST_EC_ING and POST_ED_ING are tied at engagement 2; the `p.id` tiebreaker
-        // orders POST_EC_ING first (higher id, descending), so skip=1 deterministically
-        // returns it.
-        &[POST_EC_ING],
+        // Under the start cursor Amsterdam's own 00000039YD9B2 ranks second, so
+        // skip=1 returns it.
+        &["00000039YD9B2"],
     )
     .await
 }
@@ -95,7 +100,12 @@ async fn test_stream_posts_by_engagement_reach_following_with_tag_and_end() -> R
         Some("3"),
         None,
         None,
-        &[POST_EA_ING, POST_EB_ING],
+        &[
+            "00000039YD99Y",
+            "00000039YD9DP",
+            "00000039YD9BM",
+            "00000039YD9B2",
+        ],
     )
     .await
 }
@@ -111,18 +121,12 @@ async fn test_stream_posts_by_engagement_reach_following_with_tag_start_and_end(
         Some("3"),
         None,
         None,
-        &[POST_EB_ING],
+        &["00000039YD9BM", "00000039YD9B2"],
     )
     .await
 }
 
 // ##### REACH: FOLLOWERS ####
-
-// Post order by timeline
-pub const POST_EA_ER: &str = "00000039YD99Y";
-pub const POST_EB_ER: &str = "00000039YD9B2";
-pub const POST_EC_ER: &str = "00000039YD9DA";
-pub const POST_ED_ER: &str = "00000039YD9CY";
 
 #[tokio_shared_rt::test(shared)]
 async fn test_stream_posts_by_engagement_reach_followers_with_tag() -> Result<()> {
@@ -135,7 +139,15 @@ async fn test_stream_posts_by_engagement_reach_followers_with_tag() -> Result<()
         None,
         None,
         None,
-        &[POST_EA_ER, POST_EB_ER, POST_EC_ER, POST_ED_ER],
+        &[
+            "00000039YD99Y",
+            "00000039YD9BM",
+            "00000039YD9B2",
+            "00000039YD9DA",
+            "00000039YD9CY",
+            "00000039YD9CE",
+            "00000039YD9C0",
+        ],
     )
     .await
 }
@@ -151,7 +163,14 @@ async fn test_stream_posts_by_engagement_reach_followers_with_tag_and_start() ->
         None,
         None,
         None,
-        &[POST_EB_ER, POST_EC_ER, POST_ED_ER],
+        &[
+            "00000039YD9BM",
+            "00000039YD9B2",
+            "00000039YD9DA",
+            "00000039YD9CY",
+            "00000039YD9CE",
+            "00000039YD9C0",
+        ],
     )
     .await
 }
@@ -167,7 +186,7 @@ async fn test_stream_posts_by_engagement_reach_followers_with_tag_start_and_skip
         None,
         Some(1),
         None,
-        &[POST_ED_ER],
+        &["00000039YD9CY", "00000039YD9CE", "00000039YD9C0"],
     )
     .await
 }
@@ -184,9 +203,10 @@ async fn test_stream_posts_by_engagement_reach_followers_with_tag_start_skip_and
         None,
         Some(1),
         Some(1),
-        // The POST_TC_ING has the same engagement: 2. For some reason, neo4j filters that node instead of C
-        // when we apply the limit CLAUSE
-        &[POST_ED_ER],
+        // Under the start cursor 00000039YD9DA, 00000039YD9CY, 00000039YD9CE and
+        // 00000039YD9C0 all tie at engagement 2; the `p.id` tiebreaker (descending)
+        // orders them that way, and skip=1 drops 00000039YD9DA.
+        &["00000039YD9CY"],
     )
     .await
 }
@@ -202,7 +222,7 @@ async fn test_stream_posts_by_engagement_reach_followers_with_tag_and_end() -> R
         Some("3"),
         None,
         None,
-        &[POST_EA_ER, POST_EB_ER],
+        &["00000039YD99Y", "00000039YD9BM", "00000039YD9B2"],
     )
     .await
 }
@@ -218,7 +238,7 @@ async fn test_stream_posts_by_engagement_reach_followers_with_tag_start_and_end(
         Some("4"),
         None,
         None,
-        &[POST_EB_ER],
+        &["00000039YD9BM", "00000039YD9B2"],
     )
     .await
 }

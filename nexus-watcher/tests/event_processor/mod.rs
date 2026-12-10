@@ -1,4 +1,5 @@
 mod bookmarks;
+mod del_of_rewritten_path;
 mod files;
 pub(crate) mod follows;
 mod mentions;

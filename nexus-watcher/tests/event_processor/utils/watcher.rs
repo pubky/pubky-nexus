@@ -316,12 +316,46 @@ impl WatcherTest {
     /// - `hs_path`: The homeserver path to the file to be deleted.
     ///
     pub async fn del(&mut self, user_keypair: &Keypair, hs_path: &ResourcePath) -> Result<()> {
-        let pubky = PubkyConnector::get()?;
-
-        let signer = pubky.signer(user_keypair.clone());
-        let session = signer.signin(test_client_id()).await?;
-        session.storage().delete(hs_path).await?;
+        delete_object(user_keypair, hs_path).await?;
         self.ensure_event_processing_complete().await?;
+        Ok(())
+    }
+
+    /// Deletes `hs_path` on the homeserver, runs no event processing, and hands the DEL line of
+    /// the path to the event handler: for a test that handles its event lines itself. The
+    /// object goes first, as it did before the homeserver wrote the event: a DEL of a path that
+    /// still holds an object is not applied.
+    ///
+    /// The outer error is the homeserver's, the inner result the handler's.
+    pub async fn del_and_handle(
+        &self,
+        user_keypair: &Keypair,
+        hs_path: &ResourcePath,
+    ) -> Result<Result<(), EventProcessorError>> {
+        delete_object(user_keypair, hs_path).await?;
+        let owner_id = user_keypair.public_key().to_z32();
+        Ok(retrieve_and_handle_event_line(
+            &format!("DEL pubky://{owner_id}{hs_path}"),
+            &self.homeserver_id,
+            self.event_processor_runner.event_handler.clone(),
+        )
+        .await)
+    }
+
+    /// Deletes `hs_path` of `user_id` through the homeserver's admin WebDAV and runs no event
+    /// processing: for a user whose record names another homeserver by now, where a session
+    /// of theirs would send the delete.
+    pub async fn del_as_admin(&self, user_id: &str, hs_path: &ResourcePath) -> Result<()> {
+        // The admin password of the testnet homeserver's default test config
+        reqwest::Client::new()
+            .delete(format!(
+                "http://{}/dav/{user_id}{hs_path}",
+                self.admin_socket
+            ))
+            .basic_auth("admin", Some("admin"))
+            .send()
+            .await?
+            .error_for_status()?;
         Ok(())
     }
 
@@ -506,6 +540,17 @@ impl WatcherTest {
             .await?;
         Ok(follow_path)
     }
+}
+
+/// Deletes the object at `hs_path` of `user_keypair`'s storage on the homeserver their record
+/// names.
+async fn delete_object(user_keypair: &Keypair, hs_path: &ResourcePath) -> Result<()> {
+    let pubky = PubkyConnector::get()?;
+
+    let signer = pubky.signer(user_keypair.clone());
+    let session = signer.signin(test_client_id()).await?;
+    session.storage().delete(hs_path).await?;
+    Ok(())
 }
 
 /// Retrieves an event from the homeserver and handles it asynchronously.

@@ -1069,7 +1069,7 @@ async fn test_run_polls_and_fetches_through_the_client() -> Result<()> {
     };
     homeserver.put_to_index().await?;
     let hs_id = homeserver.id.clone();
-    let processor = processor_with_client(homeserver, event_handler.clone(), client.clone(), store);
+    let processor = processor_with_client(homeserver, event_handler, client.clone(), store.clone());
 
     processor.run().await?;
 
@@ -1077,7 +1077,16 @@ async fn test_run_polls_and_fetches_through_the_client() -> Result<()> {
     let cursor = stored_cursor(&hs_id).await?;
     // Uncapped: the shared event log is append-only and unbounded.
     let (event_lines, _) = EventLine::get_from_index(None, usize::MAX).await?;
-    retrieve_and_handle_event_line(&format!("DEL {profile_uri}"), &hs_id, event_handler).await?;
+    // The cleanup's DEL, read from a homeserver that holds the profile no more: one that
+    // still held it would have the DEL acknowledged and not applied.
+    let holding_nothing: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
+        default_moderation_tests(),
+        default_ingestor_tests(),
+        Arc::new(MockHomeserverClient::default()),
+        files.path().to_path_buf(),
+        store,
+    ));
+    retrieve_and_handle_event_line(&format!("DEL {profile_uri}"), &hs_id, holding_nothing).await?;
 
     let stored_line = EventLine::new(&format!("PUT {profile_uri}"), &hs_id);
     assert!(
