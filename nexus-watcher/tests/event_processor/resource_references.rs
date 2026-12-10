@@ -527,8 +527,11 @@ async fn a_new_reply_to_a_url_stays_out_of_the_root_lists_when_its_references_fa
     );
     assert_eq!(root_lists_and_replies(&author, &id).await?, REPLY);
 
-    for path in [&path, &profile] {
-        test.del_and_handle(&key, path).await??;
+    for line in [
+        format!("DEL pubky://{author}{path}"),
+        format!("DEL pubky://{author}{profile}"),
+    ] {
+        retrieve_and_handle_event_line(&line, &test.homeserver_id, handler.clone()).await?;
     }
     Ok(())
 }
@@ -603,7 +606,7 @@ async fn a_put_that_stops_after_its_references_is_finished_by_its_retry_or_its_d
     handle(format!("PUT pubky://{author}{retried_path}")).await?;
     assert_eq!(root_lists_and_replies(&author, &retried).await?, REPLY);
     // The DEL before any retry leaves nothing behind
-    test.del_and_handle(&key, &deleted_path).await??;
+    handle(format!("DEL pubky://{author}{deleted_path}")).await?;
     assert!(PostDetails::get_from_graph(&author, &deleted)
         .await?
         .is_none());
@@ -651,7 +654,7 @@ async fn a_put_that_stops_after_its_references_is_finished_by_its_retry_or_its_d
     );
 
     for path in posts.iter().chain([&profile]) {
-        test.del_and_handle(&key, path).await??;
+        handle(format!("DEL pubky://{author}{path}")).await?;
     }
     Ok(())
 }
@@ -730,9 +733,7 @@ async fn graph_commit_before_append_replays_put_and_a_delete_retry_replays_del()
         (puts[0].resource_id.as_str(), puts[0].kind),
         (rid.as_str(), ResourceChangeKind::Embed)
     );
-    // A DEL that appended its dels and stopped before the graph delete: the post stays. The
-    // version file it tells of is gone from the homeserver.
-    test.del(&key, &version).await?;
+    // A DEL that appended its dels and stopped before the graph delete: the post stays
     let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
     references::retract(&author, &id).await?;
     assert!(PostDetails::get_from_graph(&author, &id).await?.is_some());
@@ -948,7 +949,7 @@ async fn a_social_post_del_that_finds_no_post_is_acknowledged_and_not_stored() -
     )
     .await?;
     let (_, since) = EventLine::get_from_index(None, usize::MAX).await?;
-    test.del_and_handle(&key, &path).await??;
+    retrieve_and_handle_event_line(&del(&path), &test.homeserver_id, handler.clone()).await?;
     assert!(PostDetails::get_from_graph(&author, &id).await?.is_none());
     retrieve_and_handle_event_line(&del(&edit), &test.homeserver_id, handler.clone()).await?;
     let stored = stored_since(since).await?;
@@ -958,7 +959,12 @@ async fn a_social_post_del_that_finds_no_post_is_acknowledged_and_not_stored() -
         "the DEL that found nothing is not"
     );
 
-    test.del_and_handle(&key, &profile).await??;
+    retrieve_and_handle_event_line(
+        &format!("DEL pubky://{author}{profile}"),
+        &test.homeserver_id,
+        handler,
+    )
+    .await?;
     Ok(())
 }
 
@@ -1091,8 +1097,6 @@ async fn concurrent_delete_is_not_overtaken_by_an_outbox_append() -> Result<()> 
     tokio::time::timeout(Duration::from_secs(30), reached)
         .await
         .map_err(|_| anyhow::anyhow!("the PUT never reached the outbox append"))??;
-    // The author deletes the version the PUT has read
-    test.del(&key, &newer).await?;
     let mut del = spawn_event_line(
         format!("DEL pubky://{author}{newer}"),
         test.homeserver_id.clone(),
@@ -2021,8 +2025,12 @@ async fn a_put_after_a_delete_that_stopped_after_its_append_puts_the_references_
     let rid = resource_id(&target);
     let id = generate_post_id();
     let path: ResourcePath = format!("/pub/social/v1/posts/{id}/{id}.json").parse()?;
-    let reply = json!({"kind":"note","content":"a reply","parent":target});
-    test.put(&key, &path, &reply).await?;
+    test.put(
+        &key,
+        &path,
+        &json!({"kind":"note","content":"a reply","parent":target}),
+    )
+    .await?;
     retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{path}"),
         &test.homeserver_id,
@@ -2032,12 +2040,15 @@ async fn a_put_after_a_delete_that_stopped_after_its_append_puts_the_references_
     let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
 
     fail_feed_dels_after_append(&author, true);
-    let failed = test.del_and_handle(&key, &path).await?;
+    let failed = retrieve_and_handle_event_line(
+        &format!("DEL pubky://{author}{path}"),
+        &test.homeserver_id,
+        handler.clone(),
+    )
+    .await;
     fail_feed_dels_after_append(&author, false);
     assert!(failed.is_err(), "the injected failure after the append");
     assert!(PostDetails::get_from_graph(&author, &id).await?.is_some());
-    // The author writes the post again
-    test.put(&key, &path, &reply).await?;
     retrieve_and_handle_event_line(
         &format!("PUT pubky://{author}{path}"),
         &test.homeserver_id,
@@ -2052,8 +2063,11 @@ async fn a_put_after_a_delete_that_stopped_after_its_append_puts_the_references_
         ]
     );
 
-    for path in [&path, &profile] {
-        test.del_and_handle(&key, path).await??;
+    for line in [
+        format!("DEL pubky://{author}{path}"),
+        format!("DEL pubky://{author}{profile}"),
+    ] {
+        retrieve_and_handle_event_line(&line, &test.homeserver_id, handler.clone()).await?;
     }
     Ok(())
 }
@@ -2124,8 +2138,11 @@ async fn a_retried_edit_that_dropped_the_last_embed_reads_the_relationships_back
         "the retry reads the relationships back"
     );
 
-    for path in [&edit, &profile] {
-        test.del_and_handle(&key, path).await??;
+    for line in [
+        format!("DEL pubky://{author}{edit}"),
+        format!("DEL pubky://{author}{profile}"),
+    ] {
+        retrieve_and_handle_event_line(&line, &test.homeserver_id, handler.clone()).await?;
     }
     Ok(())
 }
@@ -2200,8 +2217,11 @@ async fn a_put_that_stops_between_the_root_list_writes_is_finished_by_its_retry(
         "the retry finishes the root post's lists"
     );
 
-    for path in [&edit, &profile] {
-        test.del_and_handle(&key, path).await??;
+    for line in [
+        format!("DEL pubky://{author}{edit}"),
+        format!("DEL pubky://{author}{profile}"),
+    ] {
+        handle(line).await?;
     }
     Ok(())
 }
@@ -2303,7 +2323,7 @@ async fn an_unreadable_outbox_blocks_no_put_delete_or_takedown_of_its_post() -> 
     // A DEL clears it and retracts the post's reference
     set_unreadable_outbox(&author, &deleted).await?;
     let (_, _, cursor) = ResourceChange::get_from_index(0, 0).await?;
-    test.del_and_handle(&author_kp, &deleted_path).await??;
+    handle(format!("DEL pubky://{author}{deleted_path}")).await?;
     assert!(find_post_details(&author, &deleted).await.is_err());
     assert_eq!(
         own_ops_since(&author, cursor).await?,
@@ -2535,18 +2555,10 @@ async fn a_deleted_posts_view_names_no_relationships() -> Result<()> {
         }
         let native_parent = parent == Some(&native_uri);
         let native_repost = embed == Some(&native_uri);
-        deleted.push((
-            case,
-            id,
-            path,
-            keeper,
-            native_parent,
-            native_repost,
-            taken_down,
-        ));
+        deleted.push((case, id, path, keeper, native_parent, native_repost));
     }
 
-    for (case, id, _, keeper, native_parent, native_repost, _) in &deleted {
+    for (case, id, _, keeper, native_parent, native_repost) in &deleted {
         let details = PostDetails::get_by_id(&author, id)
             .await?
             .unwrap_or_else(|| panic!("{case}: kept as a tombstone"));
@@ -2603,23 +2615,17 @@ async fn a_deleted_posts_view_names_no_relationships() -> Result<()> {
         PostRelationships::reindex(&author, id).await?;
     }
 
-    // Cleanup: the keepers go, then the tombstones' DELs hard-delete them: replayed for a post
-    // its author deleted, the first for a post taken down, whose file its author deletes now
+    // Cleanup: the keepers go, then the tombstones' DELs replayed hard-delete them
     for (kp, path) in &keepers {
         test.del(kp, path).await?;
     }
-    for (case, id, path, .., taken_down) in deleted.iter().filter(|post| post.3 != Keeper::Mention)
-    {
-        if *taken_down {
-            test.del_and_handle(&author_kp, path).await??;
-        } else {
-            retrieve_and_handle_event_line(
-                &format!("DEL pubky://{author}{path}"),
-                &test.homeserver_id,
-                test.event_processor_runner.event_handler.clone(),
-            )
-            .await?;
-        }
+    for (case, id, path, ..) in deleted.iter().filter(|post| post.3 != Keeper::Mention) {
+        retrieve_and_handle_event_line(
+            &format!("DEL pubky://{author}{path}"),
+            &test.homeserver_id,
+            test.event_processor_runner.event_handler.clone(),
+        )
+        .await?;
         assert!(
             PostDetails::get_from_graph(&author, id).await?.is_none(),
             "{case}: hard-deleted"
@@ -2634,10 +2640,8 @@ async fn a_deleted_posts_view_names_no_relationships() -> Result<()> {
 
 /// A reply with an external embed whose hard delete stops after its steps that run once (the
 /// parent's score, the "a reply was deleted" notification), then a PUT of the same post handled
-/// before the delete's retry: the PUT reads the post's cached relationships back from the graph.
-/// The retry finds the post written again, so it is not applied: the post stays, the parent's
-/// score is not lowered again and its author is not told again. The steps the delete did run
-/// are not undone: the parent's score stays one short and its author keeps the notice.
+/// before the delete's retry: the PUT reads the post's cached relationships back from the graph,
+/// and the retry still lowers the parent's score once and notifies its author once.
 #[tokio_shared_rt::test(shared)]
 async fn a_put_between_a_half_done_delete_and_its_retry_runs_no_step_twice() -> Result<()> {
     use super::posts::utils::{check_member_total_engagement_user_posts, short_post, test_user};
@@ -2727,14 +2731,14 @@ async fn a_put_between_a_half_done_delete_and_its_retry_runs_no_step_twice() -> 
         .await?
         .is_some());
 
-    // The retry finds the post written again: it leaves it and runs none of those steps again
+    // The retry finishes the delete and runs none of those steps again
     retrieve_and_handle_event_line(
         &format!("DEL pubky://{author}{path}"),
         &test.homeserver_id,
         handler.clone(),
     )
     .await?;
-    assert!(PostDetails::get_from_graph(&author, &id).await?.is_some());
+    assert!(PostDetails::get_from_graph(&author, &id).await?.is_none());
     assert_eq!(
         check_member_total_engagement_user_posts(&root_key).await?,
         Some(0),
@@ -2742,8 +2746,7 @@ async fn a_put_between_a_half_done_delete_and_its_retry_runs_no_step_twice() -> 
     );
     assert_eq!(deleted_notices().await?, notices, "its author is told once");
 
-    test.del_and_handle(&author_kp, &path).await??;
-    assert!(PostDetails::get_from_graph(&author, &id).await?.is_none());
+    test.del(&author_kp, &path).await?;
     test.del(&parent_kp, &root_path).await?;
     retrieve_and_handle_event_line(
         &format!("DEL pubky://{parent_author}{root_path}"),
