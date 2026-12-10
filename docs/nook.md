@@ -40,7 +40,11 @@ this page gets fixed.
    Nook stops indexing them and deletes the credential; their files stay theirs.
 2. **Read.** The Nook loads the user's index, works out their circle from its follow records, and reads those people's
    events. A person in two users' circles is read once.
-3. **Write.** The Nook writes its own delta and folds `hot` and the packs, in the version 6 format.
+3. **Write.** The Nook writes its own delta and folds `hot` and the packs, in the version 6 format. With `leaves = true`,
+   when someone the user follows replies to or embeds a post of someone in no circle, the Nook reads that post and
+   its author's profile and saves them as pubky-app's leaf scopes (`post:<id>`, `profile`), so a device shows the
+   reply with what it answers. A leaf stays while the post pointing at it is inside the 30-day window. Leaves are off
+   by default: pubky-app's loader refuses a file holding them until A1b teaches it to take them.
 4. **Load.** A device loads the files and fetches what it shows. A device that can't take the indexer lock
    (`indexer.lock`, held by the Nook) only reads the files; one that gets it crawls as it does today.
 5. **Strangers.** Someone outside the circle who replies to the user pings the user's inbox,
@@ -64,7 +68,9 @@ The Nook writes Chris's version 6 format, unchanged, specified in pubky-app's `d
   `hot`.
 - Two copies of an entry combine as pubky-app's `merge.ts` does: the higher cursor wins, and a tombstone hides older
   records.
-- Records carry a 16-byte hash and no `data`. The budget is 8 MB per user.
+- Records carry a 16-byte hash and no `data`. The budget is 8 MB per user; over it, leaves go first.
+- Leaves sit in the same files as the circle: in `hot` while it holds the whole index, else in the pack of their
+  author's key. Their authors are never written as members.
 - Encryption is the last stage: it needs `e` in both grants and the SDK's per-path keys on both sides.
 
 ## Where state lives
@@ -106,7 +112,7 @@ Each stage ends with something that runs. The first demo is the end of stage 4, 
 | ------------ | -------------------------------------------------------------- | ------------------------------------------------------------------- |
 | 1 Foundation | N1 this page; N2 crate skeleton; N3 version 6 format in Rust   | the Nook runs on a testnet and reads and writes files the app reads |
 | 2 Read       | N4 index store and circles; N5 grouped reader                  | its index matches what the app's indexer builds for the same user   |
-| 3 Write      | N6 writer and fold; N7 scheduler and out-of-circle entries     | a cleared device loads the user's feed from the Nook's files        |
+| 3 Write      | N6 writer and fold; N7 scheduler; N7b aims; N7c leaves         | a cleared device loads the user's feed from the Nook's files        |
 | 4 Enroll     | N8 enrollment; pubky-app A1 enrollment and A1b Nook-aware sync | sign-in, approval and loading run end to end                        |
 | 5 Inbox      | pubky-app A2 inbox; N9 inbox source; N10 full-loop test        | a stranger's reply reaches the user and survives a Nook restart     |
 | 6 Encryption | pubky-app A3 sealing; N11 Nook sealing                         | the full demo runs with every file sealed                           |

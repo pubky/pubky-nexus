@@ -468,6 +468,8 @@ impl<S: Changes + 'static> Scheduler<S> {
                     Err(error) => {
                         if matches!(error, WriterError::Unknown(_)) {
                             debug!(seed, "The reader does not hold the index yet; trying again");
+                        } else if matches!(error, WriterError::LeavesLeft(_)) {
+                            debug!(seed, %error, "Trying the fold again");
                         } else {
                             warn!(seed, %error, "Writing the folder failed; trying again");
                         }

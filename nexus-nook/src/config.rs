@@ -23,6 +23,10 @@ pub struct Config {
     /// Where the enrollment endpoint (`POST /enroll`) listens.
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
+    /// Save outsiders' posts that the circle's posts reply to or embed, as pubky-app's leaf scopes. Off by default:
+    /// pubky-app's loader refuses a file holding them until it learns to take them.
+    #[serde(default)]
+    pub leaves: bool,
     /// Which network to join.
     #[serde(default)]
     pub net: NetConfig,

@@ -1,12 +1,13 @@
 //! Keeping a file within its share of the folder's budget (pubky-app `fitToBudget`).
 //!
-//! pubky-app first drops the data of records, then halves windowed history. The Nook keeps no data, so only the
-//! second applies: a hop's windowed scopes lose the older half of their entries, farthest hop first, the seed's
-//! last, until the file fits or they are empty. Follows and profiles are never trimmed, so a file over budget with
+//! pubky-app first drops the data of records, then halves windowed history. The Nook keeps no data, so it drops the
+//! leaves first (a device fetches an outsider's post or profile when it shows it), then a hop's windowed scopes lose
+//! the older half of their entries, farthest hop first, the seed's last, until the file fits or they are empty. Follows and profiles are never trimmed, so a file over budget with
 //! only those left is written as it is. This trims what is written, never the index in memory.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::index::layout::is_leaf_group;
 use crate::index::merge::evict_below;
 use crate::index::{encode, Cursor, IndexFile, IndexFileError, Run};
 use crate::reader::ACTIVITY_GROUP;
@@ -20,6 +21,13 @@ pub fn fit_to_budget(
     let mut bytes = encode(&file)?;
     if bytes.len() <= budget {
         return Ok((bytes, file.runs));
+    }
+    if file.runs.iter().any(|run| is_leaf_group(&run.group)) {
+        file.runs.retain(|run| !is_leaf_group(&run.group));
+        bytes = encode(&file)?;
+        if bytes.len() <= budget {
+            return Ok((bytes, file.runs));
+        }
     }
     let hop_of: BTreeMap<&str, u64> = file
         .members
@@ -155,6 +163,19 @@ mod tests {
         let runs = vec![run("far", "activity", 50)];
         let (_, kept) = fit_to_budget(file(runs.clone()), 1 << 20).unwrap();
         assert_eq!(kept, runs);
+    }
+
+    #[test]
+    fn drops_the_leaves_before_any_activity() {
+        let runs = vec![
+            run("far", "activity", 200),
+            run("outsider", "post:0034A0Z3XKS1G", 200),
+            run("outsider", "profile", 1),
+        ];
+        let budget = encode(&file(vec![runs[0].clone()])).unwrap().len();
+        let (bytes, kept) = fit_to_budget(file(runs.clone()), budget).unwrap();
+        assert!(bytes.len() <= budget);
+        assert_eq!(kept, vec![runs[0].clone()]);
     }
 
     #[test]

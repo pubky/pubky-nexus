@@ -13,7 +13,7 @@ use nexus_nook::store::{
     IndexFiles, IndexWrites, MemoryFiles, ScopeKey, UserIndex, FOLLOWS_PREFIX,
 };
 use nexus_nook::writer::{
-    Flushed, IndexSource, SavedState, Snapshot, TakenIn, Writer, WriterOptions,
+    Flushed, IndexSource, SavedState, Snapshot, TakenIn, Writer, WriterError, WriterOptions,
 };
 
 const SEED: &str = "seed";
@@ -120,12 +120,45 @@ impl IndexSource for Source {
     }
 
     async fn take_in(&self, _seed: &str, files: &[IndexFile]) -> TakenIn {
+        // As the reader's: a leaf it dropped stays out.
+        let dropped = self.snap.lock().unwrap().dropped.clone();
         for file in files {
-            self.add(&file.runs);
+            let runs: Vec<Run> = file
+                .runs
+                .iter()
+                .filter(|run| !dropped.contains(&ScopeKey::of(run)))
+                .cloned()
+                .collect();
+            self.add(&runs);
         }
         TakenIn {
             applied: vec![true; files.len()],
             pending: false,
+        }
+    }
+
+    fn dropped_written(&self, _seed: &str, dropped: &std::collections::BTreeSet<ScopeKey>) {
+        self.snap
+            .lock()
+            .unwrap()
+            .dropped
+            .retain(|key| !dropped.contains(key));
+    }
+}
+
+impl Source {
+    /// Drops `author`'s leaves, as the reader prunes them: gone from the index, noted for the writer.
+    fn drop_leaves_of(&self, author: &str) {
+        let mut snap = self.snap.lock().unwrap();
+        let keys: Vec<ScopeKey> = snap
+            .scopes
+            .keys()
+            .filter(|key| key.author == author)
+            .cloned()
+            .collect();
+        for key in keys {
+            snap.scopes.remove(&key);
+            snap.dropped.insert(key);
         }
     }
 }
@@ -386,5 +419,210 @@ async fn past_the_hot_bound_authors_spread_over_packs() {
     };
     assert!(shards >= 4, "{shards}");
     assert_eq!(packs.len() as u64, shards);
+    same(&loaded(&files).await, &source.scopes());
+}
+
+/// An outsider's post and profile, as the reader saves them for a post of the circle pointing at it (N7c).
+fn leaf(outsider: &str, post_id: &str, cursor: u64) -> Vec<Run> {
+    vec![
+        run(
+            outsider,
+            &format!("post:{post_id}"),
+            0,
+            cursor + 1,
+            vec![record(
+                &format!("/pub/social/v1/posts/{post_id}/{post_id}.json"),
+                cursor,
+            )],
+        ),
+        run(
+            outsider,
+            "profile",
+            0,
+            cursor + 1,
+            vec![record("/pub/social/v1/profile.json", cursor - 1)],
+        ),
+    ]
+}
+
+/// N7c: leaves go into the same files as the circle, in `hot` and in deltas, and load back; their authors are never
+/// written as members.
+#[tokio::test]
+async fn leaves_are_written_beside_the_circle_and_their_authors_are_no_members() {
+    let files = MemoryFiles::default();
+    let mut runs = vec![
+        follows(SEED, 0, 10, &[("bob", 1)]),
+        follows("bob", 0, 10, &[]),
+    ];
+    runs.extend(leaf("olga", "0034A0Z3XKS1G", 5));
+    let source = Source::new(&[(SEED, 0), ("bob", 1)], runs);
+    let nook = writer("nook");
+    let mut state = nook.recover(&files, SEED).await.unwrap();
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 1_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Folded);
+    let hot = read(&files, &hot()).await;
+    assert!(hot.runs.iter().any(|run| run.group == "post:0034A0Z3XKS1G"));
+    assert!(hot.members.iter().all(|member| member.user != "olga"));
+    same(&loaded(&files).await, &source.scopes());
+
+    // A later leaf goes into the delta, its author no member there either.
+    source.add(&leaf("pete", "0034A0Z3XKT00", 7));
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, false, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Delta);
+    let delta = read(&files, &delta_path(&folder(), "nook")).await;
+    assert_eq!(delta.runs.len(), 2);
+    assert!(delta.members.is_empty(), "{:?}", delta.members);
+    same(&loaded(&files).await, &source.scopes());
+}
+
+/// N7c: once `hot` holds part of the index, leaves go to the pack of their author's key, never `hot`.
+#[tokio::test]
+async fn past_the_hot_bound_leaves_go_to_their_authors_packs() {
+    let files = MemoryFiles::default();
+    let people: Vec<String> = (0..40).map(|i| format!("p{i:02}")).collect();
+    let mut members = vec![(SEED, 0)];
+    members.extend(people.iter().map(|user| (user.as_str(), 1)));
+    let followed: Vec<(&str, u64)> = people
+        .iter()
+        .enumerate()
+        .map(|(i, user)| (user.as_str(), i as u64 + 1))
+        .collect();
+    let mut runs = vec![follows(SEED, 0, 100, &followed)];
+    for (i, user) in people.iter().enumerate() {
+        let base = 1000 * (i as u64 + 1);
+        runs.push(follows(user, 0, base, &[]));
+        runs.push(posts(
+            user,
+            base,
+            base + 500,
+            &(base + 1..base + 400).collect::<Vec<_>>(),
+        ));
+    }
+    for i in 0..8 {
+        runs.extend(leaf(&format!("outsider{i}"), "0034A0Z3XKS1G", 5));
+    }
+    let source = Source::new(&members, runs);
+    let nook = Writer::new(
+        "nook",
+        WriterOptions {
+            hot_max_bytes: 16 * 1024,
+            pack_split_bytes: 16 * 1024,
+            ..WriterOptions::default()
+        },
+    );
+    let mut state = nook.recover(&files, SEED).await.unwrap();
+    nook.flush(&files, &source, SEED, &mut state, true, 1_000)
+        .await
+        .unwrap();
+    let hot = read(&files, &hot()).await;
+    let Part::Hot { shards, .. } = hot.part else {
+        panic!("hot");
+    };
+    assert!(shards >= 4, "{shards}");
+    assert!(hot.runs.iter().all(|run| !run.group.starts_with("post:")));
+    assert!(hot
+        .members
+        .iter()
+        .all(|member| !member.user.starts_with("outsider")));
+    same(&loaded(&files).await, &source.scopes());
+
+    // A leaf dropped later is folded out of its pack at the next flush, though nothing else is due and no author of
+    // that pack changed.
+    source.drop_leaves_of("outsider3");
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Folded);
+    let held = loaded(&files).await;
+    assert!(held.keys().all(|key| key.author != "outsider3"));
+    same(&held, &source.scopes());
+    assert!(
+        source.snap.lock().unwrap().dropped.is_empty(),
+        "told it is written"
+    );
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 3_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Unchanged, "nothing left to fold");
+}
+
+/// N7c: a flush that only has dropped leaves to clean, while another writer folds, fails so it is tried again: a
+/// quiet user has no other flush that would. Once the lock is free it folds them out.
+#[tokio::test]
+async fn a_cleanup_fold_another_writer_holds_up_is_tried_again() {
+    let files = MemoryFiles::default();
+    let mut runs = vec![follows(SEED, 0, 10, &[])];
+    runs.extend(leaf("olga", "0034A0Z3XKS1G", 5));
+    let source = Source::new(&[(SEED, 0)], runs);
+    let nook = writer("nook");
+    let mut state = nook.recover(&files, SEED).await.unwrap();
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 1_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Folded);
+    assert_eq!(
+        state.since, None,
+        "no delta waits: an idle user is never checked"
+    );
+
+    // A later leaf goes into the Nook's delta, which the cleanup fold must not leave behind.
+    source.add(&leaf("pete", "0034A0Z3XKT00", 7));
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, false, 1_500)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Delta);
+    let own = delta_path(&folder(), "nook");
+    assert!(read(&files, &own)
+        .await
+        .runs
+        .iter()
+        .any(|run| run.author == "pete"));
+
+    source.drop_leaves_of("olga");
+    source.drop_leaves_of("pete");
+    let held = files.lock(&hot(), Duration::from_secs(30)).await.unwrap();
+    let error = nook
+        .flush(&files, &source, SEED, &mut state, true, 2_000)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, WriterError::LeavesLeft(4)), "{error}");
+    assert!(loaded(&files).await.keys().any(|key| key.author == "olga"));
+
+    files.unlock(&held).await.unwrap();
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 3_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Folded);
+    let held = loaded(&files).await;
+    assert!(held
+        .keys()
+        .all(|key| key.author != "olga" && key.author != "pete"));
+    assert!(
+        bytes(&files, &own).await.is_none(),
+        "the folded delta is gone"
+    );
+
+    // The next change goes into a new delta, numbered past the folded one.
+    source.add(&[follows(SEED, 10, 20, &[("bob", 15)])]);
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, false, 4_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Delta);
+    let Part::Delta { gen, base } = read(&files, &own).await.part else {
+        panic!("delta");
+    };
+    assert!(gen > base, "{gen} > {base}");
     same(&loaded(&files).await, &source.scopes());
 }

@@ -99,7 +99,8 @@ impl Nook {
     pub async fn run(&self) -> anyhow::Result<()> {
         info!(writer_id = %self.config.writer_id, "Nook starting");
         self.check_homeserver().await?;
-        let (reader_options, schedule_options) = Indexing::options();
+        let (mut reader_options, schedule_options) = Indexing::options();
+        reader_options.leaves = self.config.leaves;
         let indexing = Arc::new(Indexing::new(
             &self.pubky,
             &self.config.writer_id,

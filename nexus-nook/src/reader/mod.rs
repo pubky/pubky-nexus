@@ -14,11 +14,16 @@
 //! start. The window starts where the homeserver's [`Clock`] places it, from the dates of the posts read there, the
 //! same for everyone on it: a post with an old date written after it is in the window, as pubky-app keeps it. When
 //! later reads place the start lower, the people read down to the old start are read on below it.
+//!
+//! After each round, the bodies of new posts and tags are read where they may point somewhere the user should see soon:
+//! from people two hops or more out, at the user (N7b); with [`ReaderOptions::leaves`] on, from the people the user
+//! follows, at a post of someone in no circle, which is then read whole with its author's profile into the user's
+//! leaves (N7c). Leaves are never read again: a device fetches the post's newer versions when it shows it.
 
 mod clock;
 mod runs;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use base64::Engine;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -39,14 +44,15 @@ use tracing::{debug, info, warn};
 
 pub use clock::{Clock, CLOCK_SKEW_MICROS};
 pub use runs::{
-    dated_micros, group_of, is_post_version, is_tag, run_of, ACTIVITY_GROUP, ACTIVITY_PATHS,
-    GRAPH_PATHS, SOCIAL_PATHS,
+    dated_micros, group_of, is_post_version, is_tag, leaf_runs, post_folder, post_micros,
+    post_target, run_of, ACTIVITY_GROUP, ACTIVITY_PATHS, GRAPH_PATHS, PROFILE_PATH, SOCIAL_PATHS,
 };
 
+use crate::index::layout::{is_leaf_group, post_leaf, PROFILE_LEAF};
 use crate::index::merge::{compact_runs, coverage_of_runs};
 use crate::index::{Entry, HomeserverRow, IndexFile, InvalidIndexInput, Mark, Run};
 use crate::schedule::Urgency;
-use crate::store::{IndexStore, UserIndex, FOLLOWS_PREFIX, GRAPH_GROUP};
+use crate::store::{IndexStore, ScopeKey, UserIndex, FOLLOWS_PREFIX, GRAPH_GROUP};
 
 /// What a person's public tree is read under, to find their newest event.
 const PUBLIC_ROOT: &str = "/pub/";
@@ -68,6 +74,9 @@ pub struct ReaderOptions {
     pub window_max_entries: usize,
     /// Most paths a person's window holds, as pubky-app caps it.
     pub window_max_paths: usize,
+    /// Whether outsiders' posts that the circle's posts reply to or embed are saved as pubky-app's leaf scopes. Off
+    /// until pubky-app's loader takes files holding leaves: today it refuses the whole file.
+    pub leaves: bool,
 }
 
 impl Default for ReaderOptions {
@@ -80,6 +89,7 @@ impl Default for ReaderOptions {
             max_catch_up_events: 100_000,
             window_max_entries: 1000,
             window_max_paths: 10_000,
+            leaves: false,
         }
     }
 }
@@ -125,18 +135,50 @@ struct State {
     logs: HashMap<String, HomeserverRow>,
     /// Per user, how soon their folder should have what their index gained since the scheduler last asked.
     changes: HashMap<String, Urgency>,
-    /// Posts and tags read live from people two hops or more from a user, whose bodies may point at that user.
+    /// Posts and tags read live whose bodies may point at a user, or at an outsider's post a user's leaves should hold.
     to_check: Vec<Check>,
+    /// Whether leaves are saved ([`ReaderOptions::leaves`]).
+    leaves: bool,
+    /// Outsiders' posts the circle's posts point at, to read as leaves after the round's body checks.
+    to_leaf: Vec<LeafAsk>,
+    /// Per user, per leaf held, when the newest post pointing at it was made (µs): it stays while that is inside the
+    /// window. A leaf taken in from a file has no entry here and is dated by its own post.
+    leaf_dates: HashMap<String, HashMap<ScopeKey, i64>>,
+    /// Per user, the leaves dropped that their files may still hold, until a fold rewrites those files.
+    leaf_dropped: HashMap<String, BTreeSet<ScopeKey>>,
 }
 
-/// A record whose body is read to tell whether it points at any of `users`.
+/// A record whose body is read to tell whether it points at any of `users`, and, for `leaf_users`, at an outsider's
+/// post their leaves should hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Check {
     person: String,
     homeserver: String,
     path: String,
     users: Vec<String>,
+    leaf_users: Vec<String>,
 }
+
+/// An outsider's post that a post in `user`'s circle, made at `pointed_at` (µs), replies to or embeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LeafAsk {
+    author: String,
+    post_id: String,
+    user: String,
+    pointed_at: i64,
+}
+
+/// An outsider's post read for the `users` who asked for it, with when each pointed at it: the homeserver it was read
+/// on and its events, or why it could not be.
+struct LeafRead {
+    author: String,
+    post_id: String,
+    users: Vec<(String, i64)>,
+    read: Result<(String, Vec<HsStreamEvent>), ReaderError>,
+}
+
+/// Most outsiders' posts one round reads as leaves.
+const MAX_LEAVES_PER_ROUND: usize = 50;
 
 /// Most bodies one round reads: past it a record waits with the rest of the circle's changes.
 const MAX_CHECKS_PER_ROUND: usize = 200;
@@ -169,14 +211,19 @@ impl State {
 
     /// Of `person`'s runs read live, what may point at a user they are two hops or more from (nearer, it is soon
     /// anyway): a follow of the user, which its path names, is soon at once; a post or tag is checked after the round.
+    /// With leaves on, a post of someone a user follows (or the user's own) is checked too, for an outsider's post it
+    /// replies to or embeds.
     fn note_aims(&mut self, person: &str, homeserver: &str, runs: &[Run]) {
-        let far: Vec<String> = self
-            .store
-            .users_of(person)
-            .filter(|user| self.hop(user, person).is_some_and(|hop| hop > 1))
-            .map(str::to_owned)
-            .collect();
-        if far.is_empty() {
+        let mut far = Vec::new();
+        let mut near = Vec::new();
+        for user in self.store.users_of(person) {
+            match self.hop(user, person) {
+                Some(hop) if hop > 1 => far.push(user.to_owned()),
+                Some(_) if self.leaves => near.push(user.to_owned()),
+                _ => {}
+            }
+        }
+        if far.is_empty() && near.is_empty() {
             return;
         }
         for path in runs
@@ -192,7 +239,9 @@ impl State {
                 if far.iter().any(|user| user == followed) {
                     self.note_change(followed, Urgency::Soon);
                 }
-            } else if is_post_version(path) || is_tag(path) {
+            } else if (is_post_version(path) && !(far.is_empty() && near.is_empty()))
+                || (is_tag(path) && !far.is_empty())
+            {
                 if self.to_check.len() >= MAX_CHECKS_PER_ROUND {
                     debug!(
                         person,
@@ -205,6 +254,11 @@ impl State {
                     homeserver: homeserver.to_owned(),
                     path: path.to_owned(),
                     users: far.clone(),
+                    leaf_users: if is_post_version(path) {
+                        near.clone()
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
         }
@@ -504,6 +558,7 @@ pub struct NookReader {
 
 impl NookReader {
     pub fn new(client: Arc<dyn HomeserverClient>, options: ReaderOptions, hops: u64) -> Self {
+        let leaves = options.leaves;
         Self {
             client,
             options,
@@ -514,6 +569,10 @@ impl NookReader {
                 logs: HashMap::new(),
                 changes: HashMap::new(),
                 to_check: Vec::new(),
+                leaves,
+                to_leaf: Vec::new(),
+                leaf_dates: HashMap::new(),
+                leaf_dropped: HashMap::new(),
             })),
             hs_backoff: Arc::new(HomeserverBackoff::default()),
             quiet: Arc::new(QuietBackoff::default()),
@@ -626,8 +685,12 @@ impl NookReader {
         state.changes.remove(seed);
         state.to_check.retain_mut(|check| {
             check.users.retain(|user| user != seed);
-            !check.users.is_empty()
+            check.leaf_users.retain(|user| user != seed);
+            !(check.users.is_empty() && check.leaf_users.is_empty())
         });
+        state.to_leaf.retain(|ask| ask.user != seed);
+        state.leaf_dates.remove(seed);
+        state.leaf_dropped.remove(seed);
         let State { store, people, .. } = &mut *state;
         people.retain(|person, _| store.users_of(person).next().is_some());
         true
@@ -716,6 +779,176 @@ impl NookReader {
                 "A record points at the user"
             );
             state.note_change(user, Urgency::Soon);
+        }
+        if check.leaf_users.is_empty() {
+            return;
+        }
+        let pointed_at = dated_micros(&check.path).unwrap_or_else(now_micros);
+        for (author, post_id) in posts_of(&body) {
+            for user in &check.leaf_users {
+                // A post of the circle is read with it; the user's own is theirs.
+                if author == *user || state.hop(user, &author).is_some() {
+                    continue;
+                }
+                if state.to_leaf.len() >= MAX_LEAVES_PER_ROUND {
+                    debug!(
+                        user,
+                        author, post_id, "Too many leaves this round; left out"
+                    );
+                    return;
+                }
+                state.to_leaf.push(LeafAsk {
+                    author: author.clone(),
+                    post_id: post_id.clone(),
+                    user: user.clone(),
+                    pointed_at,
+                });
+            }
+        }
+    }
+
+    /// Whether a leaf of `group` read from a file may be kept, by what a file tells: leaves are on, and a post leaf's own
+    /// post is inside the window starting at `start` (a profile follows its posts when pruned).
+    fn keeps_leaf(&self, group: &str, start: i64) -> bool {
+        self.options.leaves
+            && group
+                .strip_prefix("post:")
+                .is_none_or(|id| post_micros(id).is_some_and(|date| date >= start))
+    }
+
+    /// Reads the outsiders' posts this round's body checks found, each with its author's profile, into the leaves of
+    /// the users whose circle pointed at them. At most [`CHECK_BUDGET`], and no further once `shutdown` turns true: a
+    /// post not read in time is read when the circle points at it again.
+    async fn read_leaves(&self, shutdown: &watch::Receiver<bool>) {
+        let asks = std::mem::take(&mut self.state().to_leaf);
+        if asks.is_empty() {
+            return;
+        }
+        let mut shutdown = shutdown.clone();
+        tokio::select! {
+            () = self.read_leaves_of(asks) => {}
+            () = tokio::time::sleep(CHECK_BUDGET) => debug!("Leaf reads ran out of time; the rest wait for the next pointer"),
+            _ = shutdown.wait_for(|stop| *stop) => {}
+        }
+    }
+
+    /// Dropped part-way, its tasks are aborted with the `JoinSet`.
+    async fn read_leaves_of(&self, asks: Vec<LeafAsk>) {
+        // Per post, who asked for it and when they pointed at it.
+        let mut posts: BTreeMap<(String, String), Vec<(String, i64)>> = BTreeMap::new();
+        for ask in asks {
+            posts
+                .entry((ask.author, ask.post_id))
+                .or_default()
+                .push((ask.user, ask.pointed_at));
+        }
+        let mut tasks = JoinSet::new();
+        for ((author, post_id), users) in posts {
+            // A user holding the leaf already only moves its date: a leaf is read once.
+            let users = self.date_held(&author, &post_id, users);
+            if users.is_empty() {
+                continue;
+            }
+            while tasks.len() >= CHECK_CONCURRENCY {
+                if let Some(Ok(done)) = tasks.join_next().await {
+                    self.leaf_read(done);
+                }
+            }
+            let home = self
+                .state()
+                .people
+                .get(&author)
+                .and_then(|person| person.homeserver.clone());
+            let (client, limit) = (self.client.clone(), self.options.limit);
+            tasks.spawn(async move {
+                let read = read_leaf(client.as_ref(), &author, &post_id, home, limit).await;
+                LeafRead {
+                    author,
+                    post_id,
+                    users,
+                    read,
+                }
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok(done) = joined {
+                self.leaf_read(done);
+            }
+        }
+    }
+
+    /// Of `users`, those whose index lacks the leaf of `author`'s post `post_id`; for the rest its date moves on.
+    fn date_held(
+        &self,
+        author: &str,
+        post_id: &str,
+        users: Vec<(String, i64)>,
+    ) -> Vec<(String, i64)> {
+        let group = post_leaf(post_id);
+        let mut state = self.state();
+        let State {
+            store, leaf_dates, ..
+        } = &mut *state;
+        users
+            .into_iter()
+            .filter(|(user, pointed_at)| {
+                let Some(loaded) = store.get(user) else {
+                    return false;
+                };
+                let held: Vec<ScopeKey> = loaded.index.scopes_of(author, &group).cloned().collect();
+                if held.is_empty() {
+                    return true;
+                }
+                let dates = leaf_dates.entry(user.clone()).or_default();
+                for key in held {
+                    let date = dates.entry(key).or_insert(*pointed_at);
+                    *date = (*date).max(*pointed_at);
+                }
+                false
+            })
+            .collect()
+    }
+
+    fn leaf_read(
+        &self,
+        LeafRead {
+            author,
+            post_id,
+            users,
+            read,
+        }: LeafRead,
+    ) {
+        let (homeserver, events) = match read {
+            Ok(read) => read,
+            Err(error) => {
+                debug!(author, post_id, %error, "Reading an outsider's post failed");
+                return;
+            }
+        };
+        let mut state = self.state();
+        state.date(&homeserver, &events);
+        let head = events.iter().map(|event| event.cursor).max().unwrap_or(0);
+        let runs = leaf_runs(&author, &homeserver, &post_id, head, &events);
+        if !runs.iter().any(|run| run.group == post_leaf(&post_id)) {
+            debug!(author, post_id, "The outsider's post is gone; no leaf");
+            return;
+        }
+        for (user, pointed_at) in users {
+            // Gone from the Nook, or the author joined their circle meanwhile.
+            if state.store.get(&user).is_none() || state.hop(&user, &author).is_some() {
+                continue;
+            }
+            if let Err(error) = state.store.add_runs(&user, &runs) {
+                warn!(user, author, post_id, %error, "A leaf contradicts the index; left out");
+                continue;
+            }
+            let dates = state.leaf_dates.entry(user.clone()).or_default();
+            for run in &runs {
+                let date = dates.entry(ScopeKey::of(run)).or_insert(pointed_at);
+                *date = (*date).max(pointed_at);
+            }
+            debug!(user, author, post_id, "An outsider's post saved as a leaf");
+            state.note_change(&user, Urgency::Soon);
         }
     }
 
@@ -808,9 +1041,11 @@ impl NookReader {
         self.recheck_marks().await;
         {
             let start = self.window_start();
-            for clock in self.state().clocks.values_mut() {
+            let mut state = self.state();
+            for clock in state.clocks.values_mut() {
                 clock.prune(start);
             }
+            prune_leaves(&mut state, start);
         }
         // One try per person a round: a person whose catch-up failed waits for the next round.
         let mut tried = HashSet::new();
@@ -874,6 +1109,7 @@ impl NookReader {
             outcomes.insert(homeserver, outcome);
         }
         self.check_aims(shutdown).await;
+        self.read_leaves(shutdown).await;
         // People the circles gained while reading are caught up now, so the next round reads them.
         self.catch_up_all(&mut tried).await;
         outcomes
@@ -1433,6 +1669,146 @@ fn adopt(state: &mut State, person: &str) -> Vec<String> {
     users
 }
 
+/// Reads `author`'s post `post_id` and profile whole, on `home` or the homeserver their record names: the homeserver,
+/// and every event under the post's folder and at the profile.
+async fn read_leaf(
+    client: &dyn HomeserverClient,
+    author: &str,
+    post_id: &str,
+    home: Option<String>,
+    limit: u16,
+) -> Result<(String, Vec<HsStreamEvent>), ReaderError> {
+    let user: PublicKey = author
+        .parse()
+        .map_err(|_| ReaderError::Person(format!("{author} is not a public key")))?;
+    let homeserver = match home {
+        Some(homeserver) => homeserver,
+        None => client
+            .resolve_own_record(&user)
+            .await
+            .map_err(|error| ReaderError::Person(format!("resolving {author}: {error}")))?
+            .homeserver()
+            .ok_or_else(|| ReaderError::Person(format!("{author} publishes no homeserver")))?
+            .to_string(),
+    };
+    let hs = PubkyId::try_from(homeserver.as_str())
+        .map_err(|_| ReaderError::Person(format!("{homeserver} is not a homeserver key")))?;
+    let folder = post_folder(post_id);
+    let paths = [folder.as_str(), PROFILE_PATH];
+    let mut events = Vec::new();
+    let mut cursor = None;
+    // A post's versions and a profile are a few events: a leaf longer than this is cut where it stops.
+    for _ in 0..MAX_LEAF_PAGES {
+        let read = client
+            .events_under(&hs, &[(user.clone(), cursor)], &paths, limit, false)
+            .await?;
+        let page = match read.users.into_iter().next() {
+            Some((_, page)) => page?,
+            None => Vec::new(),
+        };
+        check_page(&homeserver, author, cursor, &page, false)?;
+        let full = page.len() == usize::from(limit);
+        cursor = page.last().map(|event| event.cursor).or(cursor);
+        events.extend(page);
+        if !full {
+            break;
+        }
+    }
+    Ok((homeserver, events))
+}
+
+/// Most pages one leaf read takes.
+const MAX_LEAF_PAGES: usize = 4;
+
+/// Whether `key`, a leaf in `index`, is still kept: the newest post pointing at it (`dates`), else the post itself, was
+/// made inside the window starting at `start` (µs). A profile leaf is kept while a post leaf of its author is.
+fn leaf_live(
+    index: &UserIndex,
+    dates: Option<&HashMap<ScopeKey, i64>>,
+    key: &ScopeKey,
+    start: i64,
+) -> bool {
+    let date_of = |key: &ScopeKey| {
+        dates
+            .and_then(|dates| dates.get(key).copied())
+            .or_else(|| post_micros(key.group.strip_prefix("post:")?))
+    };
+    if key.group == PROFILE_LEAF {
+        return index
+            .scopes
+            .keys()
+            .filter(|other| other.author == key.author && other.group.starts_with("post:"))
+            .any(|other| date_of(other).is_some_and(|date| date >= start));
+    }
+    date_of(key).is_some_and(|date| date >= start)
+}
+
+/// Drops the leaves no longer kept from every index, with their dates: all of them while leaves are off.
+/// A dropped leaf is noted for the writer, which rewrites the files holding it: soon when leaves are off, as pubky-app
+/// refuses those files.
+fn prune_leaves(state: &mut State, start: i64) {
+    let State {
+        store,
+        leaf_dates,
+        leaf_dropped,
+        changes,
+        leaves,
+        ..
+    } = state;
+    let seeds: Vec<String> = store.seeds().map(str::to_owned).collect();
+    for seed in seeds {
+        let dates = leaf_dates.get(&seed);
+        let Some(index) = store.get(&seed).map(|loaded| &loaded.index) else {
+            continue;
+        };
+        let dead: Vec<ScopeKey> = index
+            .scopes
+            .keys()
+            .filter(|key| is_leaf_group(&key.group))
+            .filter(|key| !*leaves || !leaf_live(index, dates, key, start))
+            .cloned()
+            .collect();
+        if dead.is_empty() {
+            continue;
+        }
+        if let Some(index) = store.index_mut(&seed) {
+            for key in &dead {
+                index.scopes.remove(key);
+            }
+        }
+        if let Some(dates) = leaf_dates.get_mut(&seed) {
+            for key in &dead {
+                dates.remove(key);
+            }
+        }
+        leaf_dropped.entry(seed.clone()).or_default().extend(dead);
+        let urgency = if *leaves {
+            Urgency::Later
+        } else {
+            Urgency::Soon
+        };
+        let noted = changes.entry(seed).or_insert(urgency);
+        *noted = (*noted).max(urgency);
+    }
+}
+
+/// The posts a post body replies to or embeds, `(author, post id)`.
+fn posts_of(body: &[u8]) -> Vec<(String, String)> {
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice::<serde_json::Value>(body)
+    else {
+        return Vec::new();
+    };
+    ["parent", "embed"]
+        .iter()
+        .filter_map(|field| match fields.get(*field)? {
+            serde_json::Value::String(uri) => Some(uri.as_str()),
+            serde_json::Value::Object(embed) => embed.get("uri")?.as_str(),
+            _ => None,
+        })
+        .filter_map(post_target)
+        .collect()
+}
+
 /// The authors of what a post or tag body points at: a post's parent and embed, a tag's target. Social v1 gives each
 /// as a `pubky://<author>/...` URI; the older posts' embed is an object holding one.
 fn targets_of(body: &[u8]) -> Vec<String> {
@@ -1604,11 +1980,19 @@ impl crate::writer::IndexSource for NookReader {
         let state = self.state();
         let loaded = state.store.get(seed)?;
         let members = loaded.circle.clone();
+        let start = self.window_start();
+        let dates = state.leaf_dates.get(seed);
         let scopes: BTreeMap<_, _> = loaded
             .index
             .scopes
             .iter()
-            .filter(|(key, _)| members.contains_key(&key.author))
+            .filter(|(key, _)| {
+                if is_leaf_group(&key.group) {
+                    self.options.leaves && leaf_live(&loaded.index, dates, key, start)
+                } else {
+                    members.contains_key(&key.author)
+                }
+            })
             .map(|(key, runs)| (key.clone(), runs.clone()))
             .collect();
         let named: HashSet<&str> = scopes.keys().map(|key| key.homeserver.as_str()).collect();
@@ -1636,6 +2020,7 @@ impl crate::writer::IndexSource for NookReader {
             })
             .collect();
         Some(crate::writer::Snapshot {
+            dropped: state.leaf_dropped.get(seed).cloned().unwrap_or_default(),
             seed: seed.to_owned(),
             hops: state.store.hops(),
             window_days: self.options.window_days as f64,
@@ -1651,6 +2036,16 @@ impl crate::writer::IndexSource for NookReader {
             scopes,
             clocks,
         })
+    }
+
+    fn dropped_written(&self, seed: &str, dropped: &BTreeSet<ScopeKey>) {
+        let mut state = self.state();
+        if let Some(held) = state.leaf_dropped.get_mut(seed) {
+            held.retain(|key| !dropped.contains(key));
+            if held.is_empty() {
+                state.leaf_dropped.remove(seed);
+            }
+        }
     }
 
     /// Checks each homeserver's mark once, then adds the runs of the homeservers that hold theirs. A homeserver that
@@ -1694,10 +2089,13 @@ impl crate::writer::IndexSource for NookReader {
                     }
                 }
             }
+            let start = self.window_start();
             let runs: Vec<Run> = file
                 .runs
                 .iter()
                 .filter(|run| !left_out.contains(&run.homeserver))
+                // A leaf no longer kept stays out: the fold rewrites the files without it.
+                .filter(|run| !is_leaf_group(&run.group) || self.keeps_leaf(&run.group, start))
                 .cloned()
                 .collect();
             let mut state = self.state();
@@ -2086,6 +2484,268 @@ mod tests {
                 hash: None,
             }],
         }
+    }
+
+    /// A timestamp id for `micros`, as a post's id.
+    fn timestamp_id(micros: i64) -> String {
+        const DIGITS: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+        let bits = (micros as u128) << 1;
+        (0..13)
+            .rev()
+            .map(|i| DIGITS[((bits >> (5 * i)) & 31) as usize] as char)
+            .collect()
+    }
+
+    fn post_path(id: &str) -> String {
+        format!("/pub/social/v1/posts/{id}/{id}.json")
+    }
+
+    fn leaf_reader(client: Arc<Scripted>, leaves: bool) -> NookReader {
+        let options = ReaderOptions {
+            limit: 2,
+            leaves,
+            ..ReaderOptions::default()
+        };
+        NookReader::new(client, options, 2)
+    }
+
+    /// Alice follows Bob, who follows Carol; Olga is in no circle. A post of Bob's replying to Olga asks for her post as
+    /// Alice's leaf; one replying to Carol, in the circle, or Carol's own reply to Olga (two hops out), asks for none.
+    #[tokio::test]
+    async fn a_near_reply_to_an_outsider_asks_for_their_post_as_a_leaf() {
+        let client = Scripted::new(EMPTY);
+        let reader = leaf_reader(client.clone(), true);
+        let hs = key();
+        let (alice, bob, carol) = alice_bob_carol(&reader, &hs);
+        let olga = key();
+        let olga_post = timestamp_id(now_micros() - 60_000_000);
+        let to_olga = pubky_social_specs::post_uri_builder(olga.clone(), olga_post.clone());
+        let to_carol = pubky_social_specs::post_uri_builder(carol.clone(), olga_post.clone());
+        let (bobs, bobs_other, carols) = (
+            post_path(&timestamp_id(now_micros())),
+            post_path(&timestamp_id(now_micros() + 1)),
+            post_path(&timestamp_id(now_micros() + 2)),
+        );
+        client.body(
+            &bob,
+            &bobs,
+            serde_json::json!({"content": "hi", "kind": "short", "parent": to_olga}),
+        );
+        client.body(&bob, &bobs_other, serde_json::json!({"content": "hi", "kind": "short", "embed": {"kind": "short", "uri": to_carol}}));
+        client.body(
+            &carol,
+            &carols,
+            serde_json::json!({"content": "hi", "kind": "short", "parent": to_olga}),
+        );
+
+        reader.state().note_aims(
+            &bob,
+            &hs,
+            &[activity(&bob, &hs, &bobs), activity(&bob, &hs, &bobs_other)],
+        );
+        reader
+            .state()
+            .note_aims(&carol, &hs, &[activity(&carol, &hs, &carols)]);
+        reader.check_aims(&watch::channel(false).1).await;
+        assert_eq!(
+            reader.state().to_leaf,
+            vec![LeafAsk {
+                author: olga,
+                post_id: olga_post,
+                user: alice,
+                pointed_at: dated_micros(&bobs).unwrap(),
+            }]
+        );
+    }
+
+    /// With leaves off, a post of someone the user follows is never read for one.
+    #[test]
+    fn with_leaves_off_a_near_post_is_not_read() {
+        let reader = leaf_reader(Scripted::new(EMPTY), false);
+        let hs = key();
+        let (_, bob, _) = alice_bob_carol(&reader, &hs);
+        let post = post_path(&timestamp_id(now_micros()));
+        reader
+            .state()
+            .note_aims(&bob, &hs, &[activity(&bob, &hs, &post)]);
+        assert!(reader.state().to_check.is_empty());
+    }
+
+    /// Olga's post and profile as read on her homeserver.
+    fn olgas_leaf(olga: &Keypair, post_id: &str) -> Vec<HsStreamEvent> {
+        let event = |path: &str, cursor| {
+            let resource = PubkyResource::new(olga.public_key(), path).unwrap();
+            HsStreamEvent::new(nexus_hs_reader::EventType::Put, &resource, cursor)
+                .with_content_hash([cursor as u8; 32])
+        };
+        vec![event(PROFILE_PATH, 2), event(&post_path(post_id), 3)]
+    }
+
+    fn leaf_groups(reader: &NookReader, seed: &str) -> Vec<String> {
+        let snapshot = crate::writer::IndexSource::snapshot(reader, seed).unwrap();
+        snapshot
+            .scopes
+            .keys()
+            .filter(|key| is_leaf_group(&key.group))
+            .map(|key| key.group.clone())
+            .collect()
+    }
+
+    /// The leaf read goes into the index of the user who asked, is written while the post pointing at it is inside
+    /// the window, and is dropped once it leaves it. A leaf with no known pointer, as one taken in from a file, is
+    /// dated by its own post.
+    #[test]
+    fn a_leaf_is_written_while_the_post_pointing_at_it_is_in_the_window() {
+        let reader = leaf_reader(Scripted::new(EMPTY), true);
+        let hs = key();
+        let (alice, _, _) = alice_bob_carol(&reader, &hs);
+        let olga = Keypair::random();
+        let old_post = timestamp_id(now_micros() - 90 * 86_400_000_000);
+        let reply_at = now_micros();
+        reader.leaf_read(LeafRead {
+            author: olga.public_key().z32(),
+            post_id: old_post.clone(),
+            users: vec![(alice.clone(), reply_at)],
+            read: Ok((key(), olgas_leaf(&olga, &old_post))),
+        });
+        assert_eq!(reader.take_changes().get(&alice), Some(&Urgency::Soon));
+        assert_eq!(
+            leaf_groups(&reader, &alice),
+            ["post:".to_owned() + &old_post, "profile".to_owned()]
+        );
+        let snapshot = crate::writer::IndexSource::snapshot(&reader, &alice).unwrap();
+        assert!(
+            !snapshot.members.contains_key(&olga.public_key().z32()),
+            "a leaf's author is no member"
+        );
+
+        // A new round keeps it while the reply is recent.
+        prune_leaves(&mut reader.state(), reader.window_start());
+        assert_eq!(leaf_groups(&reader, &alice).len(), 2);
+
+        // Without the reply's date, the old post dates it: outside the window, dropped with its profile.
+        reader.state().leaf_dates.clear();
+        assert!(leaf_groups(&reader, &alice).is_empty());
+        // A recent post taken in from a file, with no date known, is kept by its own.
+        let pete = Keypair::random();
+        let recent = timestamp_id(now_micros() - 86_400_000_000);
+        let runs = leaf_runs(
+            &pete.public_key().z32(),
+            &key(),
+            &recent,
+            3,
+            &olgas_leaf(&pete, &recent),
+        );
+        reader.state().store.add_runs(&alice, &runs).unwrap();
+        assert_eq!(
+            leaf_groups(&reader, &alice),
+            ["post:".to_owned() + &recent, "profile".to_owned()]
+        );
+        prune_leaves(&mut reader.state(), reader.window_start());
+        let held: Vec<String> = reader.with_index(&alice, |index| {
+            index
+                .unwrap()
+                .scopes
+                .keys()
+                .filter(|key| is_leaf_group(&key.group))
+                .map(|key| format!("{}/{}", key.author, key.group))
+                .collect()
+        });
+        let pete = pete.public_key().z32();
+        assert_eq!(
+            held,
+            [format!("{pete}/post:{recent}"), format!("{pete}/profile")]
+        );
+    }
+
+    /// A fold takes another writer's files in: a leaf no longer kept stays out of memory, a live one goes in.
+    #[tokio::test]
+    async fn take_in_keeps_out_the_leaves_no_longer_kept() {
+        let reader = leaf_reader(Scripted::new(EMPTY), true);
+        let hs = key();
+        let (alice, _, _) = alice_bob_carol(&reader, &hs);
+        let (olga, pete) = (Keypair::random(), Keypair::random());
+        let old = timestamp_id(now_micros() - 90 * 86_400_000_000);
+        let recent = timestamp_id(now_micros());
+        let mut runs = leaf_runs(
+            &olga.public_key().z32(),
+            &key(),
+            &old,
+            3,
+            &olgas_leaf(&olga, &old),
+        );
+        runs.extend(leaf_runs(
+            &pete.public_key().z32(),
+            &key(),
+            &recent,
+            3,
+            &olgas_leaf(&pete, &recent),
+        ));
+        let file = IndexFile {
+            part: crate::index::Part::Delta { gen: 1, base: 0 },
+            writer: "other".into(),
+            written_at: 1,
+            seed: alice.clone(),
+            hops: 2,
+            window_days: 30.0,
+            members: Vec::new(),
+            homeservers: Vec::new(),
+            runs,
+        };
+        crate::writer::IndexSource::take_in(&reader, &alice, &[file]).await;
+        let mut held: Vec<String> = reader.with_index(&alice, |index| {
+            index
+                .unwrap()
+                .scopes
+                .keys()
+                .filter(|key| is_leaf_group(&key.group))
+                .map(|key| key.group.clone())
+                .collect()
+        });
+        held.sort();
+        // Olga's profile goes when the round prunes it with her post.
+        assert_eq!(
+            held,
+            [
+                format!("post:{recent}"),
+                "profile".to_owned(),
+                "profile".to_owned()
+            ]
+        );
+    }
+
+    /// With leaves off, a leaf taken in from a file is neither written nor kept.
+    #[test]
+    fn with_leaves_off_no_leaf_is_written() {
+        let reader = leaf_reader(Scripted::new(EMPTY), false);
+        let hs = key();
+        let (alice, _, _) = alice_bob_carol(&reader, &hs);
+        let olga = Keypair::random();
+        let post = timestamp_id(now_micros());
+        let runs = leaf_runs(
+            &olga.public_key().z32(),
+            &key(),
+            &post,
+            3,
+            &olgas_leaf(&olga, &post),
+        );
+        reader.state().store.add_runs(&alice, &runs).unwrap();
+        assert!(leaf_groups(&reader, &alice).is_empty());
+        prune_leaves(&mut reader.state(), reader.window_start());
+        // Noted for the writer, soon: the app refuses the files holding it.
+        assert_eq!(reader.take_changes().get(&alice), Some(&Urgency::Soon));
+        let snapshot = crate::writer::IndexSource::snapshot(&reader, &alice).unwrap();
+        assert_eq!(snapshot.dropped.len(), 2);
+        crate::writer::IndexSource::dropped_written(&reader, &alice, &snapshot.dropped);
+        let snapshot = crate::writer::IndexSource::snapshot(&reader, &alice).unwrap();
+        assert!(snapshot.dropped.is_empty());
+        assert!(reader.with_index(&alice, |index| {
+            index
+                .unwrap()
+                .scopes
+                .keys()
+                .all(|key| !is_leaf_group(&key.group))
+        }));
     }
 
     #[test]
