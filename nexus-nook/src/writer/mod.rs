@@ -96,9 +96,11 @@ pub struct Snapshot {
     pub resolved: BTreeMap<String, Resolved>,
     /// Per homeserver, the log its runs were read from and the highest event read there.
     pub homeservers: BTreeMap<String, HomeserverRow>,
-    /// The members' scopes.
+    /// The members' scopes, and the leaves kept.
     pub scopes: BTreeMap<ScopeKey, Vec<Run>>,
     pub clocks: BTreeMap<String, Clock>,
+    /// Leaves the source dropped that the files may still hold: a fold is due, and rewrites the files of their authors.
+    pub dropped: BTreeSet<ScopeKey>,
 }
 
 impl Snapshot {
@@ -147,6 +149,8 @@ pub trait IndexSource: Send + Sync {
     fn snapshot(&self, seed: &str) -> Option<Snapshot>;
     /// Takes the runs of `files`, of `seed`'s folder, into their index, each homeserver's after its mark is checked.
     async fn take_in(&self, seed: &str, files: &[IndexFile]) -> TakenIn;
+    /// A fold rewrote the files of `dropped` (a snapshot's [`Snapshot::dropped`]) without them.
+    fn dropped_written(&self, _seed: &str, _dropped: &BTreeSet<ScopeKey>) {}
 }
 
 /// What the Nook knows of one user's folder.
@@ -296,6 +300,7 @@ impl Writer {
             Some(encode(&model)?)
         };
         let due = !state.hot_known
+            || !snap.dropped.is_empty()
             || bytes
                 .as_ref()
                 .is_some_and(|bytes| bytes.len() > self.options.delta_fold_bytes)
@@ -314,6 +319,7 @@ impl Writer {
             match fold.run(state).await {
                 Ok(Some(folded)) => {
                     *state = folded;
+                    source.dropped_written(seed, &snap.dropped);
                     return Ok(Flushed::Folded);
                 }
                 Ok(None) => debug!(seed, "Another writer folds; writing the delta"),
@@ -775,7 +781,8 @@ impl Fold<'_> {
             .iter()
             .flat_map(|&index| deltas[index].1.runs.iter().map(|run| run.author.clone()))
             .collect();
-        // A pack is rewritten for what its authors hold that it lacks.
+        // A pack is rewritten for the leaves dropped from it, and for what its authors hold that it lacks.
+        touched.extend(snap.dropped.iter().map(|key| key.author.clone()));
         for (key, runs) in &snap.scopes {
             let unknown = unknown_runs(state.base.get(key), snap.epoch_of(&key.homeserver), runs);
             if unknown.iter().any(|run| !run.entries.is_empty()) {

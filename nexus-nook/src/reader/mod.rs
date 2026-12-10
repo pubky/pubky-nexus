@@ -23,7 +23,7 @@
 mod clock;
 mod runs;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use base64::Engine;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -144,6 +144,8 @@ struct State {
     /// Per user, per leaf held, when the newest post pointing at it was made (µs): it stays while that is inside the
     /// window. A leaf taken in from a file has no entry here and is dated by its own post.
     leaf_dates: HashMap<String, HashMap<ScopeKey, i64>>,
+    /// Per user, the leaves dropped that their files may still hold, until a fold rewrites those files.
+    leaf_dropped: HashMap<String, BTreeSet<ScopeKey>>,
 }
 
 /// A record whose body is read to tell whether it points at any of `users`, and, for `leaf_users`, at an outsider's
@@ -570,6 +572,7 @@ impl NookReader {
                 leaves,
                 to_leaf: Vec::new(),
                 leaf_dates: HashMap::new(),
+                leaf_dropped: HashMap::new(),
             })),
             hs_backoff: Arc::new(HomeserverBackoff::default()),
             quiet: Arc::new(QuietBackoff::default()),
@@ -687,6 +690,7 @@ impl NookReader {
         });
         state.to_leaf.retain(|ask| ask.user != seed);
         state.leaf_dates.remove(seed);
+        state.leaf_dropped.remove(seed);
         let State { store, people, .. } = &mut *state;
         people.retain(|person, _| store.users_of(person).next().is_some());
         true
@@ -801,6 +805,15 @@ impl NookReader {
                 });
             }
         }
+    }
+
+    /// Whether a leaf of `group` read from a file may be kept, by what a file tells: leaves are on, and a post leaf's own
+    /// post is inside the window starting at `start` (a profile follows its posts when pruned).
+    fn keeps_leaf(&self, group: &str, start: i64) -> bool {
+        self.options.leaves
+            && group
+                .strip_prefix("post:")
+                .is_none_or(|id| post_micros(id).is_some_and(|date| date >= start))
     }
 
     /// Reads the outsiders' posts this round's body checks found, each with its author's profile, into the leaves of
@@ -1731,10 +1744,14 @@ fn leaf_live(
 }
 
 /// Drops the leaves no longer kept from every index, with their dates: all of them while leaves are off.
+/// A dropped leaf is noted for the writer, which rewrites the files holding it: soon when leaves are off, as pubky-app
+/// refuses those files.
 fn prune_leaves(state: &mut State, start: i64) {
     let State {
         store,
         leaf_dates,
+        leaf_dropped,
+        changes,
         leaves,
         ..
     } = state;
@@ -1764,6 +1781,14 @@ fn prune_leaves(state: &mut State, start: i64) {
                 dates.remove(key);
             }
         }
+        leaf_dropped.entry(seed.clone()).or_default().extend(dead);
+        let urgency = if *leaves {
+            Urgency::Later
+        } else {
+            Urgency::Soon
+        };
+        let noted = changes.entry(seed).or_insert(urgency);
+        *noted = (*noted).max(urgency);
     }
 }
 
@@ -1995,6 +2020,7 @@ impl crate::writer::IndexSource for NookReader {
             })
             .collect();
         Some(crate::writer::Snapshot {
+            dropped: state.leaf_dropped.get(seed).cloned().unwrap_or_default(),
             seed: seed.to_owned(),
             hops: state.store.hops(),
             window_days: self.options.window_days as f64,
@@ -2010,6 +2036,16 @@ impl crate::writer::IndexSource for NookReader {
             scopes,
             clocks,
         })
+    }
+
+    fn dropped_written(&self, seed: &str, dropped: &BTreeSet<ScopeKey>) {
+        let mut state = self.state();
+        if let Some(held) = state.leaf_dropped.get_mut(seed) {
+            held.retain(|key| !dropped.contains(key));
+            if held.is_empty() {
+                state.leaf_dropped.remove(seed);
+            }
+        }
     }
 
     /// Checks each homeserver's mark once, then adds the runs of the homeservers that hold theirs. A homeserver that
@@ -2053,10 +2089,13 @@ impl crate::writer::IndexSource for NookReader {
                     }
                 }
             }
+            let start = self.window_start();
             let runs: Vec<Run> = file
                 .runs
                 .iter()
                 .filter(|run| !left_out.contains(&run.homeserver))
+                // A leaf no longer kept stays out: the fold rewrites the files without it.
+                .filter(|run| !is_leaf_group(&run.group) || self.keeps_leaf(&run.group, start))
                 .cloned()
                 .collect();
             let mut state = self.state();
@@ -2619,6 +2658,62 @@ mod tests {
         );
     }
 
+    /// A fold takes another writer's files in: a leaf no longer kept stays out of memory, a live one goes in.
+    #[tokio::test]
+    async fn take_in_keeps_out_the_leaves_no_longer_kept() {
+        let reader = leaf_reader(Scripted::new(EMPTY), true);
+        let hs = key();
+        let (alice, _, _) = alice_bob_carol(&reader, &hs);
+        let (olga, pete) = (Keypair::random(), Keypair::random());
+        let old = timestamp_id(now_micros() - 90 * 86_400_000_000);
+        let recent = timestamp_id(now_micros());
+        let mut runs = leaf_runs(
+            &olga.public_key().z32(),
+            &key(),
+            &old,
+            3,
+            &olgas_leaf(&olga, &old),
+        );
+        runs.extend(leaf_runs(
+            &pete.public_key().z32(),
+            &key(),
+            &recent,
+            3,
+            &olgas_leaf(&pete, &recent),
+        ));
+        let file = IndexFile {
+            part: crate::index::Part::Delta { gen: 1, base: 0 },
+            writer: "other".into(),
+            written_at: 1,
+            seed: alice.clone(),
+            hops: 2,
+            window_days: 30.0,
+            members: Vec::new(),
+            homeservers: Vec::new(),
+            runs,
+        };
+        crate::writer::IndexSource::take_in(&reader, &alice, &[file]).await;
+        let mut held: Vec<String> = reader.with_index(&alice, |index| {
+            index
+                .unwrap()
+                .scopes
+                .keys()
+                .filter(|key| is_leaf_group(&key.group))
+                .map(|key| key.group.clone())
+                .collect()
+        });
+        held.sort();
+        // Olga's profile goes when the round prunes it with her post.
+        assert_eq!(
+            held,
+            [
+                format!("post:{recent}"),
+                "profile".to_owned(),
+                "profile".to_owned()
+            ]
+        );
+    }
+
     /// With leaves off, a leaf taken in from a file is neither written nor kept.
     #[test]
     fn with_leaves_off_no_leaf_is_written() {
@@ -2637,6 +2732,13 @@ mod tests {
         reader.state().store.add_runs(&alice, &runs).unwrap();
         assert!(leaf_groups(&reader, &alice).is_empty());
         prune_leaves(&mut reader.state(), reader.window_start());
+        // Noted for the writer, soon: the app refuses the files holding it.
+        assert_eq!(reader.take_changes().get(&alice), Some(&Urgency::Soon));
+        let snapshot = crate::writer::IndexSource::snapshot(&reader, &alice).unwrap();
+        assert_eq!(snapshot.dropped.len(), 2);
+        crate::writer::IndexSource::dropped_written(&reader, &alice, &snapshot.dropped);
+        let snapshot = crate::writer::IndexSource::snapshot(&reader, &alice).unwrap();
+        assert!(snapshot.dropped.is_empty());
         assert!(reader.with_index(&alice, |index| {
             index
                 .unwrap()

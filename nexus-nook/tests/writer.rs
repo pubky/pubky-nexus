@@ -120,12 +120,45 @@ impl IndexSource for Source {
     }
 
     async fn take_in(&self, _seed: &str, files: &[IndexFile]) -> TakenIn {
+        // As the reader's: a leaf it dropped stays out.
+        let dropped = self.snap.lock().unwrap().dropped.clone();
         for file in files {
-            self.add(&file.runs);
+            let runs: Vec<Run> = file
+                .runs
+                .iter()
+                .filter(|run| !dropped.contains(&ScopeKey::of(run)))
+                .cloned()
+                .collect();
+            self.add(&runs);
         }
         TakenIn {
             applied: vec![true; files.len()],
             pending: false,
+        }
+    }
+
+    fn dropped_written(&self, _seed: &str, dropped: &std::collections::BTreeSet<ScopeKey>) {
+        self.snap
+            .lock()
+            .unwrap()
+            .dropped
+            .retain(|key| !dropped.contains(key));
+    }
+}
+
+impl Source {
+    /// Drops `author`'s leaves, as the reader prunes them: gone from the index, noted for the writer.
+    fn drop_leaves_of(&self, author: &str) {
+        let mut snap = self.snap.lock().unwrap();
+        let keys: Vec<ScopeKey> = snap
+            .scopes
+            .keys()
+            .filter(|key| key.author == author)
+            .cloned()
+            .collect();
+        for key in keys {
+            snap.scopes.remove(&key);
+            snap.dropped.insert(key);
         }
     }
 }
@@ -498,4 +531,25 @@ async fn past_the_hot_bound_leaves_go_to_their_authors_packs() {
         .iter()
         .all(|member| !member.user.starts_with("outsider")));
     same(&loaded(&files).await, &source.scopes());
+
+    // A leaf dropped later is folded out of its pack at the next flush, though nothing else is due and no author of
+    // that pack changed.
+    source.drop_leaves_of("outsider3");
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Folded);
+    let held = loaded(&files).await;
+    assert!(held.keys().all(|key| key.author != "outsider3"));
+    same(&held, &source.scopes());
+    assert!(
+        source.snap.lock().unwrap().dropped.is_empty(),
+        "told it is written"
+    );
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 3_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Unchanged, "nothing left to fold");
 }
