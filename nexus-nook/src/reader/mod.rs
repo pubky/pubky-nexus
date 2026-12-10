@@ -2436,9 +2436,12 @@ mod tests {
             // `caught_up` indexes them as users too; here they are only people read.
             reader.state().store.remove(person);
         }
+        // A run's entries are in path order.
+        let mut followed = [carol.as_str(), dave.as_str()];
+        followed.sort();
         let mut index = UserIndex::empty(&alice);
         index
-            .add_runs(&[follows(&alice, &hs, 5, &[&carol, &dave])])
+            .add_runs(&[follows(&alice, &hs, 5, &followed)])
             .unwrap();
         reader.add_user(index).await;
         let mut index = UserIndex::empty(&bob);

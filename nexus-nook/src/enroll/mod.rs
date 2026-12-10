@@ -172,7 +172,7 @@ impl Enroller {
         self.retry().remove(&user);
         match self.index(user.clone(), session).await {
             Ok(()) => {}
-            Err(error) if is_denied(&error) => self.forget(&user, &error),
+            Err(error) if is_denied(&error) => self.forget(&user, &secret, &error),
             Err(error) => {
                 warn!(user, %error, "Indexing an enrolled user failed; trying again later");
                 self.retry().insert(user, secret);
@@ -257,7 +257,7 @@ impl Enroller {
                 true
             }
             Err(error) if is_denied(&error) => {
-                self.forget(user, &error);
+                self.forget(user, secret, &error);
                 false
             }
             Err(error) => {
@@ -292,13 +292,24 @@ impl Enroller {
         }
     }
 
-    /// Forgets `user`, whose homeserver refused their grant: the credential is deleted and nothing is retried. Their
-    /// index folder stays theirs.
-    fn forget(&self, user: &str, error: &anyhow::Error) {
-        info!(user, %error, "The grant was refused; the user is no longer indexed and the credential is deleted");
-        self.retry().remove(user);
-        if let Err(error) = self.credentials.delete(user) {
-            warn!(user, %error, "Deleting the credential failed");
+    /// Forgets `secret`, the credential of `user` their homeserver refused: deleted if it is still the one stored, and
+    /// not retried. Their index folder stays theirs.
+    fn forget(&self, user: &str, secret: &str, error: &anyhow::Error) {
+        // Only the refused credential is forgotten: one a newer enrollment saved meanwhile stays, and so does its retry.
+        {
+            let mut retry = self.retry();
+            if retry.get(user).is_some_and(|waiting| waiting == secret) {
+                retry.remove(user);
+            }
+        }
+        match self.credentials.delete_if_same(user, secret) {
+            Ok(true) => {
+                info!(user, %error, "The grant was refused; the user is no longer indexed and the credential is deleted")
+            }
+            Ok(false) => {
+                info!(user, %error, "An older grant was refused; the newer credential stays")
+            }
+            Err(error) => warn!(user, %error, "Deleting the credential failed"),
         }
     }
 
