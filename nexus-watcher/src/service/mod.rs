@@ -22,6 +22,7 @@ use crate::service::task_runner::task_results_into_result;
 use crate::NexusWatcherBuilder;
 use nexus_common::db::PubkyConnector;
 use nexus_common::file::ConfigLoader;
+use nexus_common::models::user::UserDetails;
 use nexus_common::types::DynError;
 use nexus_common::WatcherConfig;
 use std::path::{Path, PathBuf};
@@ -73,6 +74,9 @@ impl NexusWatcher {
     ///
     /// The tasks share one [`HomeserverClient`], one event handler and one retry scheduler.
     ///
+    /// Before the tasks start, it writes a user row for [`WatcherConfig::moderation_id`] when
+    /// there is none, so the resolver binds the moderator like any user and its tags are read.
+    ///
     /// Expects [`PubkyConnector`] to be initialised.
     pub async fn start(shutdown_rx: Receiver<bool>, config: WatcherConfig) -> Result<(), DynError> {
         debug!(?config, "Running NexusWatcher with ");
@@ -80,6 +84,8 @@ impl NexusWatcher {
         let external_hs_monitoring_interval_ms = config.external_hs_monitoring_interval_ms;
         let hs_resolver_interval_ms = config.hs_resolver_interval_ms;
         let retry_processor_interval_ms = config.retry_processor_interval_ms;
+
+        UserDetails::create_stub_in_graph(&config.moderation_id).await?;
 
         let client: Arc<dyn HomeserverClient> = Arc::new(PubkyHomeserverClient::from_config(
             PubkyConnector::get()?,
