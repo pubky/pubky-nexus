@@ -574,13 +574,28 @@ async fn a_cleanup_fold_another_writer_holds_up_is_tried_again() {
         "no delta waits: an idle user is never checked"
     );
 
+    // A later leaf goes into the Nook's delta, which the cleanup fold must not leave behind.
+    source.add(&leaf("pete", "0034A0Z3XKT00", 7));
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, false, 1_500)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Delta);
+    let own = delta_path(&folder(), "nook");
+    assert!(read(&files, &own)
+        .await
+        .runs
+        .iter()
+        .any(|run| run.author == "pete"));
+
     source.drop_leaves_of("olga");
+    source.drop_leaves_of("pete");
     let held = files.lock(&hot(), Duration::from_secs(30)).await.unwrap();
     let error = nook
         .flush(&files, &source, SEED, &mut state, true, 2_000)
         .await
         .unwrap_err();
-    assert!(matches!(error, WriterError::LeavesLeft(2)), "{error}");
+    assert!(matches!(error, WriterError::LeavesLeft(4)), "{error}");
     assert!(loaded(&files).await.keys().any(|key| key.author == "olga"));
 
     files.unlock(&held).await.unwrap();
@@ -589,5 +604,25 @@ async fn a_cleanup_fold_another_writer_holds_up_is_tried_again() {
         .await
         .unwrap();
     assert_eq!(flushed, Flushed::Folded);
-    assert!(loaded(&files).await.keys().all(|key| key.author != "olga"));
+    let held = loaded(&files).await;
+    assert!(held
+        .keys()
+        .all(|key| key.author != "olga" && key.author != "pete"));
+    assert!(
+        bytes(&files, &own).await.is_none(),
+        "the folded delta is gone"
+    );
+
+    // The next change goes into a new delta, numbered past the folded one.
+    source.add(&[follows(SEED, 10, 20, &[("bob", 15)])]);
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, false, 4_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Delta);
+    let Part::Delta { gen, base } = read(&files, &own).await.part else {
+        panic!("delta");
+    };
+    assert!(gen > base, "{gen} > {base}");
+    same(&loaded(&files).await, &source.scopes());
 }

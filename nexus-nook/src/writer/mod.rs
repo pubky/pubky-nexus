@@ -323,6 +323,15 @@ impl Writer {
             match fold.run(state).await {
                 Ok(Some(folded)) => {
                     *state = folded;
+                    if !snap.dropped.is_empty() {
+                        // The fold holds all of the Nook's delta, which may still hold a dropped leaf: pubky-app reads
+                        // every delta, folded or not, and refuses one holding a leaf.
+                        let own = delta_path(&Self::folder(), &self.writer_id);
+                        if let Err(error) = files.delete(&own).await {
+                            debug!(seed, %error, "Deleting the folded delta failed; trying again");
+                            return Err(WriterError::LeavesLeft(snap.dropped.len()));
+                        }
+                    }
                     source.dropped_written(seed, &snap.dropped);
                     return Ok(Flushed::Folded);
                 }
