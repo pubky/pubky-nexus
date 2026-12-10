@@ -7,7 +7,6 @@ use nexus_common::models::error::ModelError;
 use nexus_common::models::user::{any_user_exists, IngestOutcome, UserIngestor};
 use pubky_social_specs::PubkyId;
 use std::collections::HashSet;
-use std::fmt;
 use tracing::error;
 
 /// Why seeding stopped the watcher's start.
@@ -36,31 +35,20 @@ pub enum SeedError {
 }
 
 /// Why a key was left out of the graph.
+#[derive(Debug, thiserror::Error)]
 enum SkipReason {
     /// The key publishes no record, or its record names no homeserver.
+    #[error("it publishes no PKARR record, or its record names no homeserver")]
     NoHomeserver,
     /// The key itself is a blacklisted homeserver.
+    #[error("the key is a blacklisted homeserver")]
     KeyBlacklisted,
     /// The homeserver the key's record names is blacklisted.
+    #[error("homeserver {hs_id} is blacklisted")]
     HomeserverBlacklisted { hs_id: String },
     /// The PKARR lookup failed.
+    #[error("its PKARR lookup failed: {0}")]
     LookupFailed(String),
-}
-
-impl fmt::Display for SkipReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoHomeserver => {
-                write!(
-                    f,
-                    "it publishes no PKARR record, or its record names no homeserver"
-                )
-            }
-            Self::KeyBlacklisted => write!(f, "the key is a blacklisted homeserver"),
-            Self::HomeserverBlacklisted { hs_id } => write!(f, "homeserver {hs_id} is blacklisted"),
-            Self::LookupFailed(reason) => write!(f, "its PKARR lookup failed: {reason}"),
-        }
-    }
 }
 
 /// Ingests `moderation_id`, then each key of `seed` in order, one at a time, then checks that the
@@ -207,13 +195,12 @@ mod tests {
 
     /// The cursor `key` holds for `homeserver`, `None` when it has none.
     async fn cursor_of(key: &PubkyId, homeserver: &PubkyId) -> Result<Option<isize>, DynError> {
-        let cursor = UserHsCursor::check_sorted_set_member(
+        Ok(UserHsCursor::check_sorted_set_member(
             None,
             &user_hs_cursor_key(key.as_ref()),
             &[homeserver.as_ref()],
         )
-        .await?;
-        Ok(cursor)
+        .await?)
     }
 
     /// A key whose record names a homeserver is bound to it and has a cursor at 0.
@@ -277,14 +264,15 @@ mod tests {
         let (blacklisted, blacklisted_keypair) = new_key();
         let (unreachable, _) = new_key();
         let blacklisted_hs = random_pubky_id();
-        let resolver = MockResolver::default()
-            .answering(&unpublished, Answer::Record(PkdnsRecord::Missing))
-            .answering(
-                &blacklisted,
-                Answer::names(&blacklisted_keypair, &blacklisted_hs),
-            )
-            .answering(&unreachable, Answer::Fails);
-        let resolver = Arc::new(resolver);
+        let resolver = Arc::new(
+            MockResolver::default()
+                .answering(&unpublished, Answer::Record(PkdnsRecord::Missing))
+                .answering(
+                    &blacklisted,
+                    Answer::names(&blacklisted_keypair, &blacklisted_hs),
+                )
+                .answering(&unreachable, Answer::Fails),
+        );
         let ingestor = UserIngestor::new([blacklisted_hs], resolver.clone());
         let keys = [unpublished, blacklisted, unreachable];
 
