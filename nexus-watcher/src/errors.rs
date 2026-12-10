@@ -37,7 +37,7 @@ pub enum EventProcessorError {
         event_user_id: String,
     },
 
-    /// An external HS returned a per-user event cursor at or below the cursor
+    /// A homeserver returned a per-user event cursor at or below the cursor
     /// floor: the user's stored cursor, or an earlier event in the same batch.
     #[error("HS returned an out-of-order event cursor: hs_id={hs_id}, user_id={user_id}, cursor={cursor}, cursor_floor={cursor_floor}")]
     EventCursorOutOfOrder {
@@ -105,10 +105,10 @@ pub enum EventProcessorError {
     #[error("HS /events-stream rate limit exhausted (429 after all backoff retries)")]
     HsEventsStreamRateLimitExhausted,
 
-    /// Transport to an external homeserver's /events-stream failed.
+    /// Transport to a homeserver's /events-stream failed.
     #[error("HsEventsStreamTransportFailed: {0}")]
     HsEventsStreamTransportFailed(String),
-    /// An external homeserver's /events-stream answered with a 5xx.
+    /// A homeserver's /events-stream answered with a 5xx.
     #[error("HsEventsStreamServerError: {0}")]
     HsEventsStreamServerError(String),
 
@@ -285,7 +285,7 @@ impl EventProcessorError {
                 // per-event error, or one such file would stall the whole run.
                 | Self::HsEventsStreamServerError(_)
 
-                // For a key-based runner, this indicates the external HS either
+                // For a key-based runner, this indicates the HS either
                 // has a temporary glitch or is malicious. Including it here to
                 // abort this run and let the runner apply per-HS backoff.
                 | Self::EventCursorOutOfOrder { .. }
@@ -401,7 +401,7 @@ mod tests {
         for (op, kind) in [
             (HsOp::GetResource, HsErrorKind::ServerError(500, "".into())),
             (HsOp::GetBlob, HsErrorKind::transport("connection refused")),
-            (HsOp::PollEvents, HsErrorKind::RateLimited("".into())),
+            (HsOp::GetBlob, HsErrorKind::RateLimited("".into())),
             (HsOp::UserEvents, HsErrorKind::NotFound("".into())),
             (
                 HsOp::UserEvents,
@@ -418,7 +418,7 @@ mod tests {
             matches!(&server_error, EventProcessorError::PubkyClientError(e) if matches!(e.as_ref(), PubkyClientError::ServerError5xx { .. })),
             "{server_error:?}"
         );
-        let rate_limited = hs_error(HsOp::PollEvents, HsErrorKind::RateLimited("".into()));
+        let rate_limited = hs_error(HsOp::GetBlob, HsErrorKind::RateLimited("".into()));
         assert!(
             matches!(&rate_limited, EventProcessorError::PubkyClientError(e) if matches!(e.as_ref(), PubkyClientError::TooManyRequests429 { .. })),
             "{rate_limited:?}"
@@ -492,7 +492,7 @@ mod tests {
     #[test]
     fn message_names_the_homeserver_and_the_status() {
         let err = hs_error(
-            HsOp::PollEvents,
+            HsOp::GetResource,
             HsErrorKind::ServerError(502, "bad gateway".into()),
         );
 

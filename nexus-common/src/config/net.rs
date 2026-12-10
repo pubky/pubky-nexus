@@ -28,7 +28,7 @@ pub struct NetConfig {
         deserialize_with = "deserialize_nonzero_pubky_http_request_timeout_secs"
     )]
     pub pubky_http_request_timeout_secs: u64,
-    /// External HS PKs which are forbidden from being indexed.
+    /// Homeserver PKs which are forbidden from being indexed.
     #[serde(default)]
     pub external_hs_pk_blacklist: Vec<PubkyId>,
 }

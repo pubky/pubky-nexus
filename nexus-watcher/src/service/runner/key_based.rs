@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::sync::watch::Receiver;
 use tracing::{debug, info, warn};
 
-/// Metrics for the external-HS monitoring loop, recorded once per run in
+/// Metrics for the key-based indexing loop, recorded once per run in
 /// [`KeyBasedEventProcessorRunner::post_run`].
 ///
 /// Instruments come from the global meter, so they are no-ops until an
@@ -25,7 +25,7 @@ use tracing::{debug, info, warn};
 struct ExternalHsMetrics {
     /// Configured cap, see [WatcherConfig::monitored_homeservers_limit].
     monitored_limit: Gauge<u64>,
-    /// External homeservers the last run selected for indexing.
+    /// Homeservers the last run selected for indexing.
     indexed: Gauge<u64>,
 }
 
@@ -40,11 +40,11 @@ impl ExternalHsMetrics {
         Self {
             monitored_limit: meter
                 .u64_gauge("watcher.external_hs.monitored_limit")
-                .with_description("Configured cap on the external homeservers monitored per run")
+                .with_description("Configured cap on the homeservers monitored per run")
                 .build(),
             indexed: meter
                 .u64_gauge("watcher.external_hs.indexed")
-                .with_description("External homeservers selected for indexing in the last run")
+                .with_description("Homeservers selected for indexing in the last run")
                 .build(),
         }
     }
@@ -56,10 +56,10 @@ impl ExternalHsMetrics {
     }
 }
 
-/// Exported on every external-HS run. A gauge keeps its last value while the
+/// Exported on every key-based run. A gauge keeps its last value while the
 /// process is alive, so `watcher.external_hs.indexed` over
 /// `watcher.external_hs.monitored_limit` is the saturation ratio: it reaches 1
-/// when the eligible external homeservers fill the cap, which is when the limit
+/// when the eligible homeservers fill the cap, which is when the limit
 /// binds coverage. Exactly-filled and truncated both export 1.
 static EXTERNAL_HS_METRICS: LazyLock<ExternalHsMetrics> = LazyLock::new(ExternalHsMetrics::new);
 
@@ -75,9 +75,6 @@ pub struct KeyBasedEventProcessorRunner {
     /// Client the processors this runner builds fetch through
     pub client: Arc<dyn HomeserverClient>,
     pub shutdown_rx: Receiver<bool>,
-
-    /// Primary homeserver ID, excluded from the external targets list
-    pub primary_homeserver: PubkyId,
 
     /// HS PKs that must never be indexed. Excluded from `pre_run` and re-checked
     /// by each [`KeyBasedEventProcessor`] this runner builds.
@@ -113,7 +110,6 @@ impl KeyBasedEventProcessorRunner {
             event_handler,
             client,
             shutdown_rx,
-            primary_homeserver: config.homeserver.clone(),
             hs_blacklist: HsBlacklist::from_config(&config.stack),
             backoff: HomeserverBackoff::from_config(config),
             user_not_found_backoff: Arc::new(UserNotFoundBackoff::default()),
@@ -129,8 +125,6 @@ impl KeyBasedEventProcessorRunner {
 
         let result_hs_ids: Vec<String> = active_hs_ids
             .into_iter()
-            // Exclude the primary HS, as it is processed separately
-            .filter(|hs_id| hs_id != self.primary_homeserver.as_ref())
             // Exclude any blacklisted HS
             .filter(|hs_id| !self.hs_blacklist.is_blacklisted(hs_id))
             .collect();
@@ -216,7 +210,7 @@ impl TEventProcessorRunner for KeyBasedEventProcessorRunner {
                 "Key-based indexing finished; some homeservers skipped (backoff)"
             );
         } else if count_ok == 0 {
-            info!("Key-based indexing finished: no external homeservers");
+            info!("Key-based indexing finished: no homeservers to index");
         } else {
             info!(hs_ok = count_ok, "Key-based indexing finished");
         }

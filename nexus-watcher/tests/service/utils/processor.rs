@@ -84,7 +84,8 @@ pub async fn create_random_homeservers_and_persist(
     let homeserver_public_key = homeserver_keypair.public_key().to_z32();
 
     let homeserver_id = PubkyId::try_from(homeserver_public_key.as_str()).unwrap();
-    Homeserver::persist_if_unknown(homeserver_id.clone())
+    Homeserver::new(homeserver_id.clone())
+        .put_to_graph()
         .await
         .unwrap();
 

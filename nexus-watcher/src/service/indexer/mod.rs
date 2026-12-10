@@ -1,19 +1,18 @@
-mod homeserver;
+mod hs_mapping;
 mod key_based;
 
-pub use homeserver::HsEventProcessor;
-pub(crate) use homeserver::HsMapping;
+pub(crate) use hs_mapping::HsMapping;
 pub use key_based::KeyBasedEventProcessor;
 
 use std::{fmt::Display, future::Future, sync::Arc, time::Duration};
 
 use crate::errors::EventProcessorError;
 use crate::events::retry::RetryScheduler;
+use crate::events::Event;
 use crate::events::EventHandler;
-use crate::events::{Event, ParseResult};
 use crate::service::SLOW_RUN_THRESHOLD;
 use pubky_social_specs::PubkyId;
-use tracing::{debug, error, trace, warn, Instrument};
+use tracing::{debug, error, warn, Instrument};
 
 /// How a run of an event processor ended when it did not fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +69,7 @@ pub trait TEventProcessor: Send + Sync + 'static {
     /// This allows for flexible event handling implementations, including mocked versions for testing.
     fn event_handler(&self) -> &Arc<dyn EventHandler>;
 
-    /// Returns a short service label for monitoring and tracing spans (e.g. `HsEventProcessor`).
+    /// Returns a short service label for monitoring and tracing spans (e.g. `KeyBasedEventProcessor`).
     fn instance_name(&self) -> &'static str;
 
     /// Returns the retry scheduler used by [`Self::handle_error`] to enqueue failed
@@ -110,26 +109,6 @@ pub trait TEventProcessor: Send + Sync + 'static {
     /// If not set, the [`SLOW_RUN_THRESHOLD`] is applied.
     fn slow_run_threshold(&self) -> Option<Duration> {
         None
-    }
-
-    /// Parses a single event line and dispatches to [`Self::handle_event`].
-    /// A tag event from `pubky.app/tags` (and `social/v1/tags` after the flip) reaches `put_tag`,
-    /// which picks its flow by the resolved target.
-    async fn process_event_line(&self, line: &str) -> Result<(), EventProcessorError> {
-        match Event::parse_event(line) {
-            // Invalid event lines come from untrusted homeservers; treat as bad peer data, not Nexus errors.
-            Err(e) => warn!(error = %e, "Invalid event line"),
-            Ok(ParseResult::Skipped(_)) => {}
-            Ok(ParseResult::UnrecognizedUri { reason, .. }) => {
-                warn!(%reason, "Unrecognized event URI");
-            }
-            Ok(ParseResult::Parsed(event)) => {
-                trace!(?event, "Processing event");
-                self.handle_event(&event).await?;
-            }
-        }
-
-        Ok(())
     }
 
     /// Handles an error of event processing from event processing (e.g. logging, scheduling retries).
@@ -175,17 +154,6 @@ pub trait TEventProcessor: Send + Sync + 'static {
         }
     }
 
-    /// Decides whether the given event should be processed by this processor.
-    ///
-    /// Called at the start of [`Self::handle_event`], before the event is handed
-    /// to the event handler. The default always processes the event;
-    /// [`HsEventProcessor`](crate::service::indexer::HsEventProcessor) overrides
-    /// this to skip events from users bound to a different homeserver, or who
-    /// have no `HOSTED_BY` edge and publish a different homeserver.
-    async fn should_process_event(&self, _event: &Event) -> Result<bool, EventProcessorError> {
-        Ok(true)
-    }
-
     /// Processes an event and delegates to [`Self::handle_error`] on failure.
     #[tracing::instrument(
         name = "event.process",
@@ -202,20 +170,6 @@ pub trait TEventProcessor: Send + Sync + 'static {
     )]
     async fn handle_event(&self, event: &Event) -> Result<(), EventProcessorError> {
         let span = tracing::Span::current();
-
-        match self.should_process_event(event).await {
-            Ok(true) => {}
-            Ok(false) => {
-                span.record("otel.status_code", "UNSET");
-                span.record("otel.status_message", "SKIPPED");
-                return Ok(());
-            }
-            Err(e) => {
-                span.record("otel.status_code", "ERROR");
-                span.record("otel.status_message", tracing::field::display(&e));
-                return self.handle_error(event, e).await;
-            }
-        }
 
         // The handler stores the line with the key of the homeserver the event was read from.
         if let Err(e) = self

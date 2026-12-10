@@ -32,7 +32,6 @@ impl HsError {
 /// The [`HomeserverClient`](super::HomeserverClient) operation a call made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HsOp {
-    PollEvents,
     UserEvents,
     GetResource,
     GetBlob,

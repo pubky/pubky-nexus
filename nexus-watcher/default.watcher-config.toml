@@ -1,12 +1,11 @@
-# Synonym homeserver pubky
-homeserver = "8um71us3fyw6h8wbcxb5ar3rwusy1a6u49956ikzojg3gcwd1dty"
-# Maximum number of events to fetch per run from the primary homeserver (max: 1000)
-events_limit = 50
-# Maximum events per user per run for key-based (third-party) homeservers (max: 100)
+# A build that still reads the primary homeserver's `/events/` feed also requires
+# `homeserver`, `events_limit` and `primary_hs_monitoring_interval_ms`, which this
+# build ignores: add them back before rolling back to one.
+
+# Maximum events per user per run, on every homeserver (max: 100)
 key_based_events_limit = 50
-# Maximum number of monitored external homeservers.
+# Maximum number of homeservers indexed per run; 0 stops all indexing.
 monitored_homeservers_limit = 50
-primary_hs_monitoring_interval_ms = 5000
 external_hs_monitoring_interval_ms = 5000
 hs_resolver_interval_ms = 10000
 # Minimum time (ms) before a user's homeserver mapping is considered stale and therefore eligible to be re-resolved (default: 1 hour)
@@ -71,7 +70,7 @@ testnet_host = "localhost"
 # Total request timeout in seconds for all HTTP requests made by the shared Pubky client.
 # This includes response-body reads and should accommodate max_file_size blob downloads.
 pubky_http_request_timeout_secs = 300
-# External HS PKs which are forbidden from being indexed
+# Homeserver PKs which are forbidden from being indexed
 external_hs_pk_blacklist = []
 
 [stack.otlp]

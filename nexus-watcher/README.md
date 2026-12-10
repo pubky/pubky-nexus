@@ -1,7 +1,7 @@
 # Nexus Watcher
 
-Nexus Watcher is a service that monitors events from a Pubky homeserver and updates the Nexus databases accordingly.  
-It polls for events from the `/events` endpoint of a homeserver and processes them ensuring that the graph database (Neo4j) and Redis indexes remain synchronized.
+Nexus Watcher is a service that monitors events from Pubky homeservers and updates the Nexus databases accordingly.  
+For each user it indexes, it reads the user's events from the `/events-stream` endpoint of their homeserver, starting from that user's own cursor, and processes them ensuring that the graph database (Neo4j) and Redis indexes remain synchronized.
 
 ## Features
 
@@ -15,7 +15,7 @@ It polls for events from the `/events` endpoint of a homeserver and processes th
   Leverages shared components from the `nexus-common` crate for configuration, database access, logging, and stack management
 
 - **Configurable and Extensible:**  
-  Provides a builder API to configure service parameters such as the homeserver Pubky ID, database settings, logging level, and more.
+  Provides a builder API to configure service parameters such as database settings, logging level, files path, and more.
 
 - **Comprehensive Testing:**  
   Comes with an extensive test suite covering all event types and error conditions

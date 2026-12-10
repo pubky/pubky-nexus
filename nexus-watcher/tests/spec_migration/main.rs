@@ -1,7 +1,7 @@
 //! Spec migration suite: a user moving from `pubky.app` (`v0`) to `social/v1`, end to end.
 //!
-//! Each test starts its own testnet with two homeservers, the first being nexus's primary
-//! (bulk-indexed), the second external (read per user). Users act through their own SDK
+//! Each test starts its own testnet with two homeservers, named primary and external, both
+//! read per user by the key-based runner. Users act through their own SDK
 //! sessions. A migration is what the app does: it runs the migration engine over the user's
 //! tree on the homeserver, which copies every `pub/pubky.app/` object to its `social/v1`
 //! form through the crate's own transforms and writes the `social/v1` profile last among the
@@ -9,8 +9,8 @@
 //! copies, which it ignores for a `v0` user, then the profile PUT, which flips the user and
 //! rewrites what it holds for them from the graph.
 //!
-//! The tests drive nexus one step at a time instead of running the periodic tasks: one poll of
-//! the primary, one per-user read of the external homeserver, one pass of the retry processor.
+//! The tests drive nexus one step at a time instead of running the periodic tasks: one per-user
+//! read of the primary, one of the external homeserver, one pass of the retry processor.
 //! The assertions describe what nexus serves (profiles, posts, counts, tags, streams,
 //! notifications), so they hold whatever the flip does inside.
 //!

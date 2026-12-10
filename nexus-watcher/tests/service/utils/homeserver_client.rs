@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 
 use tokio::sync::Mutex;
 
-use nexus_common::db::{PubkyClientError, PubkyClientResult};
+use nexus_common::db::PubkyClientResult;
 use nexus_common::models::user::{PkdnsHomeserverResolver, PkdnsRecord};
 use nexus_common::utils::test_utils::signed_packet_naming;
 use nexus_watcher::homeserver::{HomeserverClient, HsError, HsErrorKind, HsOp, HsStreamEvent};
@@ -14,15 +14,6 @@ type UserEventsResult = Result<Vec<HsStreamEvent>, HsErrorKind>;
 /// [`HomeserverClient`] that serves scripted answers, without a network.
 #[derive(Default)]
 pub struct MockHomeserverClient {
-    /// Lines the first `poll_events` returns. Later polls return none.
-    lines: Mutex<Vec<String>>,
-
-    /// The failure every poll returns instead, when set.
-    poll_error: Option<HsErrorKind>,
-
-    /// Homeserver IDs, cursors, and limits polled, in order.
-    polls: Mutex<Vec<(String, u64, u16)>>,
-
     /// User event batches returned in fetch order.
     /// Useful when user ordering is not important and tests only care about processor flow.
     events: Mutex<VecDeque<UserEventsResult>>,
@@ -53,20 +44,17 @@ pub struct MockHomeserverClient {
     /// The user whose record every lookup is answered with, and the homeserver
     /// it names, if any. None by default.
     homeserver_of: Option<(Keypair, Option<PubkyId>)>,
-
-    /// Whether every homeserver lookup fails instead.
-    homeserver_lookup_fails: bool,
 }
 
 impl MockHomeserverClient {
-    pub fn with_lines(mut self, lines: Vec<String>) -> Self {
-        *self.lines.get_mut() = lines;
-        self
-    }
-
-    pub fn with_poll_error(mut self, kind: HsErrorKind) -> Self {
-        self.poll_error = Some(kind);
-        self
+    /// Lines of a homeserver's `/events/` feed, which the client no longer reads.
+    ///
+    /// # Panics
+    ///
+    /// Always: no processor would read these lines, so a test that scripts them would run
+    /// no event and could pass without testing anything. It fails here instead.
+    pub fn with_lines(self, _lines: Vec<String>) -> Self {
+        panic!("MockHomeserverClient::with_lines: the `/events/` feed it scripted is gone");
     }
 
     pub fn with_events(mut self, events: Vec<Vec<HsStreamEvent>>) -> Self {
@@ -97,17 +85,6 @@ impl MockHomeserverClient {
         self
     }
 
-    /// Answers every lookup with `user`'s record, which names no homeserver.
-    pub fn with_record_naming_no_homeserver(mut self, user: Keypair) -> Self {
-        self.homeserver_of = Some((user, None));
-        self
-    }
-
-    pub fn with_failing_homeserver_lookup(mut self) -> Self {
-        self.homeserver_lookup_fails = true;
-        self
-    }
-
     pub fn with_resource(mut self, uri: impl Into<String>, body: impl Into<Vec<u8>>) -> Self {
         self.resources.insert(uri.into(), body.into());
         self
@@ -118,10 +95,6 @@ impl MockHomeserverClient {
     pub fn with_resource_error(mut self, uri: impl Into<String>, kind: HsErrorKind) -> Self {
         self.resource_errors.insert(uri.into(), kind);
         self
-    }
-
-    pub async fn polls(&self) -> Vec<(String, u64, u16)> {
-        self.polls.lock().await.clone()
     }
 
     pub async fn calls(&self) -> Vec<String> {
@@ -157,11 +130,6 @@ impl MockHomeserverClient {
 #[async_trait::async_trait]
 impl PkdnsHomeserverResolver for MockHomeserverClient {
     async fn resolve_record(&self, _user_pk: &PublicKey) -> PubkyClientResult<PkdnsRecord> {
-        if self.homeserver_lookup_fails {
-            return Err(PubkyClientError::RequestFailed {
-                message: "homeserver lookup failed".into(),
-            });
-        }
         Ok(match &self.homeserver_of {
             Some((user, homeserver)) => {
                 PkdnsRecord::Published(signed_packet_naming(user, homeserver.as_ref(), 1))
@@ -173,22 +141,6 @@ impl PkdnsHomeserverResolver for MockHomeserverClient {
 
 #[async_trait::async_trait]
 impl HomeserverClient for MockHomeserverClient {
-    async fn poll_events(
-        &self,
-        hs: &PubkyId,
-        cursor: u64,
-        limit: u16,
-    ) -> Result<Vec<String>, HsError> {
-        self.polls
-            .lock()
-            .await
-            .push((hs.to_string(), cursor, limit));
-        if let Some(kind) = &self.poll_error {
-            return Err(HsError::new(hs, HsOp::PollEvents, kind.clone()));
-        }
-        Ok(std::mem::take(&mut *self.lines.lock().await))
-    }
-
     async fn user_events(
         &self,
         hs: &PubkyId,

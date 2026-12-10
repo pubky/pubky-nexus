@@ -307,7 +307,7 @@ pub async fn put_tag(
 /// Removes the record at `uri` if the moderator took it down, and returns whether it did.
 ///
 /// Run before a record is fetched and again once it is written. The moderator's tag may
-/// have been read by another loop (primary, external, retry) while the record was being
+/// have been read by another loop (key-based, retry) while the record was being
 /// fetched, and found nothing to delete yet: if the takedown is recorded by the second
 /// check, the record is removed there; if later, the moderator's own delete runs after
 /// the write and removes it. A removal that failed is finished on the event's retry, by

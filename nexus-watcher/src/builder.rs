@@ -4,7 +4,6 @@ use nexus_common::types::DynError;
 use nexus_common::utils::create_shutdown_rx;
 use nexus_common::WatcherConfig;
 use nexus_common::{Level, StackManager};
-use pubky_social_specs::PubkyId;
 use std::path::PathBuf;
 use tokio::sync::watch::Receiver;
 
@@ -15,12 +14,6 @@ impl NexusWatcherBuilder {
     /// Configures the logging level for the service, determining verbosity and log output
     pub fn log_level(&mut self, log_level: Level) -> &mut Self {
         self.0.stack.log_level = log_level;
-
-        self
-    }
-
-    pub fn homeserver(&mut self, homeserver: PubkyId) -> &mut Self {
-        self.0.homeserver = homeserver;
 
         self
     }
