@@ -219,6 +219,9 @@ impl DefaultEventHandler {
                 // object that is there. Applying the DEL would remove what the index holds,
                 // and that PUT, read again, would add it back as new, with its notifications.
                 // So the DEL is not applied, and the object is left to that PUT's own event.
+                // When that PUT is refused (an invalid object, a post with other parents than
+                // the indexed one), what the user deleted stays indexed until a DEL finds the
+                // path empty: the limit of asking only whether the path is held.
                 // The line of this DEL is stored, as an applied DEL's is.
                 if del_rule == DelRule::AskPath
                     && holds_object(event, self.client.as_ref(), homeserver_id).await?
