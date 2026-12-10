@@ -13,7 +13,7 @@ use nexus_nook::store::{
     IndexFiles, IndexWrites, MemoryFiles, ScopeKey, UserIndex, FOLLOWS_PREFIX,
 };
 use nexus_nook::writer::{
-    Flushed, IndexSource, SavedState, Snapshot, TakenIn, Writer, WriterOptions,
+    Flushed, IndexSource, SavedState, Snapshot, TakenIn, Writer, WriterError, WriterOptions,
 };
 
 const SEED: &str = "seed";
@@ -552,4 +552,42 @@ async fn past_the_hot_bound_leaves_go_to_their_authors_packs() {
         .await
         .unwrap();
     assert_eq!(flushed, Flushed::Unchanged, "nothing left to fold");
+}
+
+/// N7c: a flush that only has dropped leaves to clean, while another writer folds, fails so it is tried again: a
+/// quiet user has no other flush that would. Once the lock is free it folds them out.
+#[tokio::test]
+async fn a_cleanup_fold_another_writer_holds_up_is_tried_again() {
+    let files = MemoryFiles::default();
+    let mut runs = vec![follows(SEED, 0, 10, &[])];
+    runs.extend(leaf("olga", "0034A0Z3XKS1G", 5));
+    let source = Source::new(&[(SEED, 0)], runs);
+    let nook = writer("nook");
+    let mut state = nook.recover(&files, SEED).await.unwrap();
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 1_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Folded);
+    assert_eq!(
+        state.since, None,
+        "no delta waits: an idle user is never checked"
+    );
+
+    source.drop_leaves_of("olga");
+    let held = files.lock(&hot(), Duration::from_secs(30)).await.unwrap();
+    let error = nook
+        .flush(&files, &source, SEED, &mut state, true, 2_000)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, WriterError::LeavesLeft(2)), "{error}");
+    assert!(loaded(&files).await.keys().any(|key| key.author == "olga"));
+
+    files.unlock(&held).await.unwrap();
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 3_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Folded);
+    assert!(loaded(&files).await.keys().all(|key| key.author != "olga"));
 }

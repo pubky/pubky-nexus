@@ -192,6 +192,10 @@ pub enum WriterError {
     /// The folder could not be listed: a fold cannot tell what it holds.
     #[error("listing the folder failed: {0}")]
     Listing(anyhow::Error),
+    /// Leaves the files still hold wait for a fold that did not happen (another writer folds, or it stopped): the
+    /// flush is tried again until one does.
+    #[error("{0} dropped leaves wait for a fold")]
+    LeavesLeft(usize),
 }
 
 /// A file read from the folder.
@@ -326,6 +330,23 @@ impl Writer {
                 Err(error) => warn!(seed, %error, "The fold stopped; writing the delta"),
             }
         }
+        let written = self.write_delta(files, state, bytes, sent, now).await?;
+        // Only a fold takes dropped leaves out of the files: nothing else would try again while the user is quiet.
+        if may_fold && !snap.dropped.is_empty() {
+            return Err(WriterError::LeavesLeft(snap.dropped.len()));
+        }
+        Ok(written)
+    }
+
+    /// Writes the delta when it carries something the one on the homeserver lacks.
+    async fn write_delta(
+        &self,
+        files: &dyn IndexWrites,
+        state: &mut SavedState,
+        bytes: Option<Vec<u8>>,
+        sent: KnownScopes,
+        now: u64,
+    ) -> Result<Flushed, WriterError> {
         let Some(bytes) = bytes else {
             return Ok(Flushed::Unchanged);
         };
