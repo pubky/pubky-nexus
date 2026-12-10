@@ -85,19 +85,15 @@ mod tests {
 
     /// [DEFAULT_CONFIG_TOML] with the `seed = []` line of `[section]` replaced by `line`.
     fn replace_seed_in(section: &str, line: &str) -> String {
-        const EMPTY_SEED: &str = "seed = []\n";
-        let section_at = DEFAULT_CONFIG_TOML
-            .find(&format!("[{section}]\n"))
+        let header = format!("[{section}]\n");
+        let (head, tail) = DEFAULT_CONFIG_TOML
+            .split_once(&header)
             .expect("the default config has the section");
-        let seed_at = section_at
-            + DEFAULT_CONFIG_TOML[section_at..]
-                .find(EMPTY_SEED)
-                .expect("the section has an empty seed");
-        format!(
-            "{}{line}{}",
-            &DEFAULT_CONFIG_TOML[..seed_at],
-            &DEFAULT_CONFIG_TOML[seed_at + EMPTY_SEED.len()..]
-        )
+        assert!(
+            tail.contains("seed = []\n"),
+            "the section has an empty seed"
+        );
+        format!("{head}{header}{}", tail.replacen("seed = []\n", line, 1))
     }
 
     #[tokio_shared_rt::test(shared)]

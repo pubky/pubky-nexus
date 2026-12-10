@@ -40,10 +40,7 @@ enum SkipReason {
     /// The key publishes no record, or its record names no homeserver.
     #[error("it publishes no PKARR record, or its record names no homeserver")]
     NoHomeserver,
-    /// The key itself is a blacklisted homeserver.
-    #[error("the key is a blacklisted homeserver")]
-    KeyBlacklisted,
-    /// The homeserver the key's record names is blacklisted.
+    /// The homeserver the key's record names, or the key itself, is blacklisted.
     #[error("homeserver {hs_id} is blacklisted")]
     HomeserverBlacklisted { hs_id: String },
     /// The PKARR lookup failed.
@@ -60,10 +57,8 @@ enum SkipReason {
 /// takedowns are not applied.
 ///
 /// # Errors
-/// - [`SeedError::InvalidKey`] if a key is not a public key
-/// - [`SeedError::Graph`], [`SeedError::Redis`] or [`SeedError::UnexpectedIngestError`] if
-///   ingesting a key fails otherwise, which stops seeding at that key
-/// - [`SeedError::EmptyGraph`] if the graph holds no user once every key is handled
+/// Stops at the first key whose ingestion fails for a reason other than its homeserver or its
+/// lookup, and with [`SeedError::EmptyGraph`] when no user is left to index; see [`SeedError`].
 pub(crate) async fn seed_graph(
     ingestor: &UserIngestor,
     moderation_id: &PubkyId,
@@ -76,7 +71,7 @@ pub(crate) async fn seed_graph(
     for key in keys {
         // The ingestor logs what it ingested and what it found known.
         let reason = match ingestor.maybe_ingest_user(key).await {
-            Ok(IngestOutcome::AlreadyKnown | IngestOutcome::Ingested { .. }) => continue,
+            Ok(IngestOutcome::AlreadyKnown | IngestOutcome::Ingested) => continue,
             Ok(IngestOutcome::NoHomeserver) => SkipReason::NoHomeserver,
             Err(e) => skip_or_stop(key, e)?,
         };
@@ -96,9 +91,6 @@ pub(crate) async fn seed_graph(
 /// Why `key` is skipped, or the error that stops seeding.
 fn skip_or_stop(key: &PubkyId, e: ModelError) -> Result<SkipReason, SeedError> {
     match e {
-        ModelError::HsBlacklisted { hs_id } if hs_id == key.as_ref() => {
-            Ok(SkipReason::KeyBlacklisted)
-        }
         ModelError::HsBlacklisted { hs_id } => Ok(SkipReason::HomeserverBlacklisted { hs_id }),
         ModelError::Generic(reason) => Ok(SkipReason::LookupFailed(reason)),
         ModelError::InvalidInput(reason) => Err(SeedError::InvalidKey {
@@ -203,24 +195,34 @@ mod tests {
         .await?)
     }
 
-    /// A key whose record names a homeserver is bound to it and has a cursor at 0.
+    /// The moderator and each seed key whose record names a homeserver are bound to it and have
+    /// a cursor at 0.
     #[tokio_shared_rt::test(shared)]
-    async fn a_key_with_a_record_is_bound_and_gets_a_cursor() -> Result<(), DynError> {
+    async fn keys_with_a_record_are_bound_and_get_a_cursor() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
+        let (moderator, moderator_keypair) = new_key();
         let (key, keypair) = new_key();
         let homeserver = random_pubky_id();
-        let resolver =
-            MockResolver::default().answering(&key, Answer::names(&keypair, &homeserver));
+        let resolver = MockResolver::default()
+            .answering(&moderator, Answer::names(&moderator_keypair, &homeserver))
+            .answering(&key, Answer::names(&keypair, &homeserver));
         let ingestor = UserIngestor::new([], Arc::new(resolver));
 
-        let seeded = seed_graph(&ingestor, &random_pubky_id(), std::slice::from_ref(&key)).await;
+        let seeded = seed_graph(&ingestor, &moderator, std::slice::from_ref(&key)).await;
         let bound = get_user_ids_by_homeserver(homeserver.as_ref()).await;
-        let cursor = cursor_of(&key, &homeserver).await;
-        exec_single_row(queries::del::delete_user(key.as_ref())).await?;
+        let mut cursors = Vec::new();
+        for user in [&moderator, &key] {
+            cursors.push(cursor_of(user, &homeserver).await);
+            exec_single_row(queries::del::delete_user(user.as_ref())).await?;
+        }
 
         seeded?;
-        assert_eq!(bound?, [key.to_string()]);
-        assert_eq!(cursor?, Some(0));
+        assert_eq!(
+            bound?.into_iter().collect::<HashSet<_>>(),
+            HashSet::from([moderator.to_string(), key.to_string()])
+        );
+        let cursors = cursors.into_iter().collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(cursors, [Some(0), Some(0)]);
         Ok(())
     }
 
@@ -284,27 +286,6 @@ mod tests {
             "no skipped key is written"
         );
         assert_eq!(resolver.lookups.load(Ordering::SeqCst), keys.len());
-        Ok(())
-    }
-
-    /// The moderator is ingested like a seed key, with an empty `seed`.
-    #[tokio_shared_rt::test(shared)]
-    async fn the_moderator_is_seeded() -> Result<(), DynError> {
-        StackManager::setup(&StackConfig::default()).await?;
-        let (moderator, keypair) = new_key();
-        let homeserver = random_pubky_id();
-        let resolver =
-            MockResolver::default().answering(&moderator, Answer::names(&keypair, &homeserver));
-        let ingestor = UserIngestor::new([], Arc::new(resolver));
-
-        let seeded = seed_graph(&ingestor, &moderator, &[]).await;
-        let bound = get_user_ids_by_homeserver(homeserver.as_ref()).await;
-        let cursor = cursor_of(&moderator, &homeserver).await;
-        exec_single_row(queries::del::delete_user(moderator.as_ref())).await?;
-
-        seeded?;
-        assert_eq!(bound?, [moderator.to_string()]);
-        assert_eq!(cursor?, Some(0));
         Ok(())
     }
 

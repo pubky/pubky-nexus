@@ -9,8 +9,8 @@ initial_backoff_secs = 60
 max_backoff_secs = 3600
 # User public key to trust for moderating content (test user key, change as needed)
 moderation_id = "uo7jgkykft4885n8cruizwy6khw71mnu5pq3ay9i8pw1ymcn85ko"
-# Keys indexed from at start, after the moderator; separate from the trust rank seed.
-# A key not in the graph yet is looked up in PKARR at each start. Example:
+# Users to ingest at start, after the moderator (not the trust-rank seed). A key not
+# yet in the graph is looked up in PKARR at each start. Example:
 # seed = ["8um71us3fyw6h8wbcxb5ar3rwusy1a6u49956ikzojg3gcwd1dty"]
 seed = []
 # Tags on content to de-index when placed by the trusted moderator above

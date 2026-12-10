@@ -154,9 +154,8 @@ pub struct WatcherConfig {
     pub moderation_id: PubkyId,
     pub moderated_tags: Vec<String>,
 
-    /// Keys indexed from at start, after [Self::moderation_id], in this order. Each key the graph
-    /// does not hold yet is looked up in PKARR once per start, until it is in the graph. Separate
-    /// from the trust-rank seed.
+    /// Users to ingest at start, after [Self::moderation_id], in this order (not the trust-rank
+    /// seed). A key not yet in the graph is looked up in PKARR at each start.
     #[serde(default)]
     pub seed: Vec<PubkyId>,
 }

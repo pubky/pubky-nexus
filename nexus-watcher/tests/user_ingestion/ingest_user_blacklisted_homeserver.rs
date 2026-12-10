@@ -68,12 +68,7 @@ async fn test_maybe_ingest_user_ingests_when_not_blacklisted() -> Result<()> {
         .maybe_ingest_user(&user_pubky_id)
         .await?;
 
-    assert_eq!(
-        outcome,
-        IngestOutcome::Ingested {
-            hs_id: hs_pk.to_z32()
-        }
-    );
+    assert_eq!(outcome, IngestOutcome::Ingested);
     assert_user_ingested(&user_id, &hs_pk).await;
 
     Ok(())

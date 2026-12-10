@@ -17,10 +17,7 @@ pub enum IngestOutcome {
     AlreadyKnown,
     /// The user was resolved, written as a stub, bound from the resolved record and given a
     /// cursor at 0.
-    Ingested {
-        /// The homeserver the user's record names.
-        hs_id: String,
-    },
+    Ingested,
     /// The key publishes no record, its record names no homeserver, or the key is itself a
     /// homeserver key. Nothing was written.
     NoHomeserver,
@@ -164,7 +161,7 @@ impl UserIngestor {
         // Seed the user's HS cursor floor (no-op if we're already tracking them).
         UserHsCursor::init(user_id, &hs_id).await?;
 
-        Ok(IngestOutcome::Ingested { hs_id })
+        Ok(IngestOutcome::Ingested)
     }
 }
 
@@ -214,12 +211,7 @@ mod tests {
         );
 
         let outcome = ingestor.maybe_ingest_user(&user_id).await?;
-        assert_eq!(
-            outcome,
-            IngestOutcome::Ingested {
-                hs_id: homeserver.to_string()
-            }
-        );
+        assert_eq!(outcome, IngestOutcome::Ingested);
 
         let query = Query::new(
             "ingested_user_record",
