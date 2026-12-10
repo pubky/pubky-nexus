@@ -266,7 +266,7 @@ async fn test_v1_file_over_the_resource_cap_is_stored() -> Result<()> {
 
 /// A v1 file larger than the 2 MB cap is on its path all the same. Its owner deletes it and
 /// uploads it again, and the watcher reads both events after the second: the DEL finds the
-/// file there, is not applied, and stores no line.
+/// file there and is not applied. It was processed, so its line is stored.
 #[tokio_shared_rt::test(shared)]
 async fn test_v1_file_over_the_resource_cap_that_is_back_keeps_its_del_unapplied() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
@@ -287,8 +287,8 @@ async fn test_v1_file_over_the_resource_cap_that_is_back_keeps_its_del_unapplied
 
     assert_stored(&test, &user_id, &file).await?;
     assert!(
-        !event_line_stored(&format!("DEL {}", file.uri(&user_id)), &test.homeserver_id).await?,
-        "a DEL that is not applied stores no line"
+        event_line_stored(&format!("DEL {}", file.uri(&user_id)), &test.homeserver_id).await?,
+        "the line of a DEL that was processed is stored, applied or not"
     );
 
     file.del(&mut test, &user_kp).await?;
