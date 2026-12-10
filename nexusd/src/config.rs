@@ -83,6 +83,23 @@ mod tests {
 
     use super::{DaemonConfig, DEFAULT_CONFIG_TOML};
 
+    /// [DEFAULT_CONFIG_TOML] with the `seed = []` line of `[section]` replaced by `line`.
+    fn replace_seed_in(section: &str, line: &str) -> String {
+        const EMPTY_SEED: &str = "seed = []\n";
+        let section_at = DEFAULT_CONFIG_TOML
+            .find(&format!("[{section}]\n"))
+            .expect("the default config has the section");
+        let seed_at = section_at
+            + DEFAULT_CONFIG_TOML[section_at..]
+                .find(EMPTY_SEED)
+                .expect("the section has an empty seed");
+        format!(
+            "{}{line}{}",
+            &DEFAULT_CONFIG_TOML[..seed_at],
+            &DEFAULT_CONFIG_TOML[seed_at + EMPTY_SEED.len()..]
+        )
+    }
+
     #[tokio_shared_rt::test(shared)]
     async fn test_toml_parsing() {
         let c: DaemonConfig = DaemonConfig::read_or_create_config_file(
@@ -158,6 +175,7 @@ mod tests {
             .expect("[jobs.trust-recompute] should be present");
         assert!(trust_job.cron.is_none());
         assert!(!c.features.hide_unranked_authors);
+        assert!(c.watcher_config().seed.is_empty());
         assert!(c.trust_rank.seed.is_empty());
         assert_eq!(c.trust_rank.alpha, DEFAULT_TRUST_ALPHA);
         assert_eq!(c.trust_rank.max_iterations, DEFAULT_TRUST_MAX_ITERATIONS);
@@ -336,8 +354,7 @@ mod tests {
         let hs1 = "8um71us3fyw6h8wbcxb5ar3rwusy1a6u49956ikzojg3gcwd1dty";
         let hs2 = "operrr8wsbpr3ue9d4qj41ge1kcc6r7fdiy6o3ugjrrhi4y77rdo";
 
-        let toml =
-            DEFAULT_CONFIG_TOML.replace("seed = []", &format!(r#"seed = ["{hs1}", "{hs2}"]"#));
+        let toml = replace_seed_in("trust_rank", &format!("seed = [\"{hs1}\", \"{hs2}\"]\n"));
 
         let c = DaemonConfig::try_from_str(&toml).expect("config with a trust seed should parse");
 
@@ -357,9 +374,9 @@ mod tests {
         let hs1 = "8um71us3fyw6h8wbcxb5ar3rwusy1a6u49956ikzojg3gcwd1dty";
         let hs2 = "operrr8wsbpr3ue9d4qj41ge1kcc6r7fdiy6o3ugjrrhi4y77rdo";
 
-        let toml = DEFAULT_CONFIG_TOML.replace(
-            "seed = []",
-            &format!(r#"seed = ["{hs1}", "{hs2}", "{hs1}"]"#),
+        let toml = replace_seed_in(
+            "trust_rank",
+            &format!("seed = [\"{hs1}\", \"{hs2}\", \"{hs1}\"]\n"),
         );
 
         let c =
@@ -527,11 +544,12 @@ mod tests {
 
     /// A config written for an older build still loads: the legacy `hs_resolver_sleep`
     /// field name (renamed to `hs_resolver_interval_ms` to clarify it is a scheduling
-    /// interval, not a post-run sleep) parses via its serde alias, and the removed
-    /// batch-feed fields are ignored, even with a value they used to reject.
+    /// interval, not a post-run sleep) parses via its serde alias, the removed
+    /// batch-feed fields are ignored, even with a value they used to reject, and a
+    /// missing `[watcher] seed` is an empty list.
     #[test]
     fn test_legacy_hs_resolver_interval_alias_still_parses() {
-        let toml = DEFAULT_CONFIG_TOML
+        let toml = replace_seed_in("watcher", "")
             .replace(
                 "hs_resolver_interval_ms = 10000",
                 "hs_resolver_sleep = 20000",
@@ -549,6 +567,7 @@ mod tests {
             .expect("legacy hs_resolver_sleep and the removed batch-feed fields must still parse");
 
         assert_eq!(c.watcher.hs_resolver_interval_ms, 20_000);
+        assert!(c.watcher_config().seed.is_empty());
     }
 
     #[test]

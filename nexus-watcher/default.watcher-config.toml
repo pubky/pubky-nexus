@@ -23,10 +23,8 @@ retry_processor_interval_ms = 10000
 # max_file_size = <bytes>
 # User public key to trust for moderating content (test user key, change as needed)
 moderation_id = "uo7jgkykft4885n8cruizwy6khw71mnu5pq3ay9i8pw1ymcn85ko"
-# Keys indexed from at start, after the moderator, in this order. Each key not yet
-# in the graph is looked up in PKARR once per start, until it is in the graph; a key
-# that publishes no usable homeserver is logged and skipped. Separate from the trust
-# rank seed. Example:
+# Keys indexed from at start, after the moderator; separate from the trust rank seed.
+# A key not in the graph yet is looked up in PKARR at each start. Example:
 # seed = ["8um71us3fyw6h8wbcxb5ar3rwusy1a6u49956ikzojg3gcwd1dty"]
 seed = []
 # Tags on content to de-index when placed by the trusted moderator above

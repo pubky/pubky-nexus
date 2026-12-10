@@ -12,7 +12,7 @@ pub use constants::{
 };
 pub use indexer::{KeyBasedEventProcessor, RunError, RunOutcome, TEventProcessor};
 pub use runner::{KeyBasedEventProcessorRunner, TEventProcessorRunner};
-pub use seed::{seed_graph, SeedError};
+pub use seed::SeedError;
 pub(crate) use task_runner::{run_periodic_tasks, PeriodicTask};
 pub use user_hs_resolver::UserHsResolverRunner;
 
@@ -30,7 +30,7 @@ use nexus_common::WatcherConfig;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::watch::Receiver;
-use tracing::{debug, info};
+use tracing::{debug, error, info};
 
 pub struct NexusWatcher {}
 
@@ -76,13 +76,10 @@ impl NexusWatcher {
     ///
     /// The tasks share one [`HomeserverClient`], one event handler and one retry scheduler.
     ///
-    /// Before it builds any task, it seeds the graph with [`seed_graph`]: it ingests
-    /// [`WatcherConfig::moderation_id`], then each key of [`WatcherConfig::seed`] in order, that
-    /// the graph does not hold yet, through the same ingestor (stack blacklist, PKARR lookup
-    /// through the [`HomeserverClient`]) that discovers users by reference. A key that cannot be
-    /// ingested is logged and the start goes on; for the moderator, takedowns are not applied.
-    /// Seeding fails the start with a [`SeedError`] when a key is not a public key, a graph or
-    /// Redis call fails, or the graph holds no user afterwards.
+    /// Before it builds any task, it seeds the graph from [`WatcherConfig::moderation_id`] and
+    /// [`WatcherConfig::seed`] through the ingestor that discovers users by reference. A failed
+    /// seeding stops the start with a [`SeedError`]; a shutdown signal during seeding ends the
+    /// start with `Ok`.
     ///
     /// Expects [`PubkyConnector`] to be initialised.
     pub async fn start(shutdown_rx: Receiver<bool>, config: WatcherConfig) -> Result<(), DynError> {
@@ -98,7 +95,18 @@ impl NexusWatcher {
         ));
 
         let ingestor = UserIngestor::from_config(&config.stack, client.clone());
-        seed_graph(&ingestor, &config.moderation_id, &config.seed).await?;
+        let mut shutdown = shutdown_rx.clone();
+        tokio::select! {
+            biased;
+
+            _ = shutdown.changed() => {
+                info!("Shutdown received while seeding the graph, the watcher does not start");
+                return Ok(());
+            }
+            seeded = seed::seed_graph(&ingestor, &config.moderation_id, &config.seed) => {
+                seeded.inspect_err(|e| error!("Seeding the graph failed: {e}"))?;
+            }
+        }
 
         let event_handler: Arc<dyn EventHandler> =
             Arc::new(DefaultEventHandler::from_config(&config, client.clone()));

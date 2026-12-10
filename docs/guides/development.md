@@ -40,7 +40,7 @@ cargo run -p nexusd -- watcher
 cargo run -p nexusd -- api
 ```
 
-With the default config, the watcher indexes the live Synonym homeserver (`[watcher] homeserver`, with `[stack.net] testnet = false`) into your local databases. At start it also stores the `[features]` switches, which turn the trust filter off by default. Both change data the tests rely on, so load the mock data again before running the tests (next section).
+With the default config (`[stack.net] testnet = false`), the watcher indexes the users already in your local graph, each from the homeserver their PKARR record names, and the users they reference. At start it first adds the moderator and the keys in `[watcher] seed`. On empty databases, list at least one key there that publishes a homeserver (the default `moderation_id` publishes none): otherwise the watcher stops with "The graph holds no user after seeding", and `nexusd run` exits with it, the API included. At start the watcher also stores the `[features]` switches, which turn the trust filter off by default. Both change data the tests rely on, so load the mock data again before running the tests (next section).
 
 4. **Access Redis and Neo4j UIs and Swagger endpoint**:
    - Swagger UI: [http://localhost:8080/swagger-ui](http://localhost:8080/swagger-ui)
