@@ -1202,6 +1202,17 @@ pub fn users_exist(user_ids: &[&str]) -> Query {
     .param("user_ids", user_ids)
 }
 
+/// `any_user` is true when the graph holds at least one `User` node. The scan stops at the
+/// first node.
+pub fn any_user_exists() -> Query {
+    Query::new(
+        "any_user_exists",
+        "MATCH (u:User)
+         WITH u LIMIT 1
+         RETURN count(u) > 0 AS any_user",
+    )
+}
+
 // These queries aggregate into a single row, so SKIP/LIMIT cannot paginate the
 // collected list; callers slice in Rust instead.
 pub fn get_user_followers(user_id: &str) -> Query {

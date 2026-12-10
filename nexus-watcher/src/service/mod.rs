@@ -1,6 +1,7 @@
 mod constants;
 pub mod indexer;
 pub mod runner;
+mod seed;
 pub mod stats;
 mod task_runner;
 pub mod user_hs_resolver;
@@ -11,6 +12,7 @@ pub use constants::{
 };
 pub use indexer::{KeyBasedEventProcessor, RunError, RunOutcome, TEventProcessor};
 pub use runner::{KeyBasedEventProcessorRunner, TEventProcessorRunner};
+pub use seed::{seed_graph, SeedError};
 pub(crate) use task_runner::{run_periodic_tasks, PeriodicTask};
 pub use user_hs_resolver::UserHsResolverRunner;
 
@@ -22,7 +24,7 @@ use crate::service::task_runner::task_results_into_result;
 use crate::NexusWatcherBuilder;
 use nexus_common::db::PubkyConnector;
 use nexus_common::file::ConfigLoader;
-use nexus_common::models::user::UserDetails;
+use nexus_common::models::user::UserIngestor;
 use nexus_common::types::DynError;
 use nexus_common::WatcherConfig;
 use std::path::{Path, PathBuf};
@@ -74,8 +76,12 @@ impl NexusWatcher {
     ///
     /// The tasks share one [`HomeserverClient`], one event handler and one retry scheduler.
     ///
-    /// Before the tasks start, it writes a user row for [`WatcherConfig::moderation_id`] when
-    /// there is none, so the resolver binds the moderator like any user and its tags are read.
+    /// Before it builds any task, it seeds the graph with [`seed_graph`]: it ingests
+    /// [`WatcherConfig::moderation_id`] if the graph does not hold it yet, through the same
+    /// ingestor (stack blacklist, PKARR lookup through the [`HomeserverClient`]) that discovers
+    /// users by reference. A moderator that cannot be ingested is logged and the start goes on,
+    /// with takedowns not applied. Seeding fails the start with a [`SeedError`] when the key is
+    /// not a public key, a graph or Redis call fails, or the graph holds no user afterwards.
     ///
     /// Expects [`PubkyConnector`] to be initialised.
     pub async fn start(shutdown_rx: Receiver<bool>, config: WatcherConfig) -> Result<(), DynError> {
@@ -85,12 +91,20 @@ impl NexusWatcher {
         let hs_resolver_interval_ms = config.hs_resolver_interval_ms;
         let retry_processor_interval_ms = config.retry_processor_interval_ms;
 
-        UserDetails::create_stub_in_graph(&config.moderation_id).await?;
-
         let client: Arc<dyn HomeserverClient> = Arc::new(PubkyHomeserverClient::from_config(
             PubkyConnector::get()?,
             &config,
         ));
+
+        let ingestor = UserIngestor::from_config(&config.stack, client.clone());
+        let moderation_id = &config.moderation_id;
+        seed_graph(
+            &ingestor,
+            moderation_id,
+            std::slice::from_ref(moderation_id),
+        )
+        .await?;
+
         let event_handler: Arc<dyn EventHandler> =
             Arc::new(DefaultEventHandler::from_config(&config, client.clone()));
         let retry_scheduler = Arc::new(RetryScheduler::from_config(&config));
