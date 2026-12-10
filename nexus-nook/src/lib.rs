@@ -195,6 +195,13 @@ impl Indexing {
         Ok(report)
     }
 
+    /// Stops indexing `seed`: the scheduler stops writing their folder, and the reader drops their index and the
+    /// people only their circle held.
+    pub async fn remove_user(&self, seed: &str) {
+        self.scheduler.remove_user(seed);
+        self.reader.remove_user(seed).await;
+    }
+
     /// Reads and writes until `shutdown` turns true. The reader stops first, so the scheduler's last write holds
     /// everything it read.
     pub async fn run(&self, shutdown: watch::Receiver<bool>) {

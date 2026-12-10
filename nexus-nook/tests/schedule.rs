@@ -1,5 +1,6 @@
 //! N7: the scheduler writes a user's folder soon after a change near them, later after one further out, never for an
-//! idle user, and holds their indexer lock. In memory, on tokio's paused clock.
+//! idle user, and holds their indexer lock. N8b: it drops a user whose homeserver refuses the grant. In memory, on
+//! tokio's paused clock.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -330,4 +331,45 @@ async fn a_failed_write_waits_its_delay_before_trying_again() {
     world.source.unknown.store(false, Ordering::SeqCst);
     sleep(Duration::from_secs(6)).await;
     assert_eq!(world.writes(), 1, "written once the source holds the index");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_user_whose_grant_is_refused_is_dropped_and_reported() {
+    let world = world(Arc::new(MemoryFiles::default())).await;
+    sleep(Duration::from_secs(7)).await;
+    assert_eq!(world.scheduler.lock_state(SEED), Some(LockState::Held));
+    assert!(world.scheduler.take_revoked().is_empty());
+
+    // The grant is revoked: the next lock refresh is refused, and the user is dropped within one refresh.
+    world.files.deny();
+    let reported =
+        tokio::time::timeout(Duration::from_secs(20), world.scheduler.revoked_notified()).await;
+    assert!(reported.is_ok(), "reported within one lock refresh");
+    assert_eq!(world.scheduler.take_revoked(), vec![SEED.to_owned()]);
+    assert_eq!(world.scheduler.lock_state(SEED), None);
+    assert_eq!(world.scheduler.writes(SEED), None);
+
+    // A change noted for them afterwards writes nothing.
+    world
+        .source
+        .add(&[posts("ann", 0, 20, &[15])], Some(Urgency::Soon));
+    sleep(Duration::from_secs(10)).await;
+    assert!(world.scheduler.take_revoked().is_empty());
+    let _ = world.stop.send(true);
+    world.running.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_write_drops_the_user_too() {
+    let world = world(Arc::new(MemoryFiles::default())).await;
+    sleep(Duration::from_secs(7)).await;
+    world.files.deny();
+    world
+        .source
+        .add(&[posts("ann", 0, 20, &[15])], Some(Urgency::Soon));
+    // The write comes 5 s after the change (the default soon delay), before the lock's next refresh at 15 s.
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(world.scheduler.take_revoked(), vec![SEED.to_owned()]);
+    let _ = world.stop.send(true);
+    world.running.await.unwrap();
 }

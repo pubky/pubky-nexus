@@ -9,12 +9,15 @@
 //! the user's indexer, and a device that sees it reads the folder instead of crawling. The Nook lets it go while
 //! reading the user's homeserver fails, so a device takes over. The lock is not needed to write: the Nook's delta is
 //! its own and the fold takes `hot`'s lock.
+//!
+//! A user whose homeserver refuses the Nook's grant (401 or 403, as after a revocation) is dropped at once and reported
+//! ([`Scheduler::take_revoked`]), for the enrollment to forget them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
@@ -94,6 +97,8 @@ pub enum LockState {
     NotHeld,
     /// Their homeserver has no WebDAV locks: nobody can hold one.
     Unsupported,
+    /// Their homeserver refused the Nook's grant.
+    Denied,
 }
 
 struct Slot {
@@ -136,6 +141,9 @@ pub struct Scheduler<S> {
     source: Arc<S>,
     options: ScheduleOptions,
     users: Mutex<BTreeMap<String, Slot>>,
+    /// Users dropped because their homeserver refused the grant, not yet taken.
+    revoked: Mutex<Vec<String>>,
+    revoked_notify: Notify,
 }
 
 impl<S: Changes + 'static> Scheduler<S> {
@@ -145,6 +153,8 @@ impl<S: Changes + 'static> Scheduler<S> {
             source,
             options,
             users: Mutex::new(BTreeMap::new()),
+            revoked: Mutex::new(Vec::new()),
+            revoked_notify: Notify::new(),
         }
     }
 
@@ -180,6 +190,38 @@ impl<S: Changes + 'static> Scheduler<S> {
             },
         );
         Ok(())
+    }
+
+    /// Stops writing `seed`'s folder. A lock held is left to lapse, and a flush that runs finishes unrecorded.
+    pub fn remove_user(&self, seed: &str) {
+        self.users().remove(seed);
+    }
+
+    /// The users dropped because their homeserver refused the grant since the last call.
+    pub fn take_revoked(&self) -> Vec<String> {
+        std::mem::take(
+            &mut *self
+                .revoked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    /// Waits until a user is dropped because their homeserver refused the grant.
+    pub async fn revoked_notified(&self) {
+        self.revoked_notify.notified().await;
+    }
+
+    /// Drops `seed`, whose homeserver refused the grant, and reports them.
+    fn revoke(&self, users: &mut BTreeMap<String, Slot>, seed: &str) {
+        if users.remove(seed).is_some() {
+            warn!(seed, "The homeserver refused the grant; no longer writing");
+            self.revoked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(seed.to_owned());
+            self.revoked_notify.notify_one();
+        }
     }
 
     /// The state of `seed`'s indexer lock.
@@ -319,6 +361,10 @@ impl<S: Changes + 'static> Scheduler<S> {
                 let Some(slot) = users.get_mut(&seed) else {
                     return;
                 };
+                if matches!(result, Err(WriterError::Write(WriteError::Denied(_)))) {
+                    self.revoke(&mut users, &seed);
+                    return;
+                }
                 slot.flushing = false;
                 slot.state = state;
                 match result {
@@ -346,6 +392,10 @@ impl<S: Changes + 'static> Scheduler<S> {
                 }
             }
             Done::Locked { seed, lock, state } => {
+                if state == LockState::Denied {
+                    self.revoke(&mut users, &seed);
+                    return;
+                }
                 let Some(slot) = users.get_mut(&seed) else {
                     return;
                 };
@@ -412,12 +462,14 @@ async fn keep_lock(
     if let Some(mut lock) = held {
         match files.refresh_lock(&mut lock, timeout).await {
             Ok(()) => return (Some(lock), LockState::Held),
+            Err(WriteError::Denied(_)) => return (None, LockState::Denied),
             Err(error) => debug!(%error, "The indexer lock was lost; asking again"),
         }
     }
     match files.lock(INDEXER_LOCK, timeout).await {
         Ok(lock) => (Some(lock), LockState::Held),
         Err(WriteError::LocksUnsupported) => (None, LockState::Unsupported),
+        Err(WriteError::Denied(_)) => (None, LockState::Denied),
         Err(error) => {
             debug!(%error, "The indexer lock is held elsewhere or failed; asking again");
             (None, LockState::NotHeld)

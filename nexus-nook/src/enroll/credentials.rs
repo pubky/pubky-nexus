@@ -60,6 +60,18 @@ impl Credentials {
         write_private(&self.dir.join(user), &encrypt(secret.as_bytes(), &self.key))
     }
 
+    /// `user`'s stored credential, `None` when there is none.
+    pub fn load(&self, user: &str) -> anyhow::Result<Option<String>> {
+        check_user(user)?;
+        let bytes = match fs::read(self.dir.join(user)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let plain = decrypt(&bytes, &self.key)?;
+        Ok(Some(String::from_utf8(plain)?))
+    }
+
     /// Forgets `user`'s credential; one that is not there is no error.
     pub fn delete(&self, user: &str) -> anyhow::Result<()> {
         check_user(user)?;

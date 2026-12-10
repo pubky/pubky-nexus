@@ -45,6 +45,11 @@ impl QuietBackoff {
         self.inner.lock().await.remove(user_pk);
     }
 
+    /// Lets the user be backed off as quiet again, as anyone else: someone no longer indexed.
+    pub async fn unexempt(&self, user_pk: &PublicKey) {
+        self.exempt.lock().await.remove(user_pk);
+    }
+
     /// Records a read of the user that brought nothing.
     pub async fn record_empty(&self, user_pk: &PublicKey) {
         if self.exempt.lock().await.contains(user_pk) {

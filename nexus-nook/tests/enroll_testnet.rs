@@ -1,7 +1,8 @@
 //! N8 on a testnet homeserver: a user enrolls through `POST /enroll` and the dev approval, the Nook folds their
 //! folder with the grant it got, and after a restart it indexes them again from the stored credential. A user whose
-//! indexing fails, at enrollment or at a restart, is tried again until it works. Needs the Postgres named by
-//! `TEST_PUBKY_CONNECTION_STRING`.
+//! indexing fails, at enrollment or at a restart, is tried again until it works. N8b: once the user revokes the
+//! Nook's grant, the Nook stops indexing them and deletes the credential, whether it runs or starts after. Needs the
+//! Postgres named by `TEST_PUBKY_CONNECTION_STRING`.
 
 use std::io::Write;
 use std::path::Path;
@@ -14,7 +15,7 @@ use nexus_nook::index::layout::{folder_of, full_path, hot_path, SOCIAL_GROUPS};
 use nexus_nook::schedule::LockState;
 use nexus_nook::store::{IndexFiles, IndexWrites, SessionFiles};
 use nexus_nook::Indexing;
-use pubky::{ClientId, Keypair, Pubky};
+use pubky::{ClientId, GrantManager, Keypair, Pubky, PubkySession};
 use pubky_testnet::Testnet;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -214,6 +215,85 @@ async fn a_user_whose_indexing_fails_is_tried_again() -> anyhow::Result<()> {
         },
     )
     .await;
+    nook.stop().await;
+    std::fs::remove_dir_all(&data_dir)?;
+    Ok(())
+}
+
+/// Revokes every grant the Nook holds for the user, as the user does from Ring.
+async fn revoke_the_nook(own: &PubkySession) -> anyhow::Result<()> {
+    let manager = GrantManager::new(own);
+    let mut revoked = 0;
+    for grant in manager.list().await? {
+        if grant.client_id == nexus_nook::enroll::CLIENT_ID {
+            manager.revoke(&grant.grant_id).await?;
+            revoked += 1;
+        }
+    }
+    assert!(revoked > 0, "the user holds a grant of the Nook's");
+    Ok(())
+}
+
+#[tokio_shared_rt::test(shared)]
+async fn a_revoked_user_is_no_longer_indexed_and_their_credential_is_deleted() -> anyhow::Result<()>
+{
+    let mut testnet = Testnet::new_unseeded().await?;
+    let homeserver = testnet.create_random_homeserver().await?.public_key();
+    let pubky = testnet.sdk()?;
+    let keypair = Keypair::random();
+    let user = keypair.public_key().z32();
+    let signer = pubky.signer(keypair);
+    signer.signup(&homeserver, None).await?;
+    let session = signer.signin(ClientId::new("nexus-nook.test")?).await?;
+    let own = SessionFiles::new(session.clone());
+    let hot = full_path(&hot_path(&folder_of(&SOCIAL_GROUPS)));
+    let data_dir = std::env::temp_dir().join(format!("nook-enroll-revoke-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let grant = data_dir.join("grants").join(&user);
+
+    // Revoked while the Nook runs: the next lock refresh is refused, and the user is dropped.
+    let nook = start(&pubky, &data_dir).await?;
+    signer.approve_auth(nook.link().await?).await?;
+    let scheduler = nook.indexing.scheduler.clone();
+    until("the indexer lock", Duration::from_secs(30), || {
+        let held = scheduler.lock_state(&user) == Some(LockState::Held);
+        async move { held }
+    })
+    .await;
+    assert!(own.read(&hot).await?.is_some());
+    revoke_the_nook(&session).await?;
+    let enroller = nook.enroller.clone();
+    until("the revoked user dropped", Duration::from_secs(40), || {
+        let dropped =
+            enroller.users().is_empty() && scheduler.lock_state(&user).is_none() && !grant.exists();
+        async move { dropped }
+    })
+    .await;
+    assert!(
+        nook.enroller.retrying().is_empty(),
+        "a refused grant is not retried"
+    );
+    assert!(
+        own.read(&hot).await?.is_some(),
+        "the user's folder stays theirs"
+    );
+
+    // They enroll again: indexed with the new grant.
+    signer.approve_auth(nook.link().await?).await?;
+    until("the new grant's lock", Duration::from_secs(30), || {
+        let held = scheduler.lock_state(&user) == Some(LockState::Held);
+        async move { held }
+    })
+    .await;
+    assert!(grant.exists());
+    nook.stop().await;
+
+    // Revoked while the Nook is stopped: the restart deletes the credential instead of retrying it.
+    revoke_the_nook(&session).await?;
+    let nook = start(&pubky, &data_dir).await?;
+    assert_eq!(nook.restored, 0);
+    assert!(nook.enroller.retrying().is_empty());
+    assert!(!grant.exists());
     nook.stop().await;
     std::fs::remove_dir_all(&data_dir)?;
     Ok(())

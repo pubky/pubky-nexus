@@ -8,6 +8,7 @@ use tokio::time::Instant;
 
 use async_trait::async_trait;
 use pubky::errors::RequestError;
+use pubky::CredentialRefreshError;
 use pubky::{PubkySession, StorageLock};
 
 /// Reads files of one user's storage. Paths are absolute in that storage (`/priv/app.pubky/v1/index/...`).
@@ -75,12 +76,18 @@ pub enum WriteError {
     /// The homeserver has no WebDAV locks (405).
     #[error("the homeserver has no write locks")]
     LocksUnsupported,
+    /// The homeserver refused the user's grant (401 or 403): it was revoked, expired, or never allowed this.
+    #[error("the homeserver refused the grant ({0})")]
+    Denied(u16),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
 
 impl WriteError {
     fn of(path: &str, error: pubky::Error) -> Self {
+        if let Some(status) = denied(&error) {
+            return Self::Denied(status);
+        }
         let status = match &error {
             pubky::Error::Request(RequestError::Server { status, .. }) => Some(status.as_u16()),
             _ => None,
@@ -93,6 +100,19 @@ impl WriteError {
             _ => Self::Other(error.into()),
         }
     }
+}
+
+/// The status, 401 or 403, when the homeserver refused the user's grant: on the request itself, or on the refresh of
+/// its bearer the SDK made first.
+pub fn denied(error: &pubky::Error) -> Option<u16> {
+    let status = match error {
+        pubky::Error::Request(RequestError::Server { status, .. }) => Some(status.as_u16()),
+        pubky::Error::CredentialRefresh(CredentialRefreshError::Request {
+            status: Some(status),
+        }) => Some(status.as_u16()),
+        _ => None,
+    };
+    status.filter(|status| matches!(status, 401 | 403))
 }
 
 /// Entries asked for per listing page.
@@ -277,9 +297,23 @@ pub struct MemoryFiles {
     /// Per locked path, the lock's token and when it expires, as a homeserver keeps them.
     locks: Mutex<BTreeMap<String, (String, Instant)>>,
     tokens: Mutex<u64>,
+    /// Every write is refused as a revoked grant is.
+    denied: std::sync::atomic::AtomicBool,
 }
 
 impl MemoryFiles {
+    /// Refuses every write and lock call from now on with 403, as a homeserver does once the grant is revoked.
+    pub fn deny(&self) {
+        self.denied.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn refused(&self) -> Result<(), WriteError> {
+        if self.denied.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(WriteError::Denied(403));
+        }
+        Ok(())
+    }
+
     pub fn put(&self, path: &str, bytes: Vec<u8>) {
         self.files.lock().unwrap().insert(path.to_owned(), bytes);
     }
@@ -325,6 +359,7 @@ impl IndexWrites for MemoryFiles {
     }
 
     async fn delete(&self, path: &str) -> Result<(), WriteError> {
+        self.refused()?;
         let locks = self.locks();
         if locks.contains_key(path) {
             return Err(WriteError::Locked(path.to_owned()));
@@ -334,6 +369,7 @@ impl IndexWrites for MemoryFiles {
     }
 
     async fn write(&self, path: &str, bytes: Vec<u8>) -> Result<(), WriteError> {
+        self.refused()?;
         let locks = self.locks();
         if locks.contains_key(path) {
             return Err(WriteError::Locked(path.to_owned()));
@@ -343,6 +379,7 @@ impl IndexWrites for MemoryFiles {
     }
 
     async fn lock(&self, path: &str, timeout: Duration) -> Result<FileLock, WriteError> {
+        self.refused()?;
         let mut locks = self.locks();
         if locks.contains_key(path) {
             return Err(WriteError::Locked(path.to_owned()));
@@ -362,6 +399,7 @@ impl IndexWrites for MemoryFiles {
     }
 
     async fn refresh_lock(&self, lock: &mut FileLock, timeout: Duration) -> Result<(), WriteError> {
+        self.refused()?;
         let mut locks = self.locks();
         check(&locks, lock)?;
         locks.insert(
@@ -373,6 +411,7 @@ impl IndexWrites for MemoryFiles {
     }
 
     async fn write_locked(&self, lock: &FileLock, bytes: Vec<u8>) -> Result<(), WriteError> {
+        self.refused()?;
         let locks = self.locks();
         check(&locks, lock)?;
         self.put(&lock.path, bytes);
@@ -380,6 +419,7 @@ impl IndexWrites for MemoryFiles {
     }
 
     async fn delete_locked(&self, lock: &FileLock) -> Result<(), WriteError> {
+        self.refused()?;
         let locks = self.locks();
         check(&locks, lock)?;
         self.remove(&lock.path);
@@ -387,6 +427,7 @@ impl IndexWrites for MemoryFiles {
     }
 
     async fn unlock(&self, lock: &FileLock) -> Result<(), WriteError> {
+        self.refused()?;
         let mut locks = self.locks();
         check(&locks, lock)?;
         locks.remove(&lock.path);

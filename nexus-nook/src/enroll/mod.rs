@@ -19,7 +19,8 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::index::layout::INDEX_ROOT;
-use crate::store::SessionFiles;
+use crate::store::{denied, SessionFiles, WriteError};
+use crate::writer::WriterError;
 use crate::Indexing;
 use credentials::Credentials;
 
@@ -164,10 +165,14 @@ impl Enroller {
         let user = session.info().public_key().z32();
         self.credentials.save(&user, &secret)?;
         info!(user, "Enrolled");
+        // Enrolling again, as after revoking the Nook's earlier grant, indexes the user afresh with the new one.
+        if self.enrolled().remove(&user) {
+            self.indexing.remove_user(&user).await;
+        }
+        self.retry().remove(&user);
         match self.index(user.clone(), session).await {
-            Ok(()) => {
-                self.retry().remove(&user);
-            }
+            Ok(()) => {}
+            Err(error) if is_denied(&error) => self.forget(&user, &error),
             Err(error) => {
                 warn!(user, %error, "Indexing an enrolled user failed; trying again later");
                 self.retry().insert(user, secret);
@@ -190,12 +195,25 @@ impl Enroller {
 
     /// Tries the users whose indexing failed again every [`RETRY_EVERY`] (or [`Self::with_retry_every`]), until
     /// `shutdown` turns true.
+    ///
+    /// It also handles the users the scheduler dropped because their homeserver refused the grant: they are no longer
+    /// indexed, and their stored credential is tried once more. Refused again, it is deleted; one that works (a newer
+    /// enrollment, or a refusal that passed) indexes them again.
     pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
+        let mut next_retry = tokio::time::Instant::now() + self.retry_every;
         loop {
             tokio::select! {
-                () = tokio::time::sleep(self.retry_every) => {}
+                () = tokio::time::sleep_until(next_retry) => {}
+                () = self.indexing.scheduler.revoked_notified() => {}
                 _ = shutdown.wait_for(|stop| *stop) => return,
             }
+            for user in self.indexing.scheduler.take_revoked() {
+                self.refused(&user).await;
+            }
+            if tokio::time::Instant::now() < next_retry {
+                continue;
+            }
+            next_retry = tokio::time::Instant::now() + self.retry_every;
             let waiting: Vec<(String, String)> = self
                 .retry()
                 .iter()
@@ -232,25 +250,55 @@ impl Enroller {
     /// Opens a session from `user`'s stored `secret` and indexes them. A failure keeps them for the next retry, and
     /// whether they are indexed is returned.
     async fn reopen(&self, user: &str, secret: &str) -> bool {
-        let indexed = match PubkySession::import_grant_secret(
-            secret,
-            Some(self.pubky.client().clone()),
-        )
-        .await
-        {
-            Ok(session) => self.index(user.to_owned(), session).await,
-            Err(error) => Err(anyhow::Error::from(error).context("opening a session")),
-        };
+        let indexed = self.open(user, secret).await;
         match indexed {
             Ok(()) => {
                 self.retry().remove(user);
                 true
+            }
+            Err(error) if is_denied(&error) => {
+                self.forget(user, &error);
+                false
             }
             Err(error) => {
                 warn!(user, %error, "Indexing a stored user failed; trying again later");
                 self.retry().insert(user.to_owned(), secret.to_owned());
                 false
             }
+        }
+    }
+
+    /// Opens a session from `secret` and indexes `user` with it.
+    async fn open(&self, user: &str, secret: &str) -> anyhow::Result<()> {
+        match PubkySession::import_grant_secret(secret, Some(self.pubky.client().clone())).await {
+            Ok(session) => self.index(user.to_owned(), session).await,
+            Err(error) => Err(anyhow::Error::from(error).context("opening a session")),
+        }
+    }
+
+    /// `user` was dropped because their homeserver refused the grant: they are no longer indexed, and their stored
+    /// credential is tried once more.
+    async fn refused(&self, user: &str) {
+        self.enrolled().remove(user);
+        self.indexing.remove_user(user).await;
+        match self.credentials.load(user) {
+            Ok(Some(secret)) => {
+                self.reopen(user, &secret).await;
+            }
+            Ok(None) => {
+                self.retry().remove(user);
+            }
+            Err(error) => warn!(user, %error, "The stored credential cannot be read"),
+        }
+    }
+
+    /// Forgets `user`, whose homeserver refused their grant: the credential is deleted and nothing is retried. Their
+    /// index folder stays theirs.
+    fn forget(&self, user: &str, error: &anyhow::Error) {
+        info!(user, %error, "The grant was refused; the user is no longer indexed and the credential is deleted");
+        self.retry().remove(user);
+        if let Err(error) = self.credentials.delete(user) {
+            warn!(user, %error, "Deleting the credential failed");
         }
     }
 
@@ -284,6 +332,23 @@ impl Enroller {
             }
         }
     }
+}
+
+/// Whether `error` is the homeserver refusing the user's grant (401 or 403).
+fn is_denied(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<pubky::Error>()
+            .is_some_and(|error| denied(error).is_some())
+            || matches!(
+                cause.downcast_ref::<WriterError>(),
+                Some(WriterError::Write(WriteError::Denied(_)))
+            )
+            || matches!(
+                cause.downcast_ref::<WriteError>(),
+                Some(WriteError::Denied(_))
+            )
+    })
 }
 
 #[cfg(test)]

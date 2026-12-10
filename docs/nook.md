@@ -27,23 +27,26 @@ this page gets fixed.
  ├─ offers the Nook, shows its link       ├─ index store: each user's files, in memory
  ├─ loads hot, packs and deltas           ├─ circles: 2 hops of follows, plus a reverse map
  ├─ writes d/<device>                     ├─ reader: one task per homeserver, 50 people a request
- ├─ opens its inbox, sends pings          ├─ writer: d/<nook id>, folds hot and packs under the lock
- └─ acknowledges pings                    └─ inbox: reads pings, never acknowledges
+ ├─ pings the people it replies to        ├─ writer: d/nook-<name>, folds hot and packs under the lock
+ └─ receives pings when no Nook runs      └─ inbox: fetches and acknowledges pings while it holds the lock
                │                                       │
                └────► the user's homeserver ◄──────────┘
-                      /priv/app.pubky/v1/index/6/gbb13a/   and an .inbox file
+                      /priv/app.pubky/v1/index/  6/gbb13a/, indexer.lock, .inbox
 ```
 
 1. **Enroll.** After sign-in, the app asks the Nook for an enrollment link (`POST /enroll`). The user approves it in
    Pubky Ring (on a testnet, `nexus-nook approve` does). The Nook gets `rw` on the user's index folder, which holds the
-   indexer lock too; read access to their inbox is added with the inbox stage.
+   indexer lock and the inbox too. If the user revokes that grant, their homeserver refuses it (401 or 403) and the
+   Nook stops indexing them and deletes the credential; their files stay theirs.
 2. **Read.** The Nook loads the user's index, works out their circle from its follow records, and reads those people's
    events. A person in two users' circles is read once.
 3. **Write.** The Nook writes its own delta and folds `hot` and the packs, in the version 6 format.
-4. **Load.** A device loads the files and fetches what it shows. While the Nook's delta is fresh, the app reads instead
-   of crawling; when it goes stale, the app crawls as it does today.
-5. **Strangers.** Someone outside the circle who replies to the user pings the user's inbox. The Nook reads the ping,
-   reads the sender, and keeps only what points at the user.
+4. **Load.** A device loads the files and fetches what it shows. A device that can't take the indexer lock
+   (`indexer.lock`, held by the Nook) only reads the files; one that gets it crawls as it does today.
+5. **Strangers.** Someone outside the circle who replies to the user pings the user's inbox,
+   `/priv/app.pubky/v1/index/.inbox`. Whoever holds the indexer lock is the one receiver: the Nook fetches the ping,
+   reads the sender's recent writes, keeps only what points at the user, then acknowledges it. A ping is only a hint
+   (a sender's newer ping replaces the older one), and pings not acknowledged before a restart are fetched again.
 
 ## The index format
 
@@ -66,12 +69,12 @@ The Nook writes Chris's version 6 format, unchanged, specified in pubky-app's `d
 
 ## Where state lives
 
-| State                               | Where                                          | If lost                          |
-| ----------------------------------- | ---------------------------------------------- | -------------------------------- |
-| Pointers, members, hops             | the user's index files on their homeserver     | nothing: it is the source        |
-| Where to resume reading each person | run heads and homeserver marks in those files  | nothing: reloaded with them      |
-| Circles and the reverse map         | memory, rebuilt from the files                 | rebuilt at start                 |
-| Grant credentials, inbox cursors    | a file per user, encrypted with the Nook's key | users enroll again; pings reread |
+| State                               | Where                                          | If lost                     |
+| ----------------------------------- | ---------------------------------------------- | --------------------------- |
+| Pointers, members, hops             | the user's index files on their homeserver     | nothing: it is the source   |
+| Where to resume reading each person | run heads and homeserver marks in those files  | nothing: reloaded with them |
+| Circles and the reverse map         | memory, rebuilt from the files                 | rebuilt at start            |
+| Grant credentials                   | a file per user, encrypted with the Nook's key | users enroll again          |
 
 ## What it takes from Nexus
 
