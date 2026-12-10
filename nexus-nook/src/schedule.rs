@@ -9,12 +9,15 @@
 //! the user's indexer, and a device that sees it reads the folder instead of crawling. The Nook lets it go while
 //! reading the user's homeserver fails, so a device takes over. The lock is not needed to write: the Nook's delta is
 //! its own and the fold takes `hot`'s lock.
+//!
+//! A user whose homeserver refuses the Nook's grant (401 or 403, as after a revocation) is dropped at once and reported
+//! ([`Scheduler::take_revoked`]), for the enrollment to forget them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
@@ -94,9 +97,14 @@ pub enum LockState {
     NotHeld,
     /// Their homeserver has no WebDAV locks: nobody can hold one.
     Unsupported,
+    /// Their homeserver refused the Nook's grant.
+    Denied,
 }
 
 struct Slot {
+    /// Which slot of the user this is: a user added again gets a new one, and results of the old one's tasks are
+    /// dropped.
+    id: u64,
     files: Arc<dyn IndexWrites>,
     state: SavedState,
     /// The most urgent change waiting, and when the first of them came.
@@ -118,6 +126,7 @@ struct Slot {
 enum Done {
     Flushed {
         seed: String,
+        slot: u64,
         /// The change the flush was for, kept again if it fails.
         taken: Option<(Urgency, Instant)>,
         state: SavedState,
@@ -125,6 +134,7 @@ enum Done {
     },
     Locked {
         seed: String,
+        slot: u64,
         lock: Option<FileLock>,
         state: LockState,
     },
@@ -136,6 +146,56 @@ pub struct Scheduler<S> {
     source: Arc<S>,
     options: ScheduleOptions,
     users: Mutex<BTreeMap<String, Slot>>,
+    /// Users dropped because their homeserver refused the grant, not yet taken.
+    revoked: Mutex<Vec<String>>,
+    revoked_notify: Notify,
+    next_slot: std::sync::atomic::AtomicU64,
+    /// Flushes running per user, of any slot: a user added again waits for their old slot's to end.
+    in_flight: Arc<Mutex<HashMap<String, usize>>>,
+    flush_done: Arc<Notify>,
+}
+
+/// One running flush of a user, counted while it lives: dropping it, however the flush ends, uncounts it.
+struct InFlight {
+    seed: String,
+    in_flight: Arc<Mutex<HashMap<String, usize>>>,
+    done: Arc<Notify>,
+}
+
+impl InFlight {
+    fn start(
+        seed: &str,
+        in_flight: &Arc<Mutex<HashMap<String, usize>>>,
+        done: &Arc<Notify>,
+    ) -> Self {
+        *in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(seed.to_owned())
+            .or_default() += 1;
+        Self {
+            seed: seed.to_owned(),
+            in_flight: in_flight.clone(),
+            done: done.clone(),
+        }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = in_flight.get_mut(&self.seed) {
+            *count -= 1;
+            if *count == 0 {
+                in_flight.remove(&self.seed);
+            }
+        }
+        drop(in_flight);
+        self.done.notify_waiters();
+    }
 }
 
 impl<S: Changes + 'static> Scheduler<S> {
@@ -145,6 +205,11 @@ impl<S: Changes + 'static> Scheduler<S> {
             source,
             options,
             users: Mutex::new(BTreeMap::new()),
+            revoked: Mutex::new(Vec::new()),
+            revoked_notify: Notify::new(),
+            next_slot: std::sync::atomic::AtomicU64::new(0),
+            in_flight: Arc::default(),
+            flush_done: Arc::default(),
         }
     }
 
@@ -161,12 +226,28 @@ impl<S: Changes + 'static> Scheduler<S> {
         seed: &str,
         files: Arc<dyn IndexWrites>,
     ) -> Result<(), WriterError> {
+        // Added again, as after enrolling again: the old slot starts nothing more, and its running flushes end before
+        // the folder is read, so they can't write over what the new one writes.
+        self.users().remove(seed);
+        loop {
+            let ended = self.flush_done.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            if self.flushes_of(seed) == 0 {
+                break;
+            }
+            ended.await;
+        }
         let state = self.writer.recover(files.as_ref(), seed).await?;
         let now = Instant::now();
         let dirty = (!state.hot_known).then_some((Urgency::Soon, now));
+        let id = self
+            .next_slot
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.users().insert(
             seed.to_owned(),
             Slot {
+                id,
                 files,
                 state,
                 dirty,
@@ -180,6 +261,47 @@ impl<S: Changes + 'static> Scheduler<S> {
             },
         );
         Ok(())
+    }
+
+    fn flushes_of(&self, seed: &str) -> usize {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(seed)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Stops writing `seed`'s folder. A lock held is left to lapse, and a flush that runs finishes unrecorded.
+    pub fn remove_user(&self, seed: &str) {
+        self.users().remove(seed);
+    }
+
+    /// The users dropped because their homeserver refused the grant since the last call.
+    pub fn take_revoked(&self) -> Vec<String> {
+        std::mem::take(
+            &mut *self
+                .revoked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    /// Waits until a user is dropped because their homeserver refused the grant.
+    pub async fn revoked_notified(&self) {
+        self.revoked_notify.notified().await;
+    }
+
+    /// Drops `seed`, whose homeserver refused the grant, and reports them.
+    fn revoke(&self, users: &mut BTreeMap<String, Slot>, seed: &str) {
+        if users.remove(seed).is_some() {
+            warn!(seed, "The homeserver refused the grant; no longer writing");
+            self.revoked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(seed.to_owned());
+            self.revoked_notify.notify_one();
+        }
     }
 
     /// The state of `seed`'s indexer lock.
@@ -256,14 +378,17 @@ impl<S: Changes + 'static> Scheduler<S> {
                 slot.flushing = true;
                 let taken = slot.dirty.take();
                 slot.checked = now;
-                let (writer, source, files, seed, mut state) = (
+                let (writer, source, files, seed, mut state, id) = (
                     self.writer.clone(),
                     self.source.clone(),
                     slot.files.clone(),
                     seed.clone(),
                     slot.state.clone(),
+                    slot.id,
                 );
+                let counted = InFlight::start(&seed, &self.in_flight, &self.flush_done);
                 running.spawn(async move {
+                    let _counted = counted;
                     let result = writer
                         .flush(
                             files.as_ref(),
@@ -276,6 +401,7 @@ impl<S: Changes + 'static> Scheduler<S> {
                         .await;
                     Done::Flushed {
                         seed,
+                        slot: id,
                         taken,
                         state,
                         result,
@@ -286,15 +412,21 @@ impl<S: Changes + 'static> Scheduler<S> {
                 slot.locking = true;
                 slot.lock_at = now + self.options.lock_refresh;
                 let fails = self.source.reading_fails(seed);
-                let (files, seed, held, timeout) = (
+                let (files, seed, held, timeout, id) = (
                     slot.files.clone(),
                     seed.clone(),
                     slot.lock.take(),
                     self.options.lock_timeout,
+                    slot.id,
                 );
                 running.spawn(async move {
                     let (lock, state) = keep_lock(files.as_ref(), held, fails, timeout).await;
-                    Done::Locked { seed, lock, state }
+                    Done::Locked {
+                        seed,
+                        slot: id,
+                        lock,
+                        state,
+                    }
                 });
             }
         }
@@ -312,13 +444,19 @@ impl<S: Changes + 'static> Scheduler<S> {
         match done {
             Done::Flushed {
                 seed,
+                slot: id,
                 taken,
                 state,
                 result,
             } => {
-                let Some(slot) = users.get_mut(&seed) else {
+                // A slot replaced since the flush started (the user was added again) ignores its result.
+                let Some(slot) = users.get_mut(&seed).filter(|slot| slot.id == id) else {
                     return;
                 };
+                if matches!(result, Err(WriterError::Write(WriteError::Denied(_)))) {
+                    self.revoke(&mut users, &seed);
+                    return;
+                }
                 slot.flushing = false;
                 slot.state = state;
                 match result {
@@ -345,10 +483,19 @@ impl<S: Changes + 'static> Scheduler<S> {
                     slot.dirty = Some((Urgency::Later, Instant::now()));
                 }
             }
-            Done::Locked { seed, lock, state } => {
-                let Some(slot) = users.get_mut(&seed) else {
+            Done::Locked {
+                seed,
+                slot: id,
+                lock,
+                state,
+            } => {
+                let Some(slot) = users.get_mut(&seed).filter(|slot| slot.id == id) else {
                     return;
                 };
+                if state == LockState::Denied {
+                    self.revoke(&mut users, &seed);
+                    return;
+                }
                 slot.locking = false;
                 if state != slot.lock_state {
                     info!(seed, ?state, "Indexer lock");
@@ -412,12 +559,14 @@ async fn keep_lock(
     if let Some(mut lock) = held {
         match files.refresh_lock(&mut lock, timeout).await {
             Ok(()) => return (Some(lock), LockState::Held),
+            Err(WriteError::Denied(_)) => return (None, LockState::Denied),
             Err(error) => debug!(%error, "The indexer lock was lost; asking again"),
         }
     }
     match files.lock(INDEXER_LOCK, timeout).await {
         Ok(lock) => (Some(lock), LockState::Held),
         Err(WriteError::LocksUnsupported) => (None, LockState::Unsupported),
+        Err(WriteError::Denied(_)) => (None, LockState::Denied),
         Err(error) => {
             debug!(%error, "The indexer lock is held elsewhere or failed; asking again");
             (None, LockState::NotHeld)

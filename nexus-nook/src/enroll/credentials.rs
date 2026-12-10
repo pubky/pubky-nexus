@@ -19,6 +19,8 @@ const GRANTS_DIR: &str = "grants";
 pub struct Credentials {
     dir: PathBuf,
     key: [u8; 32],
+    /// Held by a save and by [`Credentials::delete_if_same`], so a check and the delete after it see no save between.
+    writing: std::sync::Mutex<()>,
 }
 
 impl Credentials {
@@ -51,13 +53,47 @@ impl Credentials {
                 return Err(error).with_context(|| format!("reading {}", key_path.display()))
             }
         };
-        Ok(Self { dir, key })
+        Ok(Self {
+            dir,
+            key,
+            writing: std::sync::Mutex::new(()),
+        })
     }
 
     /// Stores `user`'s credential, replacing the one kept before.
     pub fn save(&self, user: &str, secret: &str) -> anyhow::Result<()> {
         check_user(user)?;
+        let _writing = self.writing();
         write_private(&self.dir.join(user), &encrypt(secret.as_bytes(), &self.key))
+    }
+
+    /// Deletes `user`'s credential only if it is still `secret`: one saved since, by a newer enrollment, stays.
+    /// Returns whether it was deleted.
+    pub fn delete_if_same(&self, user: &str, secret: &str) -> anyhow::Result<bool> {
+        let _writing = self.writing();
+        if self.load(user)?.as_deref() != Some(secret) {
+            return Ok(false);
+        }
+        self.delete(user)?;
+        Ok(true)
+    }
+
+    fn writing(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.writing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// `user`'s stored credential, `None` when there is none.
+    pub fn load(&self, user: &str) -> anyhow::Result<Option<String>> {
+        check_user(user)?;
+        let bytes = match fs::read(self.dir.join(user)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let plain = decrypt(&bytes, &self.key)?;
+        Ok(Some(String::from_utf8(plain)?))
     }
 
     /// Forgets `user`'s credential; one that is not there is no error.
@@ -221,6 +257,20 @@ mod tests {
         let store = Credentials::open(&dir).unwrap();
         assert!(!stale.exists());
         assert_eq!(store.load_all().unwrap().len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_refused_credential_is_deleted_only_if_no_newer_one_was_saved() {
+        let dir = data_dir("delete-if-same");
+        let store = Credentials::open(&dir).unwrap();
+        store.save(ANN, "old").unwrap();
+        store.save(ANN, "new").unwrap();
+        assert!(!store.delete_if_same(ANN, "old").unwrap());
+        assert_eq!(store.load(ANN).unwrap().as_deref(), Some("new"));
+        assert!(store.delete_if_same(ANN, "new").unwrap());
+        assert_eq!(store.load(ANN).unwrap(), None);
+        assert!(!store.delete_if_same(ANN, "new").unwrap());
         fs::remove_dir_all(&dir).unwrap();
     }
 

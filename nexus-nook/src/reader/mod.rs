@@ -613,6 +613,26 @@ impl NookReader {
         state.grow(touched);
     }
 
+    /// Stops indexing `seed`: their index and circle are dropped, and anyone in no other user's circle is no longer
+    /// read. Returns whether they were indexed.
+    pub async fn remove_user(&self, seed: &str) -> bool {
+        if let Ok(key) = seed.parse::<PublicKey>() {
+            self.quiet.unexempt(&key).await;
+        }
+        let mut state = self.state();
+        if state.store.remove(seed).is_none() {
+            return false;
+        }
+        state.changes.remove(seed);
+        state.to_check.retain_mut(|check| {
+            check.users.retain(|user| user != seed);
+            !check.users.is_empty()
+        });
+        let State { store, people, .. } = &mut *state;
+        people.retain(|person, _| store.users_of(person).next().is_some());
+        true
+    }
+
     /// The users whose index gained entries since the last call, with how soon their folder should have them.
     pub fn take_changes(&self) -> HashMap<String, Urgency> {
         std::mem::take(&mut self.state().changes)
@@ -2403,6 +2423,51 @@ mod tests {
         }
         let alice_pk: PublicKey = alice.parse().unwrap();
         assert!(!reader.quiet.consume_skip(&alice_pk).await);
+    }
+
+    /// Removing a user drops their index and the people only their circle held; someone another user's circle holds
+    /// stays read, and the removed user is no longer exempt from quiet backoff.
+    #[tokio::test]
+    async fn removing_a_user_drops_the_people_only_they_held() {
+        let reader = reader(Scripted::new(TIMEOUT));
+        let (alice, bob, carol, dave, hs) = (key(), key(), key(), key(), key());
+        for person in [&carol, &dave] {
+            caught_up(&reader, person, &hs, Vec::new());
+            // `caught_up` indexes them as users too; here they are only people read.
+            reader.state().store.remove(person);
+        }
+        // A run's entries are in path order.
+        let mut followed = [carol.as_str(), dave.as_str()];
+        followed.sort();
+        let mut index = UserIndex::empty(&alice);
+        index
+            .add_runs(&[follows(&alice, &hs, 5, &followed)])
+            .unwrap();
+        reader.add_user(index).await;
+        let mut index = UserIndex::empty(&bob);
+        index.add_runs(&[follows(&bob, &hs, 5, &[&carol])]).unwrap();
+        reader.add_user(index).await;
+
+        assert!(reader.remove_user(&alice).await);
+        assert!(!reader.remove_user(&alice).await, "removed once");
+        reader.with_index(&alice, |index| assert!(index.is_none()));
+        {
+            let state = reader.state();
+            assert!(state.people.contains_key(&carol), "bob still follows carol");
+            assert!(
+                !state.people.contains_key(&dave),
+                "only alice followed dave"
+            );
+            assert!(state.store.users_of(&dave).next().is_none());
+        }
+        let alice_pk: PublicKey = alice.parse().unwrap();
+        for _ in 0..20 {
+            reader.quiet.record_empty(&alice_pk).await;
+        }
+        assert!(
+            reader.quiet.consume_skip(&alice_pk).await,
+            "backed off like anyone"
+        );
     }
 
     /// Reading a user fails until they are caught up on a homeserver the reader does not back off from: a catch-up

@@ -1,5 +1,6 @@
 //! N7: the scheduler writes a user's folder soon after a change near them, later after one further out, never for an
-//! idle user, and holds their indexer lock. In memory, on tokio's paused clock.
+//! idle user, and holds their indexer lock. N8b: it drops a user whose homeserver refuses the grant. In memory, on
+//! tokio's paused clock.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11,7 +12,9 @@ use nexus_nook::index::layout::{delta_path, folder_of, full_path, hot_path, SOCI
 use nexus_nook::index::merge::compact_runs;
 use nexus_nook::index::{decode, Cursor, Entry, HomeserverRow, IndexFile, Part, Run};
 use nexus_nook::schedule::{Changes, LockState, ScheduleOptions, Scheduler, Urgency, INDEXER_LOCK};
-use nexus_nook::store::{IndexFiles, IndexWrites, MemoryFiles, ScopeKey, FOLLOWS_PREFIX};
+use nexus_nook::store::{
+    FileLock, IndexFiles, IndexWrites, MemoryFiles, ScopeKey, WriteError, FOLLOWS_PREFIX,
+};
 use nexus_nook::writer::{IndexSource, Snapshot, TakenIn, Writer, WriterOptions};
 use tokio::sync::watch;
 use tokio::time::sleep;
@@ -330,4 +333,157 @@ async fn a_failed_write_waits_its_delay_before_trying_again() {
     world.source.unknown.store(false, Ordering::SeqCst);
     sleep(Duration::from_secs(6)).await;
     assert_eq!(world.writes(), 1, "written once the source holds the index");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_user_whose_grant_is_refused_is_dropped_and_reported() {
+    let world = world(Arc::new(MemoryFiles::default())).await;
+    sleep(Duration::from_secs(7)).await;
+    assert_eq!(world.scheduler.lock_state(SEED), Some(LockState::Held));
+    assert!(world.scheduler.take_revoked().is_empty());
+
+    // The grant is revoked: the next lock refresh is refused, and the user is dropped within one refresh.
+    world.files.deny();
+    let reported =
+        tokio::time::timeout(Duration::from_secs(20), world.scheduler.revoked_notified()).await;
+    assert!(reported.is_ok(), "reported within one lock refresh");
+    assert_eq!(world.scheduler.take_revoked(), vec![SEED.to_owned()]);
+    assert_eq!(world.scheduler.lock_state(SEED), None);
+    assert_eq!(world.scheduler.writes(SEED), None);
+
+    // A change noted for them afterwards writes nothing.
+    world
+        .source
+        .add(&[posts("ann", 0, 20, &[15])], Some(Urgency::Soon));
+    sleep(Duration::from_secs(10)).await;
+    assert!(world.scheduler.take_revoked().is_empty());
+    let _ = world.stop.send(true);
+    world.running.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_write_drops_the_user_too() {
+    let world = world(Arc::new(MemoryFiles::default())).await;
+    sleep(Duration::from_secs(7)).await;
+    world.files.deny();
+    world
+        .source
+        .add(&[posts("ann", 0, 20, &[15])], Some(Urgency::Soon));
+    // The write comes 5 s after the change (the default soon delay), before the lock's next refresh at 15 s.
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(world.scheduler.take_revoked(), vec![SEED.to_owned()]);
+    let _ = world.stop.send(true);
+    world.running.await.unwrap();
+}
+
+/// Files whose lock calls and writes take `delay`, as a slow homeserver's; the indexer lock takes three times as long.
+struct Slow {
+    inner: Arc<MemoryFiles>,
+    delay: Duration,
+}
+
+#[async_trait]
+impl IndexFiles for Slow {
+    async fn read(&self, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        self.inner.read(path).await
+    }
+
+    async fn list(&self, dir: &str) -> anyhow::Result<Vec<String>> {
+        self.inner.list(dir).await
+    }
+}
+
+#[async_trait]
+impl IndexWrites for Slow {
+    async fn list_all(&self, dir: &str) -> anyhow::Result<Vec<String>> {
+        self.inner.list_all(dir).await
+    }
+
+    async fn write(&self, path: &str, bytes: Vec<u8>) -> Result<(), WriteError> {
+        sleep(self.delay).await;
+        self.inner.write(path, bytes).await
+    }
+
+    async fn delete(&self, path: &str) -> Result<(), WriteError> {
+        self.inner.delete(path).await
+    }
+
+    async fn lock(&self, path: &str, timeout: Duration) -> Result<FileLock, WriteError> {
+        let delay = if path == INDEXER_LOCK {
+            self.delay * 3
+        } else {
+            self.delay
+        };
+        sleep(delay).await;
+        self.inner.lock(path, timeout).await
+    }
+
+    async fn refresh_lock(&self, lock: &mut FileLock, timeout: Duration) -> Result<(), WriteError> {
+        self.inner.refresh_lock(lock, timeout).await
+    }
+
+    async fn write_locked(&self, lock: &FileLock, bytes: Vec<u8>) -> Result<(), WriteError> {
+        sleep(self.delay).await;
+        self.inner.write_locked(lock, bytes).await
+    }
+
+    async fn delete_locked(&self, lock: &FileLock) -> Result<(), WriteError> {
+        self.inner.delete_locked(lock).await
+    }
+
+    async fn unlock(&self, lock: &FileLock) -> Result<(), WriteError> {
+        self.inner.unlock(lock).await
+    }
+}
+
+/// A user enrolled again while their old slot's calls still run: the new slot waits for the old flush to end before
+/// reading the folder, and the old calls' refusals don't drop the new slot.
+#[tokio::test(start_paused = true)]
+async fn a_user_added_again_is_not_touched_by_the_old_slots_calls() {
+    let old = Arc::new(MemoryFiles::default());
+    let source = Source::new();
+    let writer = Arc::new(Writer::new("nook", WriterOptions::default()));
+    let scheduler = Arc::new(Scheduler::new(
+        writer,
+        source.clone(),
+        ScheduleOptions::default(),
+    ));
+    scheduler
+        .add_user(
+            SEED,
+            Arc::new(Slow {
+                inner: old.clone(),
+                delay: Duration::from_secs(10),
+            }),
+        )
+        .await
+        .unwrap();
+    let (stop, shutdown) = watch::channel(false);
+    let running = tokio::spawn({
+        let scheduler = scheduler.clone();
+        async move { scheduler.run(shutdown).await }
+    });
+
+    // The old grant is revoked. Its first fold (from 5 s, 10 s to lock `hot`) is refused at 15 s, and its indexer lock
+    // call at 30 s, after the new slot is in.
+    sleep(Duration::from_secs(1)).await;
+    old.deny();
+    sleep(Duration::from_secs(6)).await;
+    let added = tokio::time::Instant::now();
+    let new = Arc::new(MemoryFiles::default());
+    scheduler.add_user(SEED, new.clone()).await.unwrap();
+    assert!(
+        added.elapsed() >= Duration::from_secs(7),
+        "waited for the old flush, refused 15 s in"
+    );
+
+    sleep(Duration::from_secs(25)).await;
+    assert!(
+        scheduler.take_revoked().is_empty(),
+        "the old slot's refusals are dropped"
+    );
+    assert_eq!(scheduler.lock_state(SEED), Some(LockState::Held));
+    assert!(new.read(&hot_path(&folder())).await.unwrap().is_some());
+    let _ = stop.send(true);
+    running.await.unwrap();
 }
