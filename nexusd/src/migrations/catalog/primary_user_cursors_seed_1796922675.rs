@@ -9,7 +9,8 @@ use serde_json::Value;
 use tracing::info;
 
 /// Hand the retired `/events/` batch feed's cursor to every user, so the per-user reads pick
-/// up where the batch feed stopped instead of reading the primary homeserver's users from 0.
+/// up where the batch feed stopped instead of reading the primary homeserver's users from 0,
+/// then delete the batch cursor, so nothing of the batch feed is left in Redis.
 ///
 /// # What this does
 /// 1. Picks the homeserver with the most non-stale `HOSTED_BY` edges (an edge without `stale`
@@ -21,6 +22,7 @@ use tracing::info;
 ///    `ZADD Sorted:Users:Homeservers:<user_id> GT <cursor> <pk>`: a missing cursor is added,
 ///    a lower one raised, a higher one kept. Users are read in keyset pages, one Redis pipeline
 ///    per page.
+/// 4. Once the last page has been written, deletes `Homeserver:<pk>`. No other key is deleted.
 ///
 /// With no bound user, or no `Homeserver:<pk>` key, it writes nothing and succeeds. A key of
 /// any other shape, or one naming another homeserver, fails the migration.
@@ -30,12 +32,26 @@ use tracing::info;
 /// An entry for a homeserver a user isn't bound to is never read.
 ///
 /// # Idempotency
-/// `GT` never lowers a score and `Homeserver:<pk>` is left in place, so a rerun writes the
-/// same cursors. `is_multi_staged()` is `false`, so the manager marks this Done after one run.
+/// `GT` never lowers a score, and `Homeserver:<pk>` is deleted only after the last page has
+/// been written. A run that fails before the delete keeps the key and is simply run again; it
+/// writes the same cursors. A run after the delete finds no key, writes nothing and succeeds.
+/// `is_multi_staged()` is `false`, so the manager marks this Done after one run.
 ///
 /// # Deploy ordering
-/// Stop the watcher, run `nexusd db migration run`, then start the watcher that reads every
-/// homeserver per user. A watcher left running would move the batch cursor after it was read.
+/// Stop the watcher while this runs: a watcher left running would move the batch cursor after
+/// it was read. The deploy workflow runs `nexusd db migration run` before the watcher that
+/// reads every homeserver per user starts, and this migration ships in the same release as
+/// that watcher.
+///
+/// After this has run, no release that still reads the `/events/` batch feed can be rolled
+/// back to: with `Homeserver:<pk>` gone, the old batch feed would store cursor 0 and read the
+/// homeserver's whole history again.
+///
+/// # Accepted gap
+/// A user who first enters the graph after this migration starts at cursor 0 on that
+/// homeserver, as ingest seeds every discovered user. The batch feed created a `:User` with
+/// each user's first indexed event, so this only affects a user whose every event failed into
+/// the retry queue.
 pub struct PrimaryUserCursorsSeed1796922675;
 
 /// User ids read, and cursors written, per keyset page.
@@ -143,6 +159,16 @@ async fn user_ids_page(after_id: &str) -> Result<Vec<String>, DynError> {
     Ok(user_ids)
 }
 
+/// Deletes `homeserver_id`'s batch cursor key, and no other key.
+async fn delete_batch_cursor(homeserver_id: &str) -> Result<(), DynError> {
+    let mut conn = get_redis_conn().await?;
+    redis::cmd("DEL")
+        .arg(batch_cursor_key(homeserver_id))
+        .query_async::<()>(&mut conn)
+        .await?;
+    Ok(())
+}
+
 /// Raises each user's cursor for `homeserver_id` to `cursor`, adding it where missing and
 /// never lowering it, in one pipeline.
 async fn raise_cursors(
@@ -203,8 +229,12 @@ impl Migration for PrimaryUserCursorsSeed1796922675 {
             raise_cursors(&user_ids, &homeserver_id, cursor).await?;
             written += user_ids.len();
         }
+        delete_batch_cursor(&homeserver_id).await?;
 
-        info!("PrimaryUserCursorsSeed migration: complete — {written} users written");
+        info!(
+            "PrimaryUserCursorsSeed migration: complete — {written} users written, \
+             batch cursor of {homeserver_id} deleted"
+        );
         Ok(())
     }
 
