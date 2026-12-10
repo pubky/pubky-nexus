@@ -3688,7 +3688,7 @@ async fn test_del_whose_homeserver_cannot_say_is_applied_at_its_retry_limit() ->
         let line_stored = lines.iter().any(|line| line == stored_line.as_str());
         assert_eq!(
             line_stored, !is_kept,
-            "after {retry_count} attempts: only an applied DEL is stored"
+            "after {retry_count} attempts: a failed DEL stores no line, an applied one does"
         );
 
         exec_single_row(queries::del::delete_post(&user_id, &post_id)).await?;
