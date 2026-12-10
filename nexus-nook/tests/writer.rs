@@ -388,3 +388,114 @@ async fn past_the_hot_bound_authors_spread_over_packs() {
     assert_eq!(packs.len() as u64, shards);
     same(&loaded(&files).await, &source.scopes());
 }
+
+/// An outsider's post and profile, as the reader saves them for a post of the circle pointing at it (N7c).
+fn leaf(outsider: &str, post_id: &str, cursor: u64) -> Vec<Run> {
+    vec![
+        run(
+            outsider,
+            &format!("post:{post_id}"),
+            0,
+            cursor + 1,
+            vec![record(
+                &format!("/pub/social/v1/posts/{post_id}/{post_id}.json"),
+                cursor,
+            )],
+        ),
+        run(
+            outsider,
+            "profile",
+            0,
+            cursor + 1,
+            vec![record("/pub/social/v1/profile.json", cursor - 1)],
+        ),
+    ]
+}
+
+/// N7c: leaves go into the same files as the circle, in `hot` and in deltas, and load back; their authors are never
+/// written as members.
+#[tokio::test]
+async fn leaves_are_written_beside_the_circle_and_their_authors_are_no_members() {
+    let files = MemoryFiles::default();
+    let mut runs = vec![
+        follows(SEED, 0, 10, &[("bob", 1)]),
+        follows("bob", 0, 10, &[]),
+    ];
+    runs.extend(leaf("olga", "0034A0Z3XKS1G", 5));
+    let source = Source::new(&[(SEED, 0), ("bob", 1)], runs);
+    let nook = writer("nook");
+    let mut state = nook.recover(&files, SEED).await.unwrap();
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 1_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Folded);
+    let hot = read(&files, &hot()).await;
+    assert!(hot.runs.iter().any(|run| run.group == "post:0034A0Z3XKS1G"));
+    assert!(hot.members.iter().all(|member| member.user != "olga"));
+    same(&loaded(&files).await, &source.scopes());
+
+    // A later leaf goes into the delta, its author no member there either.
+    source.add(&leaf("pete", "0034A0Z3XKT00", 7));
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, false, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Delta);
+    let delta = read(&files, &delta_path(&folder(), "nook")).await;
+    assert_eq!(delta.runs.len(), 2);
+    assert!(delta.members.is_empty(), "{:?}", delta.members);
+    same(&loaded(&files).await, &source.scopes());
+}
+
+/// N7c: once `hot` holds part of the index, leaves go to the pack of their author's key, never `hot`.
+#[tokio::test]
+async fn past_the_hot_bound_leaves_go_to_their_authors_packs() {
+    let files = MemoryFiles::default();
+    let people: Vec<String> = (0..40).map(|i| format!("p{i:02}")).collect();
+    let mut members = vec![(SEED, 0)];
+    members.extend(people.iter().map(|user| (user.as_str(), 1)));
+    let followed: Vec<(&str, u64)> = people
+        .iter()
+        .enumerate()
+        .map(|(i, user)| (user.as_str(), i as u64 + 1))
+        .collect();
+    let mut runs = vec![follows(SEED, 0, 100, &followed)];
+    for (i, user) in people.iter().enumerate() {
+        let base = 1000 * (i as u64 + 1);
+        runs.push(follows(user, 0, base, &[]));
+        runs.push(posts(
+            user,
+            base,
+            base + 500,
+            &(base + 1..base + 400).collect::<Vec<_>>(),
+        ));
+    }
+    for i in 0..8 {
+        runs.extend(leaf(&format!("outsider{i}"), "0034A0Z3XKS1G", 5));
+    }
+    let source = Source::new(&members, runs);
+    let nook = Writer::new(
+        "nook",
+        WriterOptions {
+            hot_max_bytes: 16 * 1024,
+            pack_split_bytes: 16 * 1024,
+            ..WriterOptions::default()
+        },
+    );
+    let mut state = nook.recover(&files, SEED).await.unwrap();
+    nook.flush(&files, &source, SEED, &mut state, true, 1_000)
+        .await
+        .unwrap();
+    let hot = read(&files, &hot()).await;
+    let Part::Hot { shards, .. } = hot.part else {
+        panic!("hot");
+    };
+    assert!(shards >= 4, "{shards}");
+    assert!(hot.runs.iter().all(|run| !run.group.starts_with("post:")));
+    assert!(hot
+        .members
+        .iter()
+        .all(|member| !member.user.starts_with("outsider")));
+    same(&loaded(&files).await, &source.scopes());
+}

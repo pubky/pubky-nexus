@@ -18,6 +18,28 @@ pub const INDEX_ROOT: &str = "/priv/app.pubky/v1/index/";
 pub const VERSION_DIR: &str = "6/";
 /// The groups pubky-app's social domain reads, whose folder is `6/gbb13a/`.
 pub const SOCIAL_GROUPS: [&str; 2] = ["graph", "activity"];
+/// pubky-app's leaf scope of a user's profile alone (`profileLeaf`).
+pub const PROFILE_LEAF: &str = "profile";
+
+/// pubky-app's leaf scope of one post, every version of it (`postLeaf`).
+pub fn post_leaf(post_id: &str) -> String {
+    format!("post:{post_id}")
+}
+
+/// Whether `group` is one of pubky-app's leaf scopes: a profile, a post (`post:<id>`) or a file (`file:<id>`) read whole,
+/// of someone who need not be in the circle. They are kept beside the circle's scopes, in the same files.
+pub fn is_leaf_group(group: &str) -> bool {
+    group == PROFILE_LEAF
+        || group
+            .strip_prefix("post:")
+            .or_else(|| group.strip_prefix("file:"))
+            .is_some_and(|id| !id.is_empty())
+}
+
+/// Whether a file of the social folder may hold a run of `group`: its own groups, and leaves.
+pub fn is_saved_group(group: &str) -> bool {
+    SOCIAL_GROUPS.contains(&group) || is_leaf_group(group)
+}
 
 /// The folder of a domain's groups: `6/g` and the first five hex digits of the SHA-256 of the group ids, sorted (as
 /// JavaScript sorts strings) and joined with `,`.

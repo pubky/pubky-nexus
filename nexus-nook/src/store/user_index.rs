@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 use tracing::{debug, warn};
 
 use super::files::IndexFiles;
-use crate::index::layout::{folder_of, full_path, hot_path, pack_path, SOCIAL_GROUPS};
+use crate::index::layout::{
+    folder_of, full_path, hot_path, is_saved_group, pack_path, SOCIAL_GROUPS,
+};
 use crate::index::merge::{compact_runs, merge_runs};
 use crate::index::{
     decode, Entry, HomeserverRow, IndexFile, IndexFileError, InvalidIndexInput, Part, Resolved, Run,
@@ -280,7 +282,7 @@ impl Read {
 }
 
 /// Reads and checks one file as pubky-app's `readFile` does: it must decode, be of `seed`, be the part its path names,
-/// and hold only groups of the social folder (a run of another group was read over other paths).
+/// and hold only groups of the social folder and leaves (a run of another group was read over other paths).
 async fn read(
     files: &dyn IndexFiles,
     path: &str,
@@ -311,11 +313,7 @@ async fn read(
             file.part.kind()
         ));
     }
-    if let Some(run) = file
-        .runs
-        .iter()
-        .find(|run| !SOCIAL_GROUPS.contains(&run.group.as_str()))
-    {
+    if let Some(run) = file.runs.iter().find(|run| !is_saved_group(&run.group)) {
         return Read::Refused(format!("a run of group {}", run.group));
     }
     Read::File(file)

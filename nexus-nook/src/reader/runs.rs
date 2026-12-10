@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 use base64::Engine;
 use nexus_hs_reader::homeserver::HsStreamEvent;
 use nexus_hs_reader::EventType;
-use pubky_social_specs::validate_timestamp_id_format;
+use pubky_social_specs::{validate_timestamp_id_format, ParsedUri, Resource, Visibility};
 
+use crate::index::layout::{post_leaf, PROFILE_LEAF};
 use crate::index::{compare_paths, Cursor, Entry, Run};
 use crate::store::{FOLLOWS_PREFIX, GRAPH_GROUP};
 
@@ -19,7 +20,7 @@ pub const ACTIVITY_GROUP: &str = "activity";
 /// Every path the social folder indexes: what the reader asks homeservers for.
 pub const SOCIAL_PATHS: [&str; 4] = [FOLLOWS_PREFIX, PROFILE_PATH, POSTS_PREFIX, TAGS_PREFIX];
 
-const PROFILE_PATH: &str = "/pub/social/v1/profile.json";
+pub const PROFILE_PATH: &str = "/pub/social/v1/profile.json";
 const POSTS_PREFIX: &str = "/pub/social/v1/posts/";
 const TAGS_PREFIX: &str = "/pub/social/v1/tags/";
 
@@ -40,6 +41,62 @@ fn post_id_of(path: &str) -> Option<&str> {
     let (id, file) = path.strip_prefix(POSTS_PREFIX)?.split_once('/')?;
     (!file.contains('/') && file.ends_with(".json") && validate_timestamp_id_format(id).is_ok())
         .then_some(id)
+}
+
+/// The folder of a post's versions, what its leaf reads: `/pub/social/v1/posts/{id}/` (pubky-app `postPath`).
+pub fn post_folder(post_id: &str) -> String {
+    format!("{POSTS_PREFIX}{post_id}/")
+}
+
+/// The post a `pubky://` URI names, `(author, post id)`, as pubky-app's `targetOf` takes it: a public post, not one of
+/// its versions.
+pub fn post_target(uri: &str) -> Option<(String, String)> {
+    let parsed = ParsedUri::try_from(uri).ok()?;
+    match (parsed.visibility, parsed.resource) {
+        (
+            Visibility::Public,
+            Resource::Post {
+                id, version: None, ..
+            },
+        ) => Some((parsed.user_id.to_string(), id)),
+        _ => None,
+    }
+}
+
+/// When a post was made (µs since the epoch), from its id.
+pub fn post_micros(post_id: &str) -> Option<i64> {
+    validate_timestamp_id_format(post_id).ok()
+}
+
+/// The leaves of an outsider's post and profile, read whole from `events` up to `head`, as pubky-app's `syncLeaf` keeps
+/// them: a run of group `post:<id>` with the post's versions, and one of `profile` with their profile. A leaf with no
+/// entry is left out: it moves a head and says nothing.
+pub fn leaf_runs(
+    author: &str,
+    homeserver: &str,
+    post_id: &str,
+    head: u64,
+    events: &[HsStreamEvent],
+) -> Vec<Run> {
+    let folder = post_folder(post_id);
+    [
+        run_where(
+            author,
+            homeserver,
+            &post_leaf(post_id),
+            0,
+            head,
+            events,
+            |path| path.starts_with(&folder),
+        ),
+        run_where(author, homeserver, PROFILE_LEAF, 0, head, events, |path| {
+            path == PROFILE_PATH
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|run| !run.entries.is_empty())
+    .collect()
 }
 
 /// Whether the path is a tag.
@@ -88,12 +145,27 @@ pub fn run_of<'a>(
     head: u64,
     events: impl IntoIterator<Item = &'a HsStreamEvent>,
 ) -> Option<Run> {
+    run_where(author, homeserver, group, tail, head, events, |path| {
+        group_of(path) == Some(group)
+    })
+}
+
+/// [`run_of`] over the paths `keeps` takes.
+fn run_where<'a>(
+    author: &str,
+    homeserver: &str,
+    group: &str,
+    tail: u64,
+    head: u64,
+    events: impl IntoIterator<Item = &'a HsStreamEvent>,
+    keeps: impl Fn(&str) -> bool,
+) -> Option<Run> {
     if tail >= head {
         return None;
     }
     let mut last: BTreeMap<&str, &HsStreamEvent> = BTreeMap::new();
     for event in events {
-        if event.cursor <= tail || event.cursor > head || group_of(event.path()) != Some(group) {
+        if event.cursor <= tail || event.cursor > head || !keeps(event.path()) {
             continue;
         }
         let path = event.path();
@@ -131,6 +203,77 @@ mod tests {
         } else {
             event
         }
+    }
+
+    #[test]
+    fn a_post_target_is_a_public_post_not_a_version() {
+        let alice = Keypair::random().public_key().z32();
+        let id = "0034A0Z3XKS1G";
+        assert_eq!(
+            post_target(&pubky_social_specs::post_uri_builder(
+                alice.clone(),
+                id.into()
+            )),
+            Some((alice.clone(), id.to_owned()))
+        );
+        for uri in [
+            format!("pubky://{alice}/pub/social/v1/posts/{id}/0034A0Z3XKT00.json"),
+            format!("pubky://{alice}/pub/social/v1/tags/{id}"),
+            format!("pubky://{alice}/pub/social/v1/posts/notanid"),
+            format!("https://{alice}/pub/social/v1/posts/{id}"),
+            format!("pubky://notakey/pub/social/v1/posts/{id}"),
+        ] {
+            assert_eq!(post_target(&uri), None, "{uri}");
+        }
+    }
+
+    #[test]
+    fn a_leaf_holds_the_posts_versions_and_the_profile_alone() {
+        let owner = Keypair::random();
+        let id = "0034A0Z3XKS1G";
+        let other = "0034A0Z3XKT00";
+        let events = [
+            event(&owner, true, PROFILE_PATH, 2),
+            event(
+                &owner,
+                true,
+                &format!("/pub/social/v1/posts/{id}/{id}.json"),
+                3,
+            ),
+            event(
+                &owner,
+                true,
+                &format!("/pub/social/v1/posts/{other}/{other}.json"),
+                4,
+            ),
+            event(
+                &owner,
+                true,
+                &format!("/pub/social/v1/posts/{id}/{other}.json"),
+                5,
+            ),
+        ];
+        let runs = leaf_runs("o", "h", id, 6, &events);
+        assert_eq!(runs.len(), 2);
+        for run in &runs {
+            assert!(validate_run(run).is_empty());
+            assert_eq!((run.tail, run.head), (Cursor(0), Cursor(6)));
+        }
+        assert_eq!(runs[0].group, format!("post:{id}"));
+        let paths: Vec<&str> = runs[0].entries.iter().map(Entry::path).collect();
+        assert_eq!(
+            paths,
+            [
+                format!("/pub/social/v1/posts/{id}/{id}.json"),
+                format!("/pub/social/v1/posts/{id}/{other}.json"),
+            ]
+        );
+        assert_eq!(runs[1].group, "profile");
+        assert_eq!(runs[1].entries.len(), 1);
+
+        // Without a profile, the post's leaf alone; without the post, nothing.
+        assert_eq!(leaf_runs("o", "h", id, 6, &events[1..]).len(), 1);
+        assert!(leaf_runs("o", "h", "0034A0Z3XKV00", 6, &events[2..3]).is_empty());
     }
 
     #[test]

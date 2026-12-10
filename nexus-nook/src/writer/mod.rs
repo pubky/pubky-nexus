@@ -25,7 +25,7 @@ pub use budget::fit_to_budget;
 pub use known::{kept_of, unknown_runs, Known, KnownScopes};
 
 use crate::index::layout::{
-    bucket_of, delta_path, folder_of, full_path, hot_path, pack_path, SOCIAL_GROUPS,
+    bucket_of, delta_path, folder_of, full_path, hot_path, is_saved_group, pack_path, SOCIAL_GROUPS,
 };
 use crate::index::{
     decode, encode, Cursor, Folded, HomeserverRow, IndexFile, IndexFileError, Member, Pack, Part,
@@ -108,11 +108,11 @@ impl Snapshot {
             .map_or("", |row| row.epoch.as_str())
     }
 
-    /// Per scope of `users`, all of it as held: what a file of them holds.
-    fn known_of(&self, users: &BTreeSet<&str>) -> KnownScopes {
+    /// Per scope `holds` picks, all of it as held: what a file of them holds.
+    fn known_of(&self, holds: impl Fn(&ScopeKey) -> bool) -> KnownScopes {
         self.scopes
             .iter()
-            .filter(|(key, _)| users.contains(key.author.as_str()))
+            .filter(|(key, _)| holds(key))
             .filter_map(|(key, runs)| {
                 Some((
                     key.clone(),
@@ -122,10 +122,10 @@ impl Snapshot {
             .collect()
     }
 
-    fn runs_of(&self, users: &BTreeSet<&str>) -> Vec<Run> {
+    fn runs_of(&self, holds: impl Fn(&ScopeKey) -> bool) -> Vec<Run> {
         self.scopes
             .iter()
-            .filter(|(key, _)| users.contains(key.author.as_str()))
+            .filter(|(key, _)| holds(key))
             .flat_map(|(_, runs)| runs.iter().cloned())
             .collect()
     }
@@ -367,7 +367,8 @@ impl Writer {
         (self.model_of(part, snap, &users, runs, now), sent)
     }
 
-    /// A file of `runs`, with the member rows of `users` and the row of every homeserver its runs name.
+    /// A file of `runs`, with the member rows of `users` who are members (a leaf's author is not) and the row of every
+    /// homeserver its runs name.
     fn model_of(
         &self,
         part: Part,
@@ -378,6 +379,7 @@ impl Writer {
     ) -> IndexFile {
         let members = users
             .iter()
+            .filter(|user| snap.members.contains_key(**user))
             .map(|user| Member {
                 user: (*user).to_owned(),
                 hop: snap.members.get(*user).copied().unwrap_or(0),
@@ -428,8 +430,9 @@ impl Writer {
             _ => 0,
         };
         if shards == 0 {
-            let model = self.model_of(part, snap, &users, snap.runs_of(&users), now);
-            return Ok((model, Some(snap.known_of(&users))));
+            // The whole index: the circle's scopes and the leaves.
+            let model = self.model_of(part, snap, &users, snap.runs_of(|_| true), now);
+            return Ok((model, Some(snap.known_of(|_| true))));
         }
         let near: BTreeSet<&str> = snap
             .members
@@ -983,11 +986,13 @@ impl Fold<'_> {
                     .map(String::as_str)
                     .filter(|user| bucket_of(user, shards) == Some(bucket))
                     .collect();
+                let in_bucket = |key: &ScopeKey| bucket_of(&key.author, shards) == Some(bucket);
                 let model = self.writer.model_of(
                     Part::Pack { shards, bucket },
                     &snap,
                     &users,
-                    snap.runs_of(&users),
+                    // The bucket's members' scopes, and the leaves of the authors it holds.
+                    snap.runs_of(in_bucket),
                     self.now,
                 );
                 let written_at = model.written_at;
@@ -999,7 +1004,7 @@ impl Fold<'_> {
                     authors: users.len() as u64,
                     written_at,
                 };
-                Ok((pack, kept_of(&snap.known_of(&users), &kept)))
+                Ok((pack, kept_of(&snap.known_of(in_bucket), &kept)))
             })
             .await;
         if let Err(error) = self.files.unlock(&lock).await {
@@ -1066,10 +1071,7 @@ async fn read_file(
         Ok(file)
             if file.seed == seed
                 && expected(&file.part)
-                && file
-                    .runs
-                    .iter()
-                    .all(|run| SOCIAL_GROUPS.contains(&run.group.as_str())) =>
+                && file.runs.iter().all(|run| is_saved_group(&run.group)) =>
         {
             ReadFile::File(Box::new(file), len)
         }

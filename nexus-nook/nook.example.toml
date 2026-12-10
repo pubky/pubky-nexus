@@ -10,6 +10,8 @@ data_dir = "./nook-data"
 listen = "127.0.0.1:7878"
 # The homeserver checked at start: the testnet's fixed homeserver key.
 homeserver = "8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo"
+# Save outsiders' posts the circle replies to or embeds as leaves. Off until pubky-app's loader takes them.
+# leaves = false
 
 [net]
 testnet = true

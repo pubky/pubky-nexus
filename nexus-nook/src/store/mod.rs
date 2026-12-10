@@ -150,6 +150,11 @@ impl IndexStore {
         self.users.get(seed)
     }
 
+    /// `seed`'s index, to change what it holds outside its circle (its leaves): its circle is not worked out again.
+    pub fn index_mut(&mut self, seed: &str) -> Option<&mut UserIndex> {
+        self.users.get_mut(seed).map(|loaded| &mut loaded.index)
+    }
+
     /// The users whose circle holds `person`, in key order.
     pub fn users_of(&self, person: &str) -> impl Iterator<Item = &str> {
         self.reverse
