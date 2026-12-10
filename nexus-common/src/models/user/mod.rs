@@ -15,15 +15,15 @@ mod view;
 pub use counts::UserCounts;
 pub use cursor::{user_hs_cursor_key, UserHsCursor, UserHsCursorKey};
 pub use details::{
-    set_user_homeserver, set_user_homeserver_from_record, set_user_homeserver_stale, users_exist,
-    UserDetails, UserLink,
+    any_user_exists, set_user_homeserver, set_user_homeserver_from_record,
+    set_user_homeserver_stale, users_exist, UserDetails, UserLink,
 };
 pub use epoch::Epoch;
 pub use homeserver_resolver::{
     pkdns_record_of, PkdnsHomeserverResolver, PkdnsRecord, PubkyConnectorResolver, StoredRecord,
 };
 pub use influencers::{Influencers, GLOBAL_INFLUENCERS_CACHE_SIZE};
-pub use ingestor::UserIngestor;
+pub use ingestor::{IngestOutcome, UserIngestor};
 pub use relationship::Relationship;
 pub use search::{
     UserSearch, UsersByTagSearch, TAG_GLOBAL_USER_TAGGERS, USER_ID_KEY_PARTS, USER_NAME_KEY_PARTS,

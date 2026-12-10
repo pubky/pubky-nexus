@@ -153,6 +153,11 @@ pub struct WatcherConfig {
     // Moderation
     pub moderation_id: PubkyId,
     pub moderated_tags: Vec<String>,
+
+    /// Users to ingest at start, after [Self::moderation_id], in this order (not the trust-rank
+    /// seed). A key not yet in the graph is looked up in PKARR at each start.
+    #[serde(default)]
+    pub seed: Vec<PubkyId>,
 }
 
 impl Default for WatcherConfig {
@@ -177,6 +182,7 @@ impl Default for WatcherConfig {
             retry: EventRetryConfig::default(),
             moderation_id,
             moderated_tags: MODERATED_TAGS.iter().map(|s| s.to_string()).collect(),
+            seed: Vec::new(),
         }
     }
 }

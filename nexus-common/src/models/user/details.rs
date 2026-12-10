@@ -282,6 +282,12 @@ pub async fn users_exist(user_ids: &[&str]) -> GraphResult<bool> {
     Ok(exist.unwrap_or(false))
 }
 
+/// True when the graph holds at least one `User` node.
+pub async fn any_user_exists() -> GraphResult<bool> {
+    let any = fetch_key_from_graph(queries::get::any_user_exists(), "any_user").await?;
+    Ok(any.unwrap_or(false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

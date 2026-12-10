@@ -1,6 +1,7 @@
 mod constants;
 pub mod indexer;
 pub mod runner;
+mod seed;
 pub mod stats;
 mod task_runner;
 pub mod user_hs_resolver;
@@ -11,6 +12,7 @@ pub use constants::{
 };
 pub use indexer::{KeyBasedEventProcessor, RunError, RunOutcome, TEventProcessor};
 pub use runner::{KeyBasedEventProcessorRunner, TEventProcessorRunner};
+pub use seed::SeedError;
 pub(crate) use task_runner::{run_periodic_tasks, PeriodicTask};
 pub use user_hs_resolver::UserHsResolverRunner;
 
@@ -22,13 +24,13 @@ use crate::service::task_runner::task_results_into_result;
 use crate::NexusWatcherBuilder;
 use nexus_common::db::PubkyConnector;
 use nexus_common::file::ConfigLoader;
-use nexus_common::models::user::UserDetails;
+use nexus_common::models::user::UserIngestor;
 use nexus_common::types::DynError;
 use nexus_common::WatcherConfig;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::watch::Receiver;
-use tracing::{debug, info};
+use tracing::{debug, error, info};
 
 pub struct NexusWatcher {}
 
@@ -74,8 +76,10 @@ impl NexusWatcher {
     ///
     /// The tasks share one [`HomeserverClient`], one event handler and one retry scheduler.
     ///
-    /// Before the tasks start, it writes a user row for [`WatcherConfig::moderation_id`] when
-    /// there is none, so the resolver binds the moderator like any user and its tags are read.
+    /// Before it builds any task, it seeds the graph from [`WatcherConfig::moderation_id`] and
+    /// [`WatcherConfig::seed`] through the ingestor that discovers users by reference. A failed
+    /// seeding stops the start with a [`SeedError`]; a shutdown signal during seeding ends the
+    /// start with `Ok`.
     ///
     /// Expects [`PubkyConnector`] to be initialised.
     pub async fn start(shutdown_rx: Receiver<bool>, config: WatcherConfig) -> Result<(), DynError> {
@@ -85,12 +89,25 @@ impl NexusWatcher {
         let hs_resolver_interval_ms = config.hs_resolver_interval_ms;
         let retry_processor_interval_ms = config.retry_processor_interval_ms;
 
-        UserDetails::create_stub_in_graph(&config.moderation_id).await?;
-
         let client: Arc<dyn HomeserverClient> = Arc::new(PubkyHomeserverClient::from_config(
             PubkyConnector::get()?,
             &config,
         ));
+
+        let ingestor = UserIngestor::from_config(&config.stack, client.clone());
+        let mut shutdown = shutdown_rx.clone();
+        tokio::select! {
+            biased;
+
+            _ = shutdown.changed() => {
+                info!("Shutdown received while seeding the graph, the watcher does not start");
+                return Ok(());
+            }
+            seeded = seed::seed_graph(&ingestor, &config.moderation_id, &config.seed) => {
+                seeded.inspect_err(|e| error!("Seeding the graph failed: {e}"))?;
+            }
+        }
+
         let event_handler: Arc<dyn EventHandler> =
             Arc::new(DefaultEventHandler::from_config(&config, client.clone()));
         let retry_scheduler = Arc::new(RetryScheduler::from_config(&config));

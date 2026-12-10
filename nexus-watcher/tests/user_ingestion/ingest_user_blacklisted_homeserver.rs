@@ -3,7 +3,7 @@ use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
 use chrono::Utc;
 use nexus_common::models::error::ModelError;
-use nexus_common::models::user::{UserDetails, UserIngestor};
+use nexus_common::models::user::{IngestOutcome, UserDetails, UserIngestor};
 use nexus_common::utils::test_utils::random_pubky_id;
 use nexus_watcher::events::handlers;
 use nexus_watcher::events::inputs::{PostInput, ResourceKey, TagInput};
@@ -64,10 +64,11 @@ async fn test_maybe_ingest_user_ingests_when_not_blacklisted() -> Result<()> {
     test.register_user_in_hs(&user_kp, &hs_pk).await?;
 
     let user_pubky_id = PubkyId::from(user_kp.public_key());
-    UserIngestor::new([], test.event_processor_runner.client.clone())
+    let outcome = UserIngestor::new([], test.event_processor_runner.client.clone())
         .maybe_ingest_user(&user_pubky_id)
         .await?;
 
+    assert_eq!(outcome, IngestOutcome::Ingested);
     assert_user_ingested(&user_id, &hs_pk).await;
 
     Ok(())
