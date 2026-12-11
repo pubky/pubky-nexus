@@ -481,9 +481,10 @@ impl<S: Changes + 'static> Scheduler<S> {
                         slot.dirty = Some((urgency, Instant::now()));
                     }
                 }
-                // A folder still without `hot` is folded again: soon while the reader has yet to read the whole circle,
-                // which no change may announce (a user with no data), later when the fold itself stopped.
-                if !slot.state.hot_known && slot.dirty.is_none() {
+                // A folder still without `hot`, or whose fold waits for the whole circle, is flushed again: soon while
+                // the reader has yet to read a member, which no change may announce (one with no data), later when the
+                // fold itself stopped.
+                if (!slot.state.hot_known || slot.state.fold_waits) && slot.dirty.is_none() {
                     let urgency = if ended { Urgency::Soon } else { Urgency::Later };
                     slot.dirty = Some((urgency, Instant::now()));
                 }
