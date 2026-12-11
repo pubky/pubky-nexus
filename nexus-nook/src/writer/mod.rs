@@ -101,8 +101,9 @@ pub struct Snapshot {
     pub clocks: BTreeMap<String, Clock>,
     /// Leaves the source dropped that the files may still hold: a fold is due, and rewrites the files of their authors.
     pub dropped: BTreeSet<ScopeKey>,
-    /// Every member is read: their graph whole, their activity to the window. Only then may `hot` name the circle, as
-    /// pubky-app folds only after a scope sync, since its loader takes `hot`'s members over any delta's.
+    /// Every member is read (their graph whole, their activity to the window), or was tried and could not be. Only then
+    /// may `hot` name the circle, as pubky-app folds only after a scope sync: its loader takes `hot`'s members over any
+    /// delta's.
     pub whole: bool,
 }
 
