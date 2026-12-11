@@ -50,7 +50,7 @@ pub use runs::{
 
 use crate::index::layout::{is_leaf_group, post_leaf, PROFILE_LEAF};
 use crate::index::merge::{compact_runs, coverage_of_runs};
-use crate::index::{Entry, HomeserverRow, IndexFile, InvalidIndexInput, Mark, Run};
+use crate::index::{Entry, HomeserverRow, IndexFile, InvalidIndexInput, Mark, Resolved, Run};
 use crate::schedule::Urgency;
 use crate::store::{IndexStore, ScopeKey, UserIndex, FOLLOWS_PREFIX, GRAPH_GROUP};
 
@@ -101,6 +101,10 @@ struct Person {
     homeserver: Option<String>,
     /// When the PKARR record naming `homeserver` was signed (ms), 0 when unknown: a newer record moves them.
     home_signed_at: u64,
+    /// The newest lookup of their PKARR record that named `homeserver`, by the reader or a writer whose file it loaded:
+    /// what the member rows of the files it writes record, so a device knows where to fetch their files from. `None`
+    /// while `homeserver` only comes from where an index holds their graph.
+    resolved: Option<Resolved>,
     /// Whether their scopes reach where the loop can read on from: their graph whole, their activity to the window.
     caught_up: bool,
     /// Their graph is read whole up to here.
@@ -416,6 +420,23 @@ impl State {
         }
     }
 
+    /// Records a lookup of `person`'s PKARR record that named `resolved.homeserver`, once `place` reads them there: the
+    /// newest one stays, and one naming another homeserver than they are read on is not theirs any more.
+    fn note_resolved(&mut self, person: &str, resolved: Resolved) {
+        let Some(known) = self.people.get_mut(person) else {
+            return;
+        };
+        if known.homeserver.as_deref() != Some(resolved.homeserver.as_str()) {
+            return;
+        }
+        let newer = known.resolved.as_ref().is_none_or(|current| {
+            (resolved.signed_at, resolved.resolved_at) > (current.signed_at, current.resolved_at)
+        });
+        if newer {
+            known.resolved = Some(resolved);
+        }
+    }
+
     /// Forgets everything read on `homeserver`, whose log no longer holds an event a mark names: every index's runs
     /// there, and the reader's own reading of the people on it, who are caught up again from the start.
     fn forget_homeserver(&mut self, homeserver: &str) {
@@ -430,9 +451,11 @@ impl State {
         for known in self.people.values_mut() {
             if known.homeserver.as_deref() == Some(homeserver) {
                 let home_signed_at = known.home_signed_at;
+                let resolved = known.resolved.take();
                 *known = Person {
                     homeserver: Some(homeserver.to_owned()),
                     home_signed_at,
+                    resolved,
                     ..Person::default()
                 };
             }
@@ -1187,8 +1210,17 @@ impl NookReader {
                     u64::try_from(stored.timestamp / 1000).unwrap_or(0)
                 });
                 let homeserver = homeserver.to_string();
-                self.state()
-                    .place(person, Some((homeserver.clone(), signed_at)));
+                let mut state = self.state();
+                state.place(person, Some((homeserver.clone(), signed_at)));
+                state.note_resolved(
+                    person,
+                    Resolved {
+                        homeserver: homeserver.clone(),
+                        signed_at,
+                        resolved_at: u64::try_from(now_micros() / 1000).unwrap_or(0),
+                    },
+                );
+                drop(state);
                 homeserver
             }
         };
@@ -2024,12 +2056,17 @@ impl crate::writer::IndexSource for NookReader {
             seed: seed.to_owned(),
             hops: state.store.hops(),
             window_days: self.options.window_days as f64,
-            resolved: loaded
-                .index
-                .resolved
-                .iter()
-                .filter(|(user, _)| members.contains_key(*user))
-                .map(|(user, resolved)| (user.clone(), resolved.clone()))
+            // The reader's own lookups first, then what the loaded files recorded of a member it has not looked up.
+            resolved: members
+                .keys()
+                .filter_map(|user| {
+                    let resolved = state
+                        .people
+                        .get(user)
+                        .and_then(|known| known.resolved.as_ref())
+                        .or_else(|| loaded.index.resolved.get(user))?;
+                    Some((user.clone(), resolved.clone()))
+                })
                 .collect(),
             members,
             homeservers,
@@ -2124,6 +2161,7 @@ impl crate::writer::IndexSource for NookReader {
                         &member.user,
                         Some((resolved.homeserver.clone(), resolved.signed_at)),
                     );
+                    state.note_resolved(&member.user, resolved.clone());
                 }
             }
             state.grow(vec![seed.to_owned()]);
@@ -2937,6 +2975,66 @@ mod tests {
         let row = &snapshot.homeservers[&hs];
         assert_eq!(row.epoch, "c2.nook");
         assert_eq!(row.mark.as_ref().map(|mark| mark.cursor), Some(Cursor(50)));
+    }
+
+    /// The member rows of the files written name the homeserver the reader looked each member up on, so a device that
+    /// loads them knows where to fetch their posts from; a member it did not look up keeps what a loaded file recorded.
+    #[tokio::test]
+    async fn the_files_written_name_where_the_reader_found_each_member() {
+        use crate::writer::IndexSource;
+        let reader = reader(Scripted::new(TIMEOUT));
+        let (alice, hs, gone) = (key(), key(), key());
+        // A run's entries go in path order.
+        let mut followed = [key(), key()];
+        followed.sort();
+        let [carol, dave] = followed;
+        let mut index = UserIndex::empty(&alice);
+        index
+            .add_runs(&[follows(&alice, &hs, 5, &[&carol, &dave])])
+            .unwrap();
+        let recorded = Resolved {
+            homeserver: hs.clone(),
+            signed_at: 3,
+            resolved_at: 4,
+        };
+        index.resolved.insert(dave.clone(), recorded.clone());
+        reader.add_user(index).await;
+        {
+            let mut state = reader.state();
+            state.place(&carol, Some((hs.clone(), 7)));
+            // A lookup that named a homeserver Carol is not read on is not hers.
+            state.note_resolved(
+                &carol,
+                Resolved {
+                    homeserver: gone.clone(),
+                    signed_at: 9,
+                    resolved_at: 9,
+                },
+            );
+            state.note_resolved(
+                &carol,
+                Resolved {
+                    homeserver: hs.clone(),
+                    signed_at: 7,
+                    resolved_at: 8,
+                },
+            );
+        }
+        let snapshot = reader.snapshot(&alice).unwrap();
+        assert_eq!(
+            snapshot.resolved.get(&carol),
+            Some(&Resolved {
+                homeserver: hs.clone(),
+                signed_at: 7,
+                resolved_at: 8,
+            })
+        );
+        assert_eq!(snapshot.resolved.get(&dave), Some(&recorded));
+        assert!(
+            !snapshot.resolved.contains_key(&alice),
+            "the seed was never looked up here: {:?}",
+            snapshot.resolved
+        );
     }
 
     /// A homeserver serving the same full page again stops the catch-up instead of filling memory.
