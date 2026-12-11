@@ -191,6 +191,15 @@ struct LeafRead {
 /// older one announced are found here.
 pub const PING_POSTS: u16 = 20;
 
+/// What a ping's read of a sender's post events found of one post, newest event first.
+#[derive(Default)]
+struct Versions {
+    /// Version paths deleted.
+    deleted: HashSet<String>,
+    /// The newest version written and not deleted since: `None` when every version read was deleted.
+    live: Option<String>,
+}
+
 /// Most outsiders' posts one round reads as leaves.
 const MAX_LEAVES_PER_ROUND: usize = 50;
 
@@ -976,15 +985,19 @@ impl NookReader {
         };
         let hs = PubkyId::try_from(homeserver.as_str())
             .map_err(|_| ReaderError::Person(format!("{homeserver} is not a homeserver key")))?;
-        // The newest event of each post, newest first: its newest version, or `None` once it was deleted.
-        let mut versions: BTreeMap<String, Option<String>> = BTreeMap::new();
-        let newest = |events: Vec<HsStreamEvent>,
-                      versions: &mut BTreeMap<String, Option<String>>| {
+        // Per post, newest event first: the version paths deleted, and the newest version written and not deleted
+        // after. A post is a folder of versions: deleting an old one after an edit leaves the post.
+        let mut versions: BTreeMap<String, Versions> = BTreeMap::new();
+        let newest = |events: Vec<HsStreamEvent>, versions: &mut BTreeMap<String, Versions>| {
             for event in events {
-                if let Some(id) = post_id_of(event.path()) {
-                    versions.entry(id.to_owned()).or_insert_with(|| {
-                        (event.event_type == EventType::Put).then(|| event.path().to_owned())
-                    });
+                let Some(id) = post_id_of(event.path()) else {
+                    continue;
+                };
+                let post = versions.entry(id.to_owned()).or_default();
+                if event.event_type != EventType::Put {
+                    post.deleted.insert(event.path().to_owned());
+                } else if post.live.is_none() && !post.deleted.contains(event.path()) {
+                    post.live = Some(event.path().to_owned());
                 }
             }
         };
@@ -1001,22 +1014,28 @@ impl NookReader {
         if let Some((_, page)) = read.users.into_iter().next() {
             newest(page?, &mut versions);
         }
-        let hinted = hint
-            .and_then(post_target)
-            .filter(|(author, id)| author == sender && !versions.contains_key(id));
+        let hinted = hint.and_then(post_target).filter(|(author, id)| {
+            author == sender && versions.get(id).is_none_or(|post| post.live.is_none())
+        });
         if let Some((_, id)) = hinted {
             let folder = post_folder(&id);
             let read = self
                 .client
-                .events_under(&hs, &[(key.clone(), None)], &[folder.as_str()], 1, true)
+                .events_under(
+                    &hs,
+                    &[(key.clone(), None)],
+                    &[folder.as_str()],
+                    PING_POSTS,
+                    true,
+                )
                 .await?;
             if let Some((_, page)) = read.users.into_iter().next() {
                 newest(page?, &mut versions);
             }
         }
         let mut asks = Vec::new();
-        for (post_id, path) in versions {
-            let Some(path) = path else {
+        for (post_id, post) in versions {
+            let Some(path) = post.live else {
                 continue;
             };
             let Ok(resource) = PubkyResource::new(key.clone(), &path) else {

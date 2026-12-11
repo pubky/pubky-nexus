@@ -205,6 +205,45 @@ async fn a_strangers_reply_reaches_the_folder_by_inbox_and_the_ping_is_acknowled
     assert_eq!(pending(alice).await, 0, "Erin's ping acknowledged");
     assert_eq!(scheduler.writes(&seed), writes, "nothing written for it");
 
+    // Dave replies again, edits the reply and deletes its first version: the post lives on in the edit, which is saved.
+    let second = post_id();
+    let first_version = version_path(&second);
+    let reply_body = |content: &str| {
+        serde_json::json!({"content": content, "kind": "short", "parent": post_uri_builder(seed.clone(), hers.clone())})
+            .to_string()
+    };
+    put(daves, &first_version, reply_body("first")).await?;
+    let edited = format!("/pub/social/v1/posts/{second}/{}.json", post_id());
+    put(daves, &edited, reply_body("edited")).await?;
+    daves
+        .storage()
+        .delete(&first_version)
+        .await?
+        .error_for_status()?;
+    daves
+        .inbox()
+        .send(&ping(
+            alice,
+            Some(post_uri_builder(dave.clone(), second.clone())),
+        ))
+        .await?;
+    let group = format!("post:{second}");
+    until(
+        "Dave's edited reply in her folder",
+        Duration::from_secs(20),
+        || {
+            let files = files.clone();
+            let (seed, dave, group, path) =
+                (seed.clone(), dave.clone(), group.clone(), edited.clone());
+            async move { holds(&files, &seed, &dave, &group, &path).await }
+        },
+    )
+    .await;
+    until("the ping acknowledged", Duration::from_secs(10), || async {
+        pending(alice).await == 0
+    })
+    .await;
+
     // Stopped, the Nook lets the lock go: a device takes it and receives.
     stop.send(true)?;
     running.await?;
