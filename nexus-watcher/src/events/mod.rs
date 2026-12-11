@@ -92,11 +92,11 @@ pub trait EventHandler: Send + Sync {
 /// Whether a DEL asks its homeserver what the path holds before it is applied.
 #[derive(Clone, Copy, PartialEq)]
 enum DelRule {
-    /// Asked: an object a PUT indexes is put, and the DEL is not applied.
+    /// Asked: a DEL of a path that holds an object is not applied.
     AskPath,
-    /// Not asked, and the DEL is applied: at its retry limit the homeserver has not said, or
-    /// the PUT of what is there has not gone through. A path left empty is far likelier than
-    /// one written again, and what the user deleted would otherwise stay indexed for good.
+    /// Not asked, and the DEL is applied: at its retry limit the homeserver has not said. A
+    /// path left empty is far likelier than one written again, and what the user deleted
+    /// would otherwise stay indexed for good.
     Apply,
 }
 
@@ -145,41 +145,15 @@ impl DefaultEventHandler {
             Arc::new(RedisRetryStore::new()),
         )
     }
-
-    /// Puts the object the path of the DEL `event` holds on `homeserver_id`, as the object's
-    /// own PUT event does, and returns whether it did: the index then holds what the path
-    /// holds, and the DEL tells of an older state of it.
-    ///
-    /// `false` when there is nothing a PUT indexes: the path is empty, or holds an object a PUT
-    /// is refused for (an invalid one, or a post with other parents than the indexed post's,
-    /// which is another post and not an edit of it). The DEL then stands, so a user's delete
-    /// is never lost to what they wrote there since. A failure a PUT is tried again for fails
-    /// the DEL the same way, until its retry limit ([`DelRule::Apply`]).
-    async fn puts_held_object(
-        &self,
-        event: &Event,
-        homeserver_id: &PubkyId,
-    ) -> Result<bool, EventProcessorError> {
-        // Asked first: a PUT that already has the object's bytes fetches nothing, and would
-        // take an empty path for one that holds them.
-        if !holds_object(event, self.client.as_ref(), homeserver_id).await? {
-            return Ok(false);
-        }
-        let put = handle_put_event(
-            event,
-            self.files_path.as_path(),
-            self.moderation.clone(),
-            self.ingestor.clone(),
-            self.client.as_ref(),
-            homeserver_id,
-        )
-        .await;
-        not_tried_again(put.map(|()| true))
-    }
 }
 
-/// Whether the path of `event` holds an object on `homeserver_id` now. One over the resource
-/// cap is an object: a file can be.
+/// Whether the path of the DEL `event` holds an object on `homeserver_id` now: the DEL then
+/// tells of an older state of the path. What the object is does not matter, and one over the
+/// resource cap is an object: a file can be.
+///
+/// `false` when the homeserver says nothing is there, or refuses to serve it. A failure an
+/// event is tried again for fails the DEL the same way, until its retry limit
+/// ([`DelRule::Apply`]).
 async fn holds_object(
     event: &Event,
     client: &dyn HomeserverClient,
@@ -189,16 +163,8 @@ async fn holds_object(
     let fetched = client.get_resource(homeserver_id, &resource).await;
     match fetched.map_err(EventProcessorError::from) {
         Ok(_) | Err(EventProcessorError::FetchSizeExceeded(..)) => Ok(true),
-        Err(error) => not_tried_again(Err(error)),
-    }
-}
-
-/// `false` for a failure that is final: nothing to find, or nothing that will be indexed. A
-/// failure an event is tried again for stays one.
-fn not_tried_again(found: Result<bool, EventProcessorError>) -> Result<bool, EventProcessorError> {
-    match found {
-        Err(error) if !RetryScheduler::should_enqueue_related_event(&error) => Ok(false),
-        found => found,
+        Err(error) if RetryScheduler::should_enqueue_related_event(&error) => Err(error),
+        Err(_) => Ok(false),
     }
 }
 
@@ -250,14 +216,18 @@ impl DefaultEventHandler {
             }
             EventType::Del => {
                 // The DEL tells of an older state of its path: a PUT after it wrote the
-                // object that is there, and the index holds that now. Applying the DEL would
-                // remove it, and the PUT, read again, would add it back as new, with its
-                // notifications. Acknowledged, and its line is not stored.
+                // object that is there. Applying the DEL would remove what the index holds,
+                // and that PUT, read again, would add it back as new, with its notifications.
+                // So the DEL is not applied, and the object is left to that PUT's own event.
+                // When that PUT is refused (an invalid object, a post with other parents than
+                // the indexed one), what the user deleted stays indexed until a DEL finds the
+                // path empty: the limit of asking only whether the path is held.
+                // The line of this DEL is stored, as an applied DEL's is.
                 if del_rule == DelRule::AskPath
-                    && self.puts_held_object(event, homeserver_id).await?
+                    && holds_object(event, self.client.as_ref(), homeserver_id).await?
                 {
-                    debug!(event.uri = %event.uri, "The path holds an object again; skipping DEL");
-                    return Ok(());
+                    debug!(event.uri = %event.uri, "The path holds an object again; DEL not applied");
+                    return Ok(event.to_event_line(homeserver_id).store().await?);
                 }
                 match handle_del_event(event, self.files_path.as_path(), self.ingestor.clone())
                     .await

@@ -1,6 +1,6 @@
 //! A DEL event tells of the state its path was in when it was written. When the path holds
 //! an object again by the time the event is read, a later PUT wrote it there. The DEL is then
-//! handled as the PUT of that object, and not applied.
+//! not applied, and the object is left to that PUT's own event.
 //!
 //! It happens whenever a history is read again: a user read per user from their first event,
 //! on the homeserver they moved to or on the primary once its bulk read left them. Applying
@@ -157,9 +157,10 @@ async fn test_a_post_del_read_once_the_post_is_back_tells_its_replier_nothing() 
 /// A post at the id of another with a different parent is not an edit of it: an edit may not
 /// move a post's parent, so no PUT turns the one into the other. The author deletes a root
 /// post and writes a reply at its id, and the watcher reads both events after the second. The
-/// DEL stands: the root post goes, and the reply is indexed in its place.
+/// DEL finds an object on its path and is not applied, and the PUT of the reply is refused:
+/// the root post stays indexed. An accepted limit of asking only whether the path is held.
 #[tokio_shared_rt::test(shared)]
-async fn test_a_post_del_read_once_another_post_is_at_its_id_is_applied() -> Result<()> {
+async fn test_a_post_del_read_once_another_post_is_at_its_id_keeps_the_first() -> Result<()> {
     let mut test = WatcherTest::setup(None).await?;
     let (author_kp, parent_kp) = (Keypair::random(), Keypair::random());
     let author_id = test.create_user(&author_kp, &profile("Rewriter")).await?;
@@ -181,8 +182,8 @@ async fn test_a_post_del_read_once_another_post_is_at_its_id_is_applied() -> Res
     let content = PostDetails::get_by_id(&author_id, &post_id)
         .await?
         .map(|details| details.content);
-    assert_eq!(content.as_deref(), Some("a reply"));
-    assert!(PostDetails::is_reply_in_graph(&author_id, &post_id).await?);
+    assert_eq!(content.as_deref(), Some("a root"));
+    assert!(!PostDetails::is_reply_in_graph(&author_id, &post_id).await?);
 
     test.cleanup_post(&author_kp, &post_path).await?;
     test.cleanup_post(&parent_kp, &parent_path).await?;
