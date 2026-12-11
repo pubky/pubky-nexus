@@ -482,10 +482,14 @@ impl<S: Changes + 'static> Scheduler<S> {
                     }
                 }
                 // A folder still without `hot`, or whose fold waits for the whole circle, is flushed again: soon while
-                // the reader has yet to read a member, which no change may announce (one with no data), later when the
-                // fold itself stopped.
+                // the reader has yet to try a member, which no change may announce (one with no data), later when the
+                // fold itself stopped. A failed fold ends as a delta, so only `fold_waits` says the reader is the wait.
                 if (!slot.state.hot_known || slot.state.fold_waits) && slot.dirty.is_none() {
-                    let urgency = if ended { Urgency::Soon } else { Urgency::Later };
+                    let urgency = if ended && slot.state.fold_waits {
+                        Urgency::Soon
+                    } else {
+                        Urgency::Later
+                    };
                     slot.dirty = Some((urgency, Instant::now()));
                 }
             }

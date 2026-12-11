@@ -107,6 +107,9 @@ struct Person {
     resolved: Option<Resolved>,
     /// Whether their scopes reach where the loop can read on from: their graph whole, their activity to the window.
     caught_up: bool,
+    /// A catch-up of them ended, read or failed: the circle counts as read without them, so someone who cannot be read
+    /// (no PKARR record, a homeserver that keeps failing) never holds a fold back.
+    tried: bool,
     /// Their graph is read whole up to here.
     graph_head: u64,
     /// Their activity is read down to here, exclusive: older events are outside the window.
@@ -1183,6 +1186,9 @@ impl NookReader {
                         "Catching a person up failed; trying again next round"
                     );
                 }
+                if let Some(known) = self.state().people.get_mut(&person) {
+                    known.tried = true;
+                }
             }
         }
     }
@@ -2082,9 +2088,12 @@ impl crate::writer::IndexSource for NookReader {
                 ))
             })
             .collect();
-        let whole = members
-            .keys()
-            .all(|user| state.people.get(user).is_some_and(|known| known.caught_up));
+        let whole = members.keys().all(|user| {
+            state
+                .people
+                .get(user)
+                .is_some_and(|known| known.caught_up || known.tried)
+        });
         Some(crate::writer::Snapshot {
             whole,
             dropped: state.leaf_dropped.get(seed).cloned().unwrap_or_default(),
@@ -3095,6 +3104,27 @@ mod tests {
 
         let snapshot = reader.snapshot(&bob).unwrap();
         assert_eq!(snapshot.resolved.get(&carol), Some(&recorded));
+    }
+
+    /// Someone the reader cannot read counts once tried: the circle is whole, so a fold is not held back for good.
+    #[tokio::test]
+    async fn a_member_who_cannot_be_read_counts_once_tried() {
+        use crate::writer::IndexSource;
+        let reader = reader(Scripted::new(REPEAT));
+        let (alice, carol, hs) = (key(), key(), key());
+        let mut index = UserIndex::empty(&alice);
+        index
+            .add_runs(&[follows(&alice, &hs, 5, &[&carol])])
+            .unwrap();
+        reader.add_user(index).await;
+        assert!(!reader.snapshot(&alice).unwrap().whole);
+
+        // Every read fails: each is tried once this round, and none is caught up.
+        reader.catch_up_all(&mut HashSet::new()).await;
+        let state = reader.state();
+        assert!(!state.people.values().any(|known| known.caught_up));
+        drop(state);
+        assert!(reader.snapshot(&alice).unwrap().whole);
     }
 
     /// A homeserver serving the same full page again stops the catch-up instead of filling memory.
