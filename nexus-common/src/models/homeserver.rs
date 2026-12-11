@@ -27,8 +27,8 @@ impl HsBlacklist {
 ///
 /// Redis may still hold a `Homeserver:<pk>` RedisJSON key, `{"id": <pk>, "cursor": <cursor>}`,
 /// with the cursor a number or a digit string: the position of the retired `/events/` batch
-/// feed. No code reads or writes it, and it is not rebuildable. Keep it for the switch-over
-/// migration, which reads it to seed the per-user cursors of that homeserver's users.
+/// feed. No code writes it any more, and it is not rebuildable. The switch-over migration reads
+/// it to seed the per-user cursors of that homeserver's users, then deletes it.
 #[derive(Debug)]
 pub struct Homeserver {
     pub id: PubkyId,

@@ -11,6 +11,7 @@ use post_content_index_author_setup_1780531200::PostContentIndexAuthorSetup17805
 use post_content_index_setup_1780444800::PostContentIndexSetup1780444800;
 use post_content_index_sort_setup_1795086590::PostContentIndexSortSetup1795086590;
 use post_deleted_flag_1790899200::PostDeletedFlag1790899200;
+use primary_user_cursors_seed_1796922675::PrimaryUserCursorsSeed1796922675;
 use remove_muted_1771718400::RemoveMuted1771718400;
 use resource_node_setup_1774000000::ResourceNodeSetup1774000000;
 use resource_stream_keys_retire_1790208000::ResourceStreamKeysRetire1790208000;
@@ -55,6 +56,7 @@ pub fn import_migrations(migration_manager: &mut MigrationManager) {
         Box::new(PostContentIndexSortSetup1795086590),
         Box::new(EventLineHomeserverBackfill1794005092),
         Box::new(ResourceChangesSeed1792071211),
+        Box::new(PrimaryUserCursorsSeed1796922675),
     ];
     for migration in migrations {
         migration_manager.register(migration);
@@ -84,4 +86,5 @@ pub mod user_search_state_backfill_1792157548;
 pub mod users_by_pk_reindex_1751635096;
 pub mod users_by_tags_index_backfill_1786924800;
 
+pub mod primary_user_cursors_seed_1796922675;
 pub mod resource_changes_seed_1792071211;
