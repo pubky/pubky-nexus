@@ -4,7 +4,9 @@ A Nook is an always-on indexer for a few people. It reads the people in each use
 each user's own index, on the user's own homeserver. A client loads that index instead of asking an API or crawling the
 network itself.
 
-This page is the short version kept next to the code. The source of truth is the
+This page is the short version kept next to the code. [`nook-design.md`](nook-design.md) is the full design, for
+anyone starting on the Nook: every part, how it meets pubky-app and the homeserver, running, tests and what's next.
+The plan behind the stages is the
 [Nook MVP: end-to-end plan](https://claude.ai/artifact/SKo7RR98swpMwM1sftwK7k); when the two disagree, the plan wins and
 this page gets fixed.
 
@@ -123,7 +125,9 @@ Each stage ends with something that runs. The first demo is the end of stage 4, 
 
 1. A homeserver testnet from a `nook-hs` checkout:
    `PUBKY_TESTNET_DATABASE_URL=<postgres url> cargo run -p pubky-testnet -- persist ./nook-testnet-data`.
-2. The Nook: `cargo run -p nexus-nook`, pointed at the testnet's relays (from N2).
-3. pubky-app on `kifen/nook-on-indexer`, pointed at the testnet and the Nook.
+2. The Nook: `cargo run -p nexus-nook -- run --config nexus-nook/nook.example.toml`.
+3. pubky-app on `kifen/nook-on-indexer`, pointed at the testnet and at the Nook (`PUBKY_RUNTIME_NOOK_URL`).
+4. Enroll from the app's Network page, approving with `nexus-nook approve` on a testnet. See
+   [`nook-design.md`](nook-design.md#configuration-and-running) for the details.
 
 No Neo4j or Redis is needed for the Nook.
