@@ -317,6 +317,11 @@ impl<S: Changes + 'static> Scheduler<S> {
     }
 
     /// How many flushes of `seed`'s folder wrote a file.
+    /// The reader's change count `seed`'s folder holds up to ([`SavedState::written_seq`]).
+    pub fn written_seq(&self, seed: &str) -> Option<u64> {
+        self.users().get(seed).map(|slot| slot.state.written_seq)
+    }
+
     pub fn writes(&self, seed: &str) -> Option<u64> {
         self.users().get(seed).map(|slot| slot.writes)
     }

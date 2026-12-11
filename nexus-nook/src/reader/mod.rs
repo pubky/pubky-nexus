@@ -143,6 +143,8 @@ struct State {
     logs: HashMap<String, HomeserverRow>,
     /// Per user, how soon their folder should have what their index gained since the scheduler last asked.
     changes: HashMap<String, Urgency>,
+    /// Per user, how many changes were noted for them: a snapshot carries it, so a write is known to hold a change.
+    seqs: HashMap<String, u64>,
     /// Posts and tags read live whose bodies may point at a user, or at an outsider's post a user's leaves should hold.
     to_check: Vec<Check>,
     /// Whether leaves are saved ([`ReaderOptions::leaves`]).
@@ -217,6 +219,7 @@ impl State {
     }
 
     fn note_change(&mut self, user: &str, urgency: Urgency) {
+        *self.seqs.entry(user.to_owned()).or_default() += 1;
         let noted = self.changes.entry(user.to_owned()).or_insert(urgency);
         *noted = (*noted).max(urgency);
     }
@@ -608,6 +611,7 @@ impl NookReader {
                 clocks: HashMap::new(),
                 logs: HashMap::new(),
                 changes: HashMap::new(),
+                seqs: HashMap::new(),
                 to_check: Vec::new(),
                 leaves,
                 to_leaf: Vec::new(),
@@ -729,6 +733,7 @@ impl NookReader {
         });
         state.to_leaf.retain(|ask| ask.user != seed);
         state.leaf_dates.remove(seed);
+        state.seqs.remove(seed);
         state.leaf_dropped.remove(seed);
         let State { store, people, .. } = &mut *state;
         people.retain(|person, _| store.users_of(person).next().is_some());
@@ -916,10 +921,24 @@ impl NookReader {
         }
     }
 
+    /// How many changes were noted for `user`: once the scheduler's [`SavedState::written_seq`] reaches it, their folder
+    /// holds everything read for them so far.
+    ///
+    /// [`SavedState::written_seq`]: crate::writer::SavedState::written_seq
+    pub fn change_seq(&self, user: &str) -> u64 {
+        self.state().seqs.get(user).copied().unwrap_or(0)
+    }
+
+    /// Asks for `user`'s folder to be written soon, as a change near them would.
+    pub fn flush_soon(&self, user: &str) {
+        self.state().note_change(user, Urgency::Soon);
+    }
+
     /// Handles an inbox ping `sender` sent `user` (N9): reads the sender's [`PING_POSTS`] newest post events and the post
     /// `hint` names, and saves those that reply to, embed or mention the user as leaves (each with the sender's
     /// profile), noted soon for the scheduler. How many new posts were found is returned; 0 for a sender in the user's
-    /// circle, whom the circle reads anyway, or when every post is saved already. An error (the sender's homeserver can't be reached) leaves the ping to try again.
+    /// circle, whom the circle reads anyway, or when every post is saved already. Any read that fails (the sender's
+    /// events, a body, a post or profile to save) is an error, which leaves the ping to try again.
     pub async fn take_ping(
         &self,
         user: &str,
@@ -957,17 +976,15 @@ impl NookReader {
         };
         let hs = PubkyId::try_from(homeserver.as_str())
             .map_err(|_| ReaderError::Person(format!("{homeserver} is not a homeserver key")))?;
-        // The newest version of each post: the sender's newest post events, then the hinted post's if it is older.
-        let mut versions: BTreeMap<String, String> = BTreeMap::new();
-        let newest = |events: Vec<HsStreamEvent>, versions: &mut BTreeMap<String, String>| {
+        // The newest event of each post, newest first: its newest version, or `None` once it was deleted.
+        let mut versions: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let newest = |events: Vec<HsStreamEvent>,
+                      versions: &mut BTreeMap<String, Option<String>>| {
             for event in events {
-                if event.event_type != EventType::Put {
-                    continue;
-                }
                 if let Some(id) = post_id_of(event.path()) {
-                    versions
-                        .entry(id.to_owned())
-                        .or_insert_with(|| event.path().to_owned());
+                    versions.entry(id.to_owned()).or_insert_with(|| {
+                        (event.event_type == EventType::Put).then(|| event.path().to_owned())
+                    });
                 }
             }
         };
@@ -999,16 +1016,13 @@ impl NookReader {
         }
         let mut asks = Vec::new();
         for (post_id, path) in versions {
+            let Some(path) = path else {
+                continue;
+            };
             let Ok(resource) = PubkyResource::new(key.clone(), &path) else {
                 continue;
             };
-            let body = match self.client.get_resource(&hs, &resource).await {
-                Ok(body) => body,
-                Err(error) => {
-                    debug!(sender, path, %error, "Reading a pinged post failed");
-                    continue;
-                }
-            };
+            let body = self.client.get_resource(&hs, &resource).await?;
             if !(targets_of(&body).iter().any(|target| target == user) || mentions(&body, user)) {
                 continue;
             }
@@ -1029,7 +1043,26 @@ impl NookReader {
         }
         let found = asks.len();
         if found > 0 {
+            let wanted: Vec<String> = asks.iter().map(|ask| ask.post_id.clone()).collect();
             self.read_leaves_of(asks).await;
+            // A leaf read that failed saved nothing: the ping waits for the next try. One whose sender joined the
+            // circle meanwhile is read with it.
+            let state = self.state();
+            let missing = wanted.iter().filter(|post_id| {
+                state.hop(user, sender).is_none()
+                    && state.store.get(user).is_some_and(|loaded| {
+                        loaded
+                            .index
+                            .scopes_of(sender, &post_leaf(post_id))
+                            .next()
+                            .is_none()
+                    })
+            });
+            if let Some(post_id) = missing.into_iter().next() {
+                return Err(ReaderError::Person(format!(
+                    "{sender}'s post {post_id} could not be saved"
+                )));
+            }
         }
         debug!(user, sender, found, "Inbox ping handled");
         Ok(found)
@@ -2234,6 +2267,7 @@ impl crate::writer::IndexSource for NookReader {
         });
         Some(crate::writer::Snapshot {
             whole,
+            seq: state.seqs.get(seed).copied().unwrap_or(0),
             dropped: state.leaf_dropped.get(seed).cloned().unwrap_or_default(),
             seed: seed.to_owned(),
             hops: state.store.hops(),

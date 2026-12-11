@@ -161,21 +161,30 @@ impl Receiver {
         }
     }
 
-    /// Saves what each ping points at the user, then acknowledges the pings handled once the folder holds it.
+    /// Whether the Nook still holds the user's indexer lock: the one receiver is its holder.
+    fn holds_lock(&self) -> bool {
+        self.scheduler.lock_state(&self.seed) == Some(LockState::Held)
+    }
+
+    /// Saves what each ping points at the user, then acknowledges the pings handled once the folder holds it. Nothing
+    /// is handled or acknowledged if the Nook lost the lock meanwhile: a device holding it receives them.
     async fn handle(&self, pings: Vec<ReceivedPing>) {
         let seed = self.seed.as_str();
+        if !self.holds_lock() {
+            debug!(
+                seed,
+                "The lock went during the fetch; the pings are left to its holder"
+            );
+            return;
+        }
         let mut handled = Vec::new();
-        let mut saved = 0;
         for ping in pings {
             match self
                 .reader
                 .take_ping(seed, &ping.sender, ping.payload.as_deref())
                 .await
             {
-                Ok(found) => {
-                    saved += found;
-                    handled.push(ping);
-                }
+                Ok(_) => handled.push(ping),
                 Err(error) => {
                     debug!(seed, sender = ping.sender, %error, "Handling a ping failed; it stays pending")
                 }
@@ -184,36 +193,54 @@ impl Receiver {
         if handled.is_empty() {
             return;
         }
-        if saved > 0 && !self.written().await {
+        // Every change noted so far, the pings' leaves and any saved earlier and not yet written, must be in the folder.
+        if !self.written().await {
             debug!(
                 seed,
-                "The folder did not take the pinged posts in time; the pings stay pending"
+                "The folder does not hold the pinged posts yet; the pings stay pending"
+            );
+            return;
+        }
+        if !self.holds_lock() {
+            debug!(
+                seed,
+                "The lock went before the acknowledgment; the pings are left to its holder"
             );
             return;
         }
         match self.session.acknowledge(&handled).await {
-            Ok(()) => info!(seed, pings = handled.len(), saved, "Pings acknowledged"),
+            Ok(()) => info!(seed, pings = handled.len(), "Pings acknowledged"),
             Err(error) => {
                 debug!(seed, %error, "Acknowledging pings failed; they are fetched again")
             }
         }
     }
 
-    /// Whether the scheduler wrote the user's folder within [`SAVED_WAIT`]: the leaves the pings saved are noted soon,
-    /// so the next write holds them.
+    /// Whether the user's folder holds every change the reader noted for them by now, within [`SAVED_WAIT`]: a write
+    /// that ended counts only once its snapshot was taken after them. A folder behind is asked to be written soon.
     async fn written(&self) -> bool {
-        let Some(before) = self.scheduler.writes(&self.seed) else {
-            return false;
+        let seed = self.seed.as_str();
+        let behind = |needed: u64| {
+            self.scheduler
+                .written_seq(seed)
+                .is_some_and(|seq| seq < needed)
         };
+        let mut needed = self.reader.change_seq(seed);
+        if behind(needed) {
+            self.reader.flush_soon(seed);
+            needed = self.reader.change_seq(seed);
+        }
         let until = Instant::now() + SAVED_WAIT;
-        while Instant::now() < until {
-            sleep(Duration::from_millis(500)).await;
-            match self.scheduler.writes(&self.seed) {
-                Some(writes) if writes > before => return true,
+        loop {
+            match self.scheduler.written_seq(seed) {
+                Some(seq) if seq >= needed => return true,
                 Some(_) => {}
                 None => return false,
             }
+            if Instant::now() >= until {
+                return false;
+            }
+            sleep(Duration::from_millis(500)).await;
         }
-        false
     }
 }

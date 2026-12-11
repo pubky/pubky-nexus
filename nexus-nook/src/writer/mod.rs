@@ -105,6 +105,8 @@ pub struct Snapshot {
     /// may `hot` name the circle, as pubky-app folds only after a scope sync: its loader takes `hot`'s members over any
     /// delta's.
     pub whole: bool,
+    /// The source's count of the user's changes when it was taken: a write of it holds every change up to here.
+    pub seq: u64,
 }
 
 impl Snapshot {
@@ -178,6 +180,8 @@ pub struct SavedState {
     /// A fold is due but waits for the reader to read the whole circle, which no change may announce (a member with no
     /// data): the flush is tried again soon.
     pub fold_waits: bool,
+    /// The source's change count ([`Snapshot::seq`]) the files hold up to: that of the last flush that ended.
+    pub written_seq: u64,
 }
 
 /// What a flush did.
@@ -348,7 +352,10 @@ impl Writer {
             };
             match fold.run(state).await {
                 Ok(Some(folded)) => {
-                    *state = folded;
+                    *state = SavedState {
+                        written_seq: snap.seq,
+                        ..folded
+                    };
                     if !snap.dropped.is_empty() {
                         // The fold holds all of the Nook's delta, which may still hold a dropped leaf: pubky-app reads
                         // every delta, folded or not, and refuses one holding a leaf.
@@ -373,6 +380,7 @@ impl Writer {
             }
         }
         let written = self.write_delta(files, state, bytes, sent, now).await?;
+        state.written_seq = snap.seq;
         // Only a fold takes dropped leaves out of the files: nothing else would try again while the user is quiet.
         if may_fold && !snap.dropped.is_empty() {
             return Err(WriterError::LeavesLeft(snap.dropped.len()));
@@ -1022,6 +1030,7 @@ impl Fold<'_> {
             hot_known: true,
             hot_members: Some(named),
             fold_waits: false,
+            written_seq: state.written_seq,
         })
     }
 
