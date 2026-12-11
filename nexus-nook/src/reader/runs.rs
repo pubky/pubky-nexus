@@ -21,7 +21,7 @@ pub const ACTIVITY_GROUP: &str = "activity";
 pub const SOCIAL_PATHS: [&str; 4] = [FOLLOWS_PREFIX, PROFILE_PATH, POSTS_PREFIX, TAGS_PREFIX];
 
 pub const PROFILE_PATH: &str = "/pub/social/v1/profile.json";
-const POSTS_PREFIX: &str = "/pub/social/v1/posts/";
+pub const POSTS_PREFIX: &str = "/pub/social/v1/posts/";
 const TAGS_PREFIX: &str = "/pub/social/v1/tags/";
 
 /// The group a path belongs to, `None` for a path the social folder does not index.
@@ -37,7 +37,7 @@ pub fn group_of(path: &str) -> Option<&'static str> {
 
 /// The post id of a post version path, `/pub/social/v1/posts/{id}/{file}.json` with `id` a timestamp id, as pubky-app
 /// tells the paths that render before they show.
-fn post_id_of(path: &str) -> Option<&str> {
+pub fn post_id_of(path: &str) -> Option<&str> {
     let (id, file) = path.strip_prefix(POSTS_PREFIX)?.split_once('/')?;
     (!file.contains('/') && file.ends_with(".json") && validate_timestamp_id_format(id).is_ok())
         .then_some(id)

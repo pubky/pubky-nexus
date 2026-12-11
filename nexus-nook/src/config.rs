@@ -23,13 +23,17 @@ pub struct Config {
     /// Where the enrollment endpoint (`POST /enroll`) listens.
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
-    /// Save outsiders' posts that the circle's posts reply to or embed, as pubky-app's leaf scopes. Off by default:
-    /// pubky-app's loader refuses a file holding them until it learns to take them.
-    #[serde(default)]
+    /// Save outsiders' posts that the circle's posts reply to or embed, and those inbox pings announce, as pubky-app's
+    /// leaf scopes. On by default: pubky-app's loader takes them (pubky-app #3369). Off, inbox pings save nothing.
+    #[serde(default = "default_leaves")]
     pub leaves: bool,
     /// Which network to join.
     #[serde(default)]
     pub net: NetConfig,
+}
+
+fn default_leaves() -> bool {
+    true
 }
 
 fn default_listen() -> SocketAddr {

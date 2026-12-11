@@ -774,3 +774,55 @@ async fn a_cleanup_fold_another_writer_holds_up_is_tried_again() {
     assert!(gen > base, "{gen} > {base}");
     same(&loaded(&files).await, &source.scopes());
 }
+
+/// A flush that ended records the source's change count it wrote up to, whether it folded, wrote the delta or found
+/// nothing to write; one that failed leaves it where it was.
+#[tokio::test]
+async fn a_flush_records_the_change_count_it_wrote() {
+    let files = MemoryFiles::default();
+    let source = Source::new(
+        &[(SEED, 0), ("ann", 1)],
+        vec![
+            follows(SEED, 0, 10, &[("ann", 5)]),
+            posts(SEED, 0, 10, &[7]),
+        ],
+    );
+    let nook = writer("nook");
+    let mut state = nook.recover(&files, SEED).await.unwrap();
+    assert_eq!(state.written_seq, 0);
+
+    source.snap.lock().unwrap().seq = 3;
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 1_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Folded);
+    assert_eq!(state.written_seq, 3);
+
+    source.add(&[posts(SEED, 10, 20, &[15])]);
+    source.snap.lock().unwrap().seq = 4;
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Delta);
+    assert_eq!(state.written_seq, 4);
+
+    source.snap.lock().unwrap().seq = 5;
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, false, 3_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Unchanged);
+    assert_eq!(state.written_seq, 5);
+
+    // The homeserver refuses the delta: the count stays.
+    source.add(&[posts(SEED, 20, 30, &[25])]);
+    source.snap.lock().unwrap().seq = 6;
+    files.deny();
+    assert!(nook
+        .flush(&files, &source, SEED, &mut state, false, 4_000)
+        .await
+        .is_err());
+    assert_eq!(state.written_seq, 5);
+}

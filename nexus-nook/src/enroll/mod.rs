@@ -322,12 +322,14 @@ impl Enroller {
             info!(user, "Already indexed");
             return Ok(());
         }
+        let inbox = Arc::new(session.clone());
         match self
             .indexing
             .add_user(&user, Arc::new(SessionFiles::new(session)))
             .await
         {
             Ok(report) => {
+                self.indexing.inbox.start(&user, inbox);
                 info!(
                     user,
                     applied = report.applied.len(),
