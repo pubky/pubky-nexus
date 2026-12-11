@@ -381,6 +381,8 @@ async fn a_refused_write_drops_the_user_too() {
 struct Slow {
     inner: Arc<MemoryFiles>,
     delay: Duration,
+    /// While set, writing `hot` fails, as a homeserver error would: the fold stops and the flush writes the delta.
+    refuse_hot: AtomicBool,
 }
 
 #[async_trait]
@@ -425,6 +427,9 @@ impl IndexWrites for Slow {
 
     async fn write_locked(&self, lock: &FileLock, bytes: Vec<u8>) -> Result<(), WriteError> {
         sleep(self.delay).await;
+        if self.refuse_hot.load(Ordering::SeqCst) {
+            return Err(WriteError::Other(anyhow::anyhow!("writing hot failed")));
+        }
         self.inner.write_locked(lock, bytes).await
     }
 
@@ -455,6 +460,7 @@ async fn a_user_added_again_is_not_touched_by_the_old_slots_calls() {
             Arc::new(Slow {
                 inner: old.clone(),
                 delay: Duration::from_secs(10),
+                refuse_hot: AtomicBool::new(false),
             }),
         )
         .await
@@ -487,4 +493,73 @@ async fn a_user_added_again_is_not_touched_by_the_old_slots_calls() {
     assert!(new.read(&hot_path(&folder())).await.unwrap().is_some());
     let _ = stop.send(true);
     running.await.unwrap();
+}
+
+/// A scheduler for the seed over `files`, reading `source`, running.
+async fn start<F: IndexWrites + 'static>(
+    source: Arc<Source>,
+    files: Arc<F>,
+) -> (Arc<Scheduler<Source>>, watch::Sender<bool>) {
+    let writer = Arc::new(Writer::new("nook", WriterOptions::default()));
+    let scheduler = Arc::new(Scheduler::new(writer, source, ScheduleOptions::default()));
+    scheduler.add_user(SEED, files).await.unwrap();
+    let (stop, shutdown) = watch::channel(false);
+    tokio::spawn({
+        let scheduler = scheduler.clone();
+        async move { scheduler.run(shutdown).await }
+    });
+    (scheduler, stop)
+}
+
+/// A fold that waits for the reader to read the whole circle is tried again at the soon tier, and folds once it can.
+#[tokio::test(start_paused = true)]
+async fn a_fold_waiting_for_the_reader_is_tried_again_soon() {
+    let files = Arc::new(MemoryFiles::default());
+    let source = Source::new();
+    source.snap.lock().unwrap().whole = false;
+    let (_scheduler, _stop) = start(source.clone(), files.clone()).await;
+
+    sleep(Duration::from_secs(31)).await;
+    let tries = source.snapshots.load(Ordering::SeqCst);
+    assert!((5..=7).contains(&tries), "{tries} tries in 31 s");
+    assert!(files.read(&hot_path(&folder())).await.unwrap().is_none());
+
+    source.snap.lock().unwrap().whole = true;
+    sleep(Duration::from_secs(6)).await;
+    assert!(
+        files.read(&hot_path(&folder())).await.unwrap().is_some(),
+        "folded once the circle is read"
+    );
+}
+
+/// A fold that fails ends as a delta, which reports success: it is tried again at the later tier, not every 5 s.
+#[tokio::test(start_paused = true)]
+async fn a_failed_fold_waits_the_later_tier() {
+    let inner = Arc::new(MemoryFiles::default());
+    let files = Arc::new(Slow {
+        inner: inner.clone(),
+        delay: Duration::ZERO,
+        refuse_hot: AtomicBool::new(true),
+    });
+    let source = Source::new();
+    let (scheduler, _stop) = start(source.clone(), files.clone()).await;
+
+    // The first flush, at 5 s, folds and fails, then writes the delta.
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(scheduler.writes(SEED).unwrap(), 1, "the delta");
+    let tried = source.snapshots.load(Ordering::SeqCst);
+    sleep(Duration::from_secs(4 * 60)).await;
+    assert_eq!(
+        source.snapshots.load(Ordering::SeqCst),
+        tried,
+        "no try before the later tier"
+    );
+    assert!(inner.read(&hot_path(&folder())).await.unwrap().is_none());
+
+    files.refuse_hot.store(false, Ordering::SeqCst);
+    sleep(Duration::from_secs(60)).await;
+    assert!(
+        inner.read(&hot_path(&folder())).await.unwrap().is_some(),
+        "folded at the later tier"
+    );
 }
