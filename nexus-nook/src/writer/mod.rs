@@ -101,6 +101,9 @@ pub struct Snapshot {
     pub clocks: BTreeMap<String, Clock>,
     /// Leaves the source dropped that the files may still hold: a fold is due, and rewrites the files of their authors.
     pub dropped: BTreeSet<ScopeKey>,
+    /// Every member is read: their graph whole, their activity to the window. Only then may `hot` name the circle, as
+    /// pubky-app folds only after a scope sync, since its loader takes `hot`'s members over any delta's.
+    pub whole: bool,
 }
 
 impl Snapshot {
@@ -168,6 +171,12 @@ pub struct SavedState {
     pub sent: KnownScopes,
     /// Whether the Nook found `hot`: a fold that then finds it missing cannot read it.
     pub hot_known: bool,
+    /// The members `hot` names, when known. pubky-app's loader takes them over any delta's, so a circle that changed
+    /// since is folded: a new follow in the delta alone would reach no device.
+    pub hot_members: Option<BTreeSet<String>>,
+    /// A fold is due but waits for the reader to read the whole circle, which no change may announce (a member with no
+    /// data): the flush is tried again soon.
+    pub fold_waits: bool,
 }
 
 /// What a flush did.
@@ -189,6 +198,9 @@ pub enum WriterError {
     Format(#[from] IndexFileError),
     #[error("{0} is not held")]
     Unknown(String),
+    /// The shared files the fold took in name a member the reader has not read whole yet.
+    #[error("the circle is not read whole yet")]
+    NotWhole,
     /// The folder could not be listed: a fold cannot tell what it holds.
     #[error("listing the folder failed: {0}")]
     Listing(anyhow::Error),
@@ -253,6 +265,12 @@ impl Writer {
         match read_file(files, &hot, seed, |part| matches!(part, Part::Hot { .. })).await {
             ReadFile::File(file, _) => {
                 state.hot_known = true;
+                state.hot_members = Some(
+                    file.members
+                        .iter()
+                        .map(|member| member.user.clone())
+                        .collect(),
+                );
                 if let Part::Hot { folded, .. } = &file.part {
                     if let Some(mine) = folded.iter().find(|folded| folded.writer == self.writer_id)
                     {
@@ -303,7 +321,12 @@ impl Writer {
         } else {
             Some(encode(&model)?)
         };
+        let circle_moved = state
+            .hot_members
+            .as_ref()
+            .is_some_and(|named| !named.iter().eq(snap.members.keys()));
         let due = !state.hot_known
+            || circle_moved
             || !snap.dropped.is_empty()
             || bytes
                 .as_ref()
@@ -311,7 +334,9 @@ impl Writer {
             || state
                 .since
                 .is_some_and(|since| now.saturating_sub(since) >= FOLD_AGE_MS);
-        if may_fold && due {
+        // Before the circle is read, `hot` would name the seed alone and hide the delta's members from every device.
+        state.fold_waits = may_fold && due && !snap.whole;
+        if may_fold && due && snap.whole {
             let fold = Fold {
                 writer: self,
                 files,
@@ -336,6 +361,13 @@ impl Writer {
                     return Ok(Flushed::Folded);
                 }
                 Ok(None) => debug!(seed, "Another writer folds; writing the delta"),
+                Err(WriterError::NotWhole) => {
+                    state.fold_waits = true;
+                    debug!(
+                        seed,
+                        "The shared files name a member not read yet; writing the delta"
+                    );
+                }
                 Err(error) => warn!(seed, %error, "The fold stopped; writing the delta"),
             }
         }
@@ -805,8 +837,12 @@ impl Fold<'_> {
         }
         let delta_files: Vec<IndexFile> = deltas.iter().map(|(_, file)| file.clone()).collect();
         let applied = self.take_in(&delta_files).await?;
-
+        // What the shared files add, as another writer's new follow, may not be read yet: `hot` would name it with
+        // none of its runs. Checked before any file is written, so a stopped fold leaves the folder as it was.
         let snap = self.snapshot()?;
+        if !snap.whole {
+            return Err(WriterError::NotWhole);
+        }
         let mut touched: BTreeSet<String> = unfolded
             .iter()
             .flat_map(|&index| deltas[index].1.runs.iter().map(|run| run.author.clone()))
@@ -887,6 +923,7 @@ impl Fold<'_> {
             }
         }
         let snap = self.snapshot()?;
+        let named: BTreeSet<String> = snap.members.keys().cloned().collect();
         let whole_hot = if next == 0 {
             match whole {
                 Some(whole) if !reshard && shards == 0 => Some(whole),
@@ -982,6 +1019,8 @@ impl Fold<'_> {
             base,
             sent: KnownScopes::new(),
             hot_known: true,
+            hot_members: Some(named),
+            fold_waits: false,
         })
     }
 

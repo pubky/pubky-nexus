@@ -70,11 +70,14 @@ fn posts(author: &str, tail: u64, head: u64, cursors: &[u64]) -> Run {
 /// A user's index in memory, as the reader would hold it.
 struct Source {
     snap: Mutex<Snapshot>,
+    /// Files taken in name someone the reader has not read yet, as another writer's new follow would.
+    unread_in_files: Mutex<bool>,
 }
 
 impl Source {
     fn new(members: &[(&str, u64)], runs: Vec<Run>) -> Self {
         let source = Self {
+            unread_in_files: Mutex::new(false),
             snap: Mutex::new(Snapshot {
                 seed: SEED.into(),
                 hops: 2,
@@ -91,6 +94,7 @@ impl Source {
                         mark: None,
                     },
                 )]),
+                whole: true,
                 ..Snapshot::default()
             }),
         };
@@ -106,6 +110,14 @@ impl Source {
             held.push(run.clone());
             *held = compact_runs(held).unwrap();
         }
+    }
+
+    fn set_whole(&self, whole: bool) {
+        self.snap.lock().unwrap().whole = whole;
+    }
+
+    fn add_member(&self, user: &str, hop: u64) {
+        self.snap.lock().unwrap().members.insert(user.into(), hop);
     }
 
     fn scopes(&self) -> BTreeMap<ScopeKey, Vec<Run>> {
@@ -130,6 +142,9 @@ impl IndexSource for Source {
                 .cloned()
                 .collect();
             self.add(&runs);
+        }
+        if !files.is_empty() && *self.unread_in_files.lock().unwrap() {
+            self.set_whole(false);
         }
         TakenIn {
             applied: vec![true; files.len()],
@@ -271,6 +286,139 @@ async fn the_first_flush_folds_then_changes_go_into_the_delta() {
     let recovered = nook.recover(&files, SEED).await.unwrap();
     assert!(recovered.hot_known);
     assert_eq!((recovered.gen, recovered.base_gen), (1, 1));
+}
+
+#[tokio::test]
+async fn hot_names_the_circle_only_once_it_is_read_and_again_when_it_moves() {
+    let files = MemoryFiles::default();
+    let source = Source::new(
+        &[(SEED, 0), ("ann", 1)],
+        vec![
+            follows(SEED, 0, 10, &[("ann", 5)]),
+            posts(SEED, 0, 10, &[7]),
+        ],
+    );
+    source.set_whole(false);
+    let nook = writer("nook");
+    let mut state = nook.recover(&files, SEED).await.unwrap();
+
+    // Ann is not read yet: no `hot` naming the seed alone, whose members pubky-app would take over the delta's.
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 1_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Delta);
+    assert!(bytes(&files, &hot()).await.is_none());
+
+    // Ann read: the next flush folds the whole circle.
+    source.add(&[follows("ann", 0, 12, &[]), posts("ann", 0, 12, &[11])]);
+    source.set_whole(true);
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Folded);
+    let named: Vec<String> = read(&files, &hot())
+        .await
+        .members
+        .into_iter()
+        .map(|member| member.user)
+        .collect();
+    assert_eq!(named, vec!["ann".to_owned(), SEED.to_owned()]);
+    assert_eq!(state.hot_members, Some(named.into_iter().collect()));
+
+    // A new post alone goes into the delta; a new member folds at once, so `hot` names them.
+    source.add(&[posts("ann", 12, 20, &[18])]);
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 3_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Delta);
+    source.add_member("bea", 2);
+    source.add(&[
+        follows("ann", 20, 30, &[("bea", 25)]),
+        posts("bea", 0, 9, &[4]),
+    ]);
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 4_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Folded);
+    assert!(read(&files, &hot())
+        .await
+        .members
+        .iter()
+        .any(|member| member.user == "bea"));
+    same(&loaded(&files).await, &source.scopes());
+
+    // Restarted, the Nook knows the members `hot` names: an unchanged circle folds nothing.
+    let mut recovered = nook.recover(&files, SEED).await.unwrap();
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut recovered, true, 5_000)
+        .await
+        .unwrap();
+    assert_ne!(flushed, Flushed::Folded);
+}
+
+#[tokio::test]
+async fn a_fold_stops_before_writing_when_the_shared_files_name_someone_not_read() {
+    let files = MemoryFiles::default();
+    let runs = vec![
+        follows(SEED, 0, 10, &[("ann", 5)]),
+        posts(SEED, 0, 10, &[7]),
+        follows("ann", 0, 12, &[]),
+        posts("ann", 0, 12, &[11]),
+    ];
+    let source = Source::new(&[(SEED, 0), ("ann", 1)], runs.clone());
+    let nook = writer("nook");
+    let mut state = nook.recover(&files, SEED).await.unwrap();
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 1_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Folded);
+    // Another device saves a delta: a fold takes it in.
+    let other = Source::new(&[(SEED, 0), ("ann", 1)], runs);
+    other.add(&[posts(SEED, 10, 20, &[15])]);
+    let device = writer("wb");
+    let mut device_state = device.recover(&files, SEED).await.unwrap();
+    assert_eq!(
+        device
+            .flush(&files, &other, SEED, &mut device_state, false, 2_000)
+            .await
+            .unwrap(),
+        Flushed::Delta
+    );
+    // The Nook's own change waits in its delta for the fold a day later.
+    source.add(&[posts("ann", 12, 20, &[18])]);
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 3_000)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Delta);
+    let before = bytes(&files, &hot()).await;
+
+    // The other device's delta names someone the reader has not read: the fold stops before writing anything.
+    *source.unread_in_files.lock().unwrap() = true;
+    let day = 24 * 60 * 60 * 1000;
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 3_000 + day)
+        .await
+        .unwrap();
+    // Its delta already holds every change: nothing written.
+    assert_eq!(flushed, Flushed::Unchanged);
+    assert!(state.fold_waits);
+    assert_eq!(bytes(&files, &hot()).await, before);
+
+    // Read whole again: the next flush folds.
+    source.set_whole(true);
+    *source.unread_in_files.lock().unwrap() = false;
+    let flushed = nook
+        .flush(&files, &source, SEED, &mut state, true, 4_000 + day)
+        .await
+        .unwrap();
+    assert_eq!(flushed, Flushed::Folded);
+    assert!(!state.fold_waits);
 }
 
 #[tokio::test]
