@@ -13,18 +13,17 @@ use tracing::info;
 /// then delete the batch cursor, so nothing of the batch feed is left in Redis.
 ///
 /// # What this does
-/// 1. Picks the homeserver its bound users trust the most: the users with a non-stale
-///    `HOSTED_BY` edge to it (an edge without `stale` is not stale), stubs and deleted users
-///    among them, ordered by the sum of their `trust` (0 when unset), then by their count, as
-///    the watcher orders homeservers. Stubs carry no trust, so binding fresh keys to another
-///    homeserver can't make that one the pick. A tie isn't broken.
-/// 2. Reads that homeserver's batch cursor from its RedisJSON key `Homeserver:<pk>`,
-///    `{"id": <pk>, "cursor": <cursor>}`, where the cursor is a JSON number or a digit string
-///    (see [`parse_batch_cursor`]). No other key is read and the keyspace is not scanned.
-/// 3. For every user with a non-stale `HOSTED_BY` edge to that homeserver, stub or deleted,
-///    sends `ZADD Sorted:Users:Homeservers:<user_id> GT <cursor> <pk>`: a missing cursor is
-///    added, a lower one raised, a higher one kept. Users with no edge, or bound to another
-///    homeserver, get nothing. Users are read in keyset pages, one Redis pipeline per page.
+/// 1. Picks the homeserver whose bound users (a non-stale `HOSTED_BY` edge, where an edge
+///    without `stale` is not stale; stubs and deleted users included) have the highest summed
+///    `trust` (0 when unset), then the most such users, as the watcher orders homeservers.
+///    Stubs carry no trust, so binding fresh keys to another homeserver can't make that one
+///    the pick. A tie isn't broken.
+/// 2. Reads that homeserver's batch cursor from its RedisJSON key `Homeserver:<pk>` (see
+///    [`parse_batch_cursor`]). No other key is read and the keyspace is not scanned.
+/// 3. For each of its bound users, in keyset pages with one Redis pipeline per page, sends
+///    `ZADD Sorted:Users:Homeservers:<user_id> GT <cursor> <pk>`: a missing cursor is added,
+///    a lower one raised, a higher one kept. Users with no edge, or bound to another
+///    homeserver, get nothing.
 /// 4. Once the last page has been written, deletes `Homeserver:<pk>`. No other key is deleted.
 ///
 /// With no bound user, or no `Homeserver:<pk>` key, it writes nothing and succeeds. A key of
@@ -50,11 +49,10 @@ use tracing::info;
 /// homeserver's whole history again.
 ///
 /// # Accepted gap
-/// A user who first enters the graph after this migration starts at cursor 0 on that
-/// homeserver, as ingest seeds every discovered user. The batch feed created a `:User` with
-/// each user's first indexed event, so this only affects a user whose every event failed into
-/// the retry queue. So does a user who, at migration time, has no edge to that homeserver or
-/// is bound to another one, and binds to it later, like any newly bound user.
+/// A user who first enters the graph, or binds to that homeserver, after this migration
+/// starts there at cursor 0, like any newly discovered or bound user. The batch feed created a
+/// `:User` with each user's first indexed event, so a user enters later only if their every
+/// event failed into the retry queue.
 pub struct PrimaryUserCursorsSeed1796922675;
 
 /// User ids read, and cursors written, per keyset page.
@@ -125,9 +123,8 @@ fn parse_batch_cursor(stored: &str, homeserver_id: &str) -> Result<u64, BatchCur
     })
 }
 
-/// The homeserver its bound users trust the most, and the number of its bound users: ordered
-/// by the summed `trust` of the users with a non-stale `HOSTED_BY` edge to it, then by their
-/// count, as `get_all_homeservers_with_active_users` orders them. `None` when no user is bound.
+/// The homeserver its bound users trust the most, with their count, ordered as
+/// `get_all_homeservers_with_active_users` orders homeservers. `None` when no user is bound.
 async fn most_trusted_homeserver() -> Result<Option<(String, i64)>, DynError> {
     let query = Query::new(
         "primary_user_cursors_seed_most_trusted_homeserver",
@@ -153,10 +150,9 @@ async fn batch_cursor(homeserver_id: &str) -> Result<Option<u64>, DynError> {
         .arg(batch_cursor_key(homeserver_id))
         .query_async(&mut conn)
         .await?;
-    match stored {
-        Some(stored) => Ok(Some(parse_batch_cursor(&stored, homeserver_id)?)),
-        None => Ok(None),
-    }
+    Ok(stored
+        .map(|stored| parse_batch_cursor(&stored, homeserver_id))
+        .transpose()?)
 }
 
 /// One keyset page of the ids of the users with a non-stale `HOSTED_BY` edge to
@@ -175,11 +171,11 @@ async fn bound_user_ids_page(homeserver_id: &str, after_id: &str) -> Result<Vec<
     .param("after_id", after_id)
     .param("limit", USER_PAGE_SIZE);
 
-    let mut user_ids = Vec::new();
-    for row in fetch_all_rows_from_graph(query).await? {
-        user_ids.push(row.get("id")?);
-    }
-    Ok(user_ids)
+    let rows = fetch_all_rows_from_graph(query).await?;
+    Ok(rows
+        .iter()
+        .map(|row| row.get("id"))
+        .collect::<Result<_, _>>()?)
 }
 
 /// Deletes `homeserver_id`'s batch cursor key, and no other key.
@@ -242,7 +238,7 @@ impl Migration for PrimaryUserCursorsSeed1796922675 {
         );
 
         let mut after_id = String::new();
-        let mut seeded: usize = 0;
+        let mut seeded = 0;
         loop {
             let user_ids = bound_user_ids_page(&homeserver_id, &after_id).await?;
             let Some(last_id) = user_ids.last() else {
@@ -404,13 +400,14 @@ mod tests {
         let ids: Vec<&str> = users.iter().map(String::as_str).collect();
         let cursors = UserHsCursor::read(&ids, &homeserver_id).await?;
 
-        let mut conn = get_redis_conn().await?;
-        for user_id in &ids {
-            redis::cmd("DEL")
-                .arg(sorted_key(&user_hs_cursor_key(user_id)))
-                .query_async::<()>(&mut conn)
-                .await?;
-        }
+        let keys: Vec<String> = ids
+            .iter()
+            .map(|user_id| sorted_key(&user_hs_cursor_key(user_id)))
+            .collect();
+        redis::cmd("DEL")
+            .arg(keys)
+            .query_async::<()>(&mut get_redis_conn().await?)
+            .await?;
         assert_eq!(cursors, vec![500, 500, 900]);
         Ok(())
     }
