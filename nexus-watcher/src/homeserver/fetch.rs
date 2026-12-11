@@ -8,6 +8,10 @@ pub(crate) const MAX_ERROR_BODY: usize = 4 * 1024;
 /// Max bytes for a JSON resource descriptor (user, post, tag, file meta, etc).
 pub(crate) const MAX_RESOURCE_SIZE: usize = 2 * 1024 * 1024;
 
+/// Max bytes for one `/events-stream` event. A homeserver writes at most ~4.2 KB: an older
+/// one's 4 096-byte path plus key, cursor and hash.
+pub(crate) const MAX_STREAM_EVENT_BYTES: usize = 16 * 1024;
+
 /// Max bytes for a homeserver `/events` response body.
 /// Worst case: 1 000 events × 4 160 bytes/line ≈ 4 MiB; 5 MiB gives headroom.
 pub(crate) const MAX_EVENTS_BODY: usize = 5 * 1024 * 1024;

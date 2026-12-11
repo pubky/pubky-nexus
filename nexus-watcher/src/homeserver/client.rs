@@ -15,6 +15,7 @@ use url::Url;
 
 use super::fetch::{
     fetch_capped, read_stream_capped, MAX_ERROR_BODY, MAX_EVENTS_BODY, MAX_RESOURCE_SIZE,
+    MAX_STREAM_EVENT_BYTES,
 };
 use super::{HsError, HsErrorKind, HsOp};
 use crate::events::EventType;
@@ -198,6 +199,7 @@ impl PubkyHomeserverClient {
             .add_users(vec![(user, Some(EventCursor::new(cursor)))])
             .map_err(HsErrorKind::from_sdk)?
             .limit(limit)
+            .max_event_bytes(MAX_STREAM_EVENT_BYTES)
             .path("/pub/")
             .subscribe()
             .await
@@ -212,7 +214,8 @@ impl PubkyHomeserverClient {
 /// the connection open once it has sent them is not waited for; one that has already sent
 /// more than asked is logged, and the excess dropped. Pubky uses SSE framing regardless of
 /// `EventStreamBuilder::live()`, so a failure after the response headers arrives as a
-/// stream item, which fails the read as a transport error.
+/// stream item, which fails the read as a transport error, an event over
+/// [`MAX_STREAM_EVENT_BYTES`] included.
 async fn read_user_events<S>(
     stream: &mut S,
     limit: u16,
