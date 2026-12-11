@@ -8,9 +8,9 @@ use nexus_common::types::DynError;
 use serde_json::Value;
 use tracing::info;
 
-/// Hand the retired `/events/` batch feed's cursor to every user, so the per-user reads pick
-/// up where the batch feed stopped instead of reading the primary homeserver's users from 0,
-/// then delete the batch cursor, so nothing of the batch feed is left in Redis.
+/// Hand the retired `/events/` batch feed's cursor to the users bound to the primary
+/// homeserver, so their per-user reads pick up where the batch feed stopped instead of
+/// reading from 0, then delete the batch cursor, so nothing of the batch feed is left in Redis.
 ///
 /// # What this does
 /// 1. Picks the homeserver whose bound users (a non-stale `HOSTED_BY` edge, where an edge
