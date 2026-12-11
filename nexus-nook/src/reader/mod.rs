@@ -350,8 +350,7 @@ impl State {
         let mut work = users;
         while let Some(user) = work.pop() {
             for person in self.store.recircle(&user) {
-                let home = home_of(&self.store, &person);
-                self.place(&person, home);
+                self.place_from_indexes(&person);
                 let caught_up = self
                     .people
                     .get(&person)
@@ -434,6 +433,16 @@ impl State {
         });
         if newer {
             known.resolved = Some(resolved);
+        }
+    }
+
+    /// Places `person` where the indexes hold them (`home_of`), with the newest lookup an index recorded of them: a user
+    /// whose own files never named their homeserver still writes it once another user's did.
+    fn place_from_indexes(&mut self, person: &str) {
+        let home = home_of(&self.store, person);
+        self.place(person, home);
+        if let Some(resolved) = resolved_of(&self.store, person) {
+            self.note_resolved(person, resolved);
         }
     }
 
@@ -680,8 +689,7 @@ impl NookReader {
             .unwrap_or_default();
         let mut touched = vec![seed.clone()];
         for person in circle {
-            let home = home_of(&state.store, &person);
-            state.place(&person, home);
+            state.place_from_indexes(&person);
             let caught_up = state
                 .people
                 .get(&person)
@@ -1179,6 +1187,40 @@ impl NookReader {
         }
     }
 
+    /// Looks `person` up in PKARR and places them by it, recording the lookup for the files written. Returns the
+    /// homeserver they are read on after it: the one the record names, unless an index named a newer one.
+    async fn look_up(&self, person: &str, user: &PublicKey) -> Result<String, ReaderError> {
+        let record = self
+            .client
+            .resolve_own_record(user)
+            .await
+            .map_err(|error| ReaderError::Person(format!("resolving {person}: {error}")))?;
+        let Some(homeserver) = record.homeserver() else {
+            return Err(ReaderError::Person(format!(
+                "{person} publishes no homeserver"
+            )));
+        };
+        let signed_at = record.stored().map_or(0, |stored| {
+            u64::try_from(stored.timestamp / 1000).unwrap_or(0)
+        });
+        let homeserver = homeserver.to_string();
+        let mut state = self.state();
+        state.place(person, Some((homeserver.clone(), signed_at)));
+        state.note_resolved(
+            person,
+            Resolved {
+                homeserver: homeserver.clone(),
+                signed_at,
+                resolved_at: u64::try_from(now_micros() / 1000).unwrap_or(0),
+            },
+        );
+        Ok(state
+            .people
+            .get(person)
+            .and_then(|known| known.homeserver.clone())
+            .unwrap_or(homeserver))
+    }
+
     /// Reads a person seen for the first time as pubky-app's crawler does: their graph whole, their activity newest
     /// first back to the window's start. A homeserver or person backing off is left for a later round; a failure backs
     /// them off as the loop would.
@@ -1186,43 +1228,24 @@ impl NookReader {
         let user: PublicKey = person
             .parse()
             .map_err(|_| ReaderError::Person(format!("{person} is not a public key")))?;
-        let known_home = {
+        let (known_home, looked_up) = {
             let state = self.state();
-            state
-                .people
-                .get(person)
-                .and_then(|known| known.homeserver.clone())
+            state.people.get(person).map_or((None, false), |known| {
+                (known.homeserver.clone(), known.resolved.is_some())
+            })
         };
         let homeserver = match known_home {
-            Some(homeserver) => homeserver,
-            None => {
-                let record = self
-                    .client
-                    .resolve_own_record(&user)
-                    .await
-                    .map_err(|error| ReaderError::Person(format!("resolving {person}: {error}")))?;
-                let Some(homeserver) = record.homeserver() else {
-                    return Err(ReaderError::Person(format!(
-                        "{person} publishes no homeserver"
-                    )));
-                };
-                let signed_at = record.stored().map_or(0, |stored| {
-                    u64::try_from(stored.timestamp / 1000).unwrap_or(0)
-                });
-                let homeserver = homeserver.to_string();
-                let mut state = self.state();
-                state.place(person, Some((homeserver.clone(), signed_at)));
-                state.note_resolved(
-                    person,
-                    Resolved {
-                        homeserver: homeserver.clone(),
-                        signed_at,
-                        resolved_at: u64::try_from(now_micros() / 1000).unwrap_or(0),
-                    },
-                );
-                drop(state);
-                homeserver
-            }
+            Some(homeserver) if looked_up => homeserver,
+            // Known only from where an index holds their graph: look them up once, so the files written name where to
+            // fetch them from, and read on where they are known if the lookup fails.
+            Some(homeserver) => match self.look_up(person, &user).await {
+                Ok(now) => now,
+                Err(error) => {
+                    debug!(person, %error, "Lookup failed; reading on the homeserver the indexes name");
+                    homeserver
+                }
+            },
+            None => self.look_up(person, &user).await?,
         };
         if self.hs_backoff.should_skip(&homeserver) || self.not_found.consume_skip(&user).await {
             debug!(
@@ -1858,6 +1881,14 @@ fn targets_of(body: &[u8]) -> Vec<String> {
         .filter_map(|uri| uri.strip_prefix("pubky://")?.split('/').next())
         .map(str::to_owned)
         .collect()
+}
+
+/// The newest lookup of `person` any index recorded, by when the PKARR record it read was signed.
+fn resolved_of(store: &IndexStore, person: &str) -> Option<Resolved> {
+    store
+        .users_of(person)
+        .filter_map(|seed| store.get(seed)?.index.resolved.get(person).cloned())
+        .max_by_key(|resolved| (resolved.signed_at, resolved.resolved_at))
 }
 
 /// The homeserver a person is read on, from the indexes, with when the PKARR record naming it was signed (ms): the
@@ -3035,6 +3066,31 @@ mod tests {
             "the seed was never looked up here: {:?}",
             snapshot.resolved
         );
+    }
+
+    /// A lookup one user's files recorded reaches the files of another user whose circle holds the same person.
+    #[tokio::test]
+    async fn a_lookup_one_users_files_recorded_reaches_another_users_files() {
+        use crate::writer::IndexSource;
+        let reader = reader(Scripted::new(TIMEOUT));
+        let (alice, bob, carol, hs) = (key(), key(), key(), key());
+        let recorded = Resolved {
+            homeserver: hs.clone(),
+            signed_at: 5,
+            resolved_at: 6,
+        };
+        let mut index = UserIndex::empty(&alice);
+        index
+            .add_runs(&[follows(&alice, &hs, 5, &[&carol])])
+            .unwrap();
+        index.resolved.insert(carol.clone(), recorded.clone());
+        reader.add_user(index).await;
+        let mut index = UserIndex::empty(&bob);
+        index.add_runs(&[follows(&bob, &hs, 5, &[&carol])]).unwrap();
+        reader.add_user(index).await;
+
+        let snapshot = reader.snapshot(&bob).unwrap();
+        assert_eq!(snapshot.resolved.get(&carol), Some(&recorded));
     }
 
     /// A homeserver serving the same full page again stops the catch-up instead of filling memory.
