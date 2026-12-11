@@ -13,6 +13,7 @@
 pub mod config;
 pub mod enroll;
 pub mod homeserver;
+pub mod inbox;
 pub mod index;
 pub mod reader;
 pub mod schedule;
@@ -148,6 +149,8 @@ impl Nook {
 pub struct Indexing {
     pub reader: Arc<NookReader>,
     pub scheduler: Arc<Scheduler<NookReader>>,
+    /// Each user's inbox receiver, which works while the scheduler holds their indexer lock.
+    pub inbox: Arc<inbox::Receivers>,
 }
 
 impl Indexing {
@@ -179,7 +182,12 @@ impl Indexing {
         let reader = Arc::new(NookReader::new(client, reader_options, HOPS));
         let writer = Arc::new(Writer::new(writer_id, WriterOptions::default()));
         let scheduler = Arc::new(Scheduler::new(writer, reader.clone(), schedule_options));
-        Self { reader, scheduler }
+        let inbox = Arc::new(inbox::Receivers::new(reader.clone(), scheduler.clone()));
+        Self {
+            reader,
+            scheduler,
+            inbox,
+        }
     }
 
     /// Starts indexing `seed`, whose folder `files` reads and writes: their saved index is loaded, the reader reads
@@ -199,6 +207,7 @@ impl Indexing {
     /// Stops indexing `seed`: the scheduler stops writing their folder, and the reader drops their index and the
     /// people only their circle held.
     pub async fn remove_user(&self, seed: &str) {
+        self.inbox.stop(seed);
         self.scheduler.remove_user(seed);
         self.reader.remove_user(seed).await;
     }
@@ -210,6 +219,8 @@ impl Indexing {
         tokio::join!(
             async {
                 self.reader.run(shutdown).await;
+                // No ping is handled past here: one not acknowledged is fetched again after a restart.
+                self.inbox.stop_all();
                 let _ = stop.send(true);
             },
             self.scheduler.run(scheduler_shutdown)

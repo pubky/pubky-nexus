@@ -44,8 +44,9 @@ use tracing::{debug, info, warn};
 
 pub use clock::{Clock, CLOCK_SKEW_MICROS};
 pub use runs::{
-    dated_micros, group_of, is_post_version, is_tag, leaf_runs, post_folder, post_micros,
-    post_target, run_of, ACTIVITY_GROUP, ACTIVITY_PATHS, GRAPH_PATHS, PROFILE_PATH, SOCIAL_PATHS,
+    dated_micros, group_of, is_post_version, is_tag, leaf_runs, post_folder, post_id_of,
+    post_micros, post_target, run_of, ACTIVITY_GROUP, ACTIVITY_PATHS, GRAPH_PATHS, POSTS_PREFIX,
+    PROFILE_PATH, SOCIAL_PATHS,
 };
 
 use crate::index::layout::{is_leaf_group, post_leaf, PROFILE_LEAF};
@@ -74,8 +75,8 @@ pub struct ReaderOptions {
     pub window_max_entries: usize,
     /// Most paths a person's window holds, as pubky-app caps it.
     pub window_max_paths: usize,
-    /// Whether outsiders' posts that the circle's posts reply to or embed are saved as pubky-app's leaf scopes. Off
-    /// until pubky-app's loader takes files holding leaves: today it refuses the whole file.
+    /// Whether outsiders' posts that the circle's posts reply to or embed, and those inbox pings announce, are saved as
+    /// pubky-app's leaf scopes. The Nook's config turns it on by default; tests pick.
     pub leaves: bool,
 }
 
@@ -183,6 +184,10 @@ struct LeafRead {
     users: Vec<(String, i64)>,
     read: Result<(String, Vec<HsStreamEvent>), ReaderError>,
 }
+
+/// How many of a sender's newest post events an inbox ping reads: a newer ping replaces an older one, so the posts the
+/// older one announced are found here.
+pub const PING_POSTS: u16 = 20;
 
 /// Most outsiders' posts one round reads as leaves.
 const MAX_LEAVES_PER_ROUND: usize = 50;
@@ -909,6 +914,125 @@ impl NookReader {
                 self.leaf_read(done);
             }
         }
+    }
+
+    /// Handles an inbox ping `sender` sent `user` (N9): reads the sender's [`PING_POSTS`] newest post events and the post
+    /// `hint` names, and saves those that reply to, embed or mention the user as leaves (each with the sender's
+    /// profile), noted soon for the scheduler. How many new posts were found is returned; 0 for a sender in the user's
+    /// circle, whom the circle reads anyway, or when every post is saved already. An error (the sender's homeserver can't be reached) leaves the ping to try again.
+    pub async fn take_ping(
+        &self,
+        user: &str,
+        sender: &str,
+        hint: Option<&str>,
+    ) -> Result<usize, ReaderError> {
+        {
+            let state = self.state();
+            if !self.options.leaves
+                || sender == user
+                || state.store.get(user).is_none()
+                || state.hop(user, sender).is_some()
+            {
+                return Ok(0);
+            }
+        }
+        let key: PublicKey = sender
+            .parse()
+            .map_err(|_| ReaderError::Person(format!("{sender} is not a public key")))?;
+        let known = self
+            .state()
+            .people
+            .get(sender)
+            .and_then(|person| person.homeserver.clone());
+        let homeserver = match known {
+            Some(homeserver) => homeserver,
+            None => self
+                .client
+                .resolve_own_record(&key)
+                .await
+                .map_err(|error| ReaderError::Person(format!("resolving {sender}: {error}")))?
+                .homeserver()
+                .ok_or_else(|| ReaderError::Person(format!("{sender} publishes no homeserver")))?
+                .to_string(),
+        };
+        let hs = PubkyId::try_from(homeserver.as_str())
+            .map_err(|_| ReaderError::Person(format!("{homeserver} is not a homeserver key")))?;
+        // The newest version of each post: the sender's newest post events, then the hinted post's if it is older.
+        let mut versions: BTreeMap<String, String> = BTreeMap::new();
+        let newest = |events: Vec<HsStreamEvent>, versions: &mut BTreeMap<String, String>| {
+            for event in events {
+                if event.event_type != EventType::Put {
+                    continue;
+                }
+                if let Some(id) = post_id_of(event.path()) {
+                    versions
+                        .entry(id.to_owned())
+                        .or_insert_with(|| event.path().to_owned());
+                }
+            }
+        };
+        let read = self
+            .client
+            .events_under(
+                &hs,
+                &[(key.clone(), None)],
+                &[POSTS_PREFIX],
+                PING_POSTS,
+                true,
+            )
+            .await?;
+        if let Some((_, page)) = read.users.into_iter().next() {
+            newest(page?, &mut versions);
+        }
+        let hinted = hint
+            .and_then(post_target)
+            .filter(|(author, id)| author == sender && !versions.contains_key(id));
+        if let Some((_, id)) = hinted {
+            let folder = post_folder(&id);
+            let read = self
+                .client
+                .events_under(&hs, &[(key.clone(), None)], &[folder.as_str()], 1, true)
+                .await?;
+            if let Some((_, page)) = read.users.into_iter().next() {
+                newest(page?, &mut versions);
+            }
+        }
+        let mut asks = Vec::new();
+        for (post_id, path) in versions {
+            let Ok(resource) = PubkyResource::new(key.clone(), &path) else {
+                continue;
+            };
+            let body = match self.client.get_resource(&hs, &resource).await {
+                Ok(body) => body,
+                Err(error) => {
+                    debug!(sender, path, %error, "Reading a pinged post failed");
+                    continue;
+                }
+            };
+            if !(targets_of(&body).iter().any(|target| target == user) || mentions(&body, user)) {
+                continue;
+            }
+            let pointed_at = dated_micros(&path).unwrap_or_else(now_micros);
+            // A post saved already only moves its date: a sender pinging again saves nothing twice.
+            if self
+                .date_held(sender, &post_id, vec![(user.to_owned(), pointed_at)])
+                .is_empty()
+            {
+                continue;
+            }
+            asks.push(LeafAsk {
+                author: sender.to_owned(),
+                post_id,
+                user: user.to_owned(),
+                pointed_at,
+            });
+        }
+        let found = asks.len();
+        if found > 0 {
+            self.read_leaves_of(asks).await;
+        }
+        debug!(user, sender, found, "Inbox ping handled");
+        Ok(found)
     }
 
     /// Of `users`, those whose index lacks the leaf of `author`'s post `post_id`; for the rest its date moves on.
@@ -1872,6 +1996,20 @@ fn posts_of(body: &[u8]) -> Vec<(String, String)> {
 
 /// The authors of what a post or tag body points at: a post's parent and embed, a tag's target. Social v1 gives each
 /// as a `pubky://<author>/...` URI; the older posts' embed is an object holding one.
+/// Whether a post's `content` mentions `user`, as pubky-app writes a mention: `pubky<key>` or `pk:<key>`.
+fn mentions(body: &[u8], user: &str) -> bool {
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice::<serde_json::Value>(body)
+    else {
+        return false;
+    };
+    fields
+        .get("content")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|content| {
+            content.contains(&format!("pubky{user}")) || content.contains(&format!("pk:{user}"))
+        })
+}
+
 fn targets_of(body: &[u8]) -> Vec<String> {
     let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice::<serde_json::Value>(body)
     else {
@@ -2844,6 +2982,23 @@ mod tests {
         assert_eq!(targets_of(tag.to_string().as_bytes()), vec![alice]);
         assert!(targets_of(b"not json").is_empty());
         assert!(targets_of(br#"{"parent": "https://example.com/x"}"#).is_empty());
+    }
+
+    /// A post mentions a user as pubky-app writes a mention, in its content: `pubky<key>` or `pk:<key>`.
+    #[test]
+    fn a_mention_is_found_in_the_content() {
+        let alice = key();
+        let post = |content: String| {
+            serde_json::json!({ "content": content, "kind": "short" }).to_string()
+        };
+        assert!(mentions(
+            post(format!("hi pubky{alice}!")).as_bytes(),
+            &alice
+        ));
+        assert!(mentions(post(format!("hi pk:{alice}")).as_bytes(), &alice));
+        assert!(!mentions(post(format!("hi {alice}")).as_bytes(), &alice));
+        assert!(!mentions(post("hi".into()).as_bytes(), &alice));
+        assert!(!mentions(b"not json", &alice));
     }
 
     /// A reply by someone two hops out is soon for the user it answers once its body is read; one to someone else

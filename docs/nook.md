@@ -43,14 +43,16 @@ this page gets fixed.
 3. **Write.** The Nook writes its own delta and folds `hot` and the packs, in the version 6 format. With `leaves = true`,
    when someone the user follows replies to or embeds a post of someone in no circle, the Nook reads that post and
    its author's profile and saves them as pubky-app's leaf scopes (`post:<id>`, `profile`), so a device shows the
-   reply with what it answers. A leaf stays while the post pointing at it is inside the 30-day window. Leaves are off
-   by default: pubky-app's loader refuses a file holding them until A1b teaches it to take them.
+   reply with what it answers. A leaf stays while the post pointing at it is inside the 30-day window. Leaves are on
+   by default since pubky-app's loader takes them (A1b).
 4. **Load.** A device loads the files and fetches what it shows. A device that can't take the indexer lock
    (`indexer.lock`, held by the Nook) only reads the files; one that gets it crawls as it does today.
-5. **Strangers.** Someone outside the circle who replies to the user pings the user's inbox,
-   `/priv/app.pubky/v1/index/.inbox`. Whoever holds the indexer lock is the one receiver: the Nook fetches the ping,
-   reads the sender's recent writes, keeps only what points at the user, then acknowledges it. A ping is only a hint
-   (a sender's newer ping replaces the older one), and pings not acknowledged before a restart are fetched again.
+5. **Strangers.** Someone outside the circle who replies to, reposts or mentions the user pings the user's inbox,
+   `/priv/app.pubky/v1/index/` (its marker `.inbox`), with the new post's `pubky://` link as the payload. Whoever
+   holds the indexer lock is the one receiver: the Nook long-polls the inbox, reads the sender's 20 newest posts and
+   the linked one, saves those that point at the user as leaves (with the sender's profile), and acknowledges the
+   ping once the folder holds them. A ping is only a hint (a sender's newer ping replaces the older one). A ping whose
+   sender can't be read stays pending and is fetched again, as are pings not acknowledged before a restart.
 
 ## The index format
 
