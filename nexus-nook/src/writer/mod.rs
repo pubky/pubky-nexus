@@ -101,6 +101,9 @@ pub struct Snapshot {
     pub clocks: BTreeMap<String, Clock>,
     /// Leaves the source dropped that the files may still hold: a fold is due, and rewrites the files of their authors.
     pub dropped: BTreeSet<ScopeKey>,
+    /// Every member is read: their graph whole, their activity to the window. Only then may `hot` name the circle, as
+    /// pubky-app folds only after a scope sync, since its loader takes `hot`'s members over any delta's.
+    pub whole: bool,
 }
 
 impl Snapshot {
@@ -168,6 +171,9 @@ pub struct SavedState {
     pub sent: KnownScopes,
     /// Whether the Nook found `hot`: a fold that then finds it missing cannot read it.
     pub hot_known: bool,
+    /// The members `hot` names, when known. pubky-app's loader takes them over any delta's, so a circle that changed
+    /// since is folded: a new follow in the delta alone would reach no device.
+    pub hot_members: Option<BTreeSet<String>>,
 }
 
 /// What a flush did.
@@ -253,6 +259,12 @@ impl Writer {
         match read_file(files, &hot, seed, |part| matches!(part, Part::Hot { .. })).await {
             ReadFile::File(file, _) => {
                 state.hot_known = true;
+                state.hot_members = Some(
+                    file.members
+                        .iter()
+                        .map(|member| member.user.clone())
+                        .collect(),
+                );
                 if let Part::Hot { folded, .. } = &file.part {
                     if let Some(mine) = folded.iter().find(|folded| folded.writer == self.writer_id)
                     {
@@ -303,7 +315,12 @@ impl Writer {
         } else {
             Some(encode(&model)?)
         };
+        let circle_moved = state
+            .hot_members
+            .as_ref()
+            .is_some_and(|named| !named.iter().eq(snap.members.keys()));
         let due = !state.hot_known
+            || circle_moved
             || !snap.dropped.is_empty()
             || bytes
                 .as_ref()
@@ -311,7 +328,8 @@ impl Writer {
             || state
                 .since
                 .is_some_and(|since| now.saturating_sub(since) >= FOLD_AGE_MS);
-        if may_fold && due {
+        // Before the circle is read, `hot` would name the seed alone and hide the delta's members from every device.
+        if may_fold && due && snap.whole {
             let fold = Fold {
                 writer: self,
                 files,
@@ -887,6 +905,7 @@ impl Fold<'_> {
             }
         }
         let snap = self.snapshot()?;
+        let named: BTreeSet<String> = snap.members.keys().cloned().collect();
         let whole_hot = if next == 0 {
             match whole {
                 Some(whole) if !reshard && shards == 0 => Some(whole),
@@ -982,6 +1001,11 @@ impl Fold<'_> {
             base,
             sent: KnownScopes::new(),
             hot_known: true,
+            hot_members: if next == 0 {
+                Some(named)
+            } else {
+                state.hot_members.clone()
+            },
         })
     }
 

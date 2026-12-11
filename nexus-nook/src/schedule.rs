@@ -459,6 +459,7 @@ impl<S: Changes + 'static> Scheduler<S> {
                 }
                 slot.flushing = false;
                 slot.state = state;
+                let ended = result.is_ok();
                 match result {
                     Ok(Flushed::Unchanged) => {}
                     Ok(flushed) => {
@@ -480,9 +481,11 @@ impl<S: Changes + 'static> Scheduler<S> {
                         slot.dirty = Some((urgency, Instant::now()));
                     }
                 }
-                // A folder still without `hot` (the fold stopped, or could not list) is folded again later.
+                // A folder still without `hot` is folded again: soon while the reader has yet to read the whole circle,
+                // which no change may announce (a user with no data), later when the fold itself stopped.
                 if !slot.state.hot_known && slot.dirty.is_none() {
-                    slot.dirty = Some((Urgency::Later, Instant::now()));
+                    let urgency = if ended { Urgency::Soon } else { Urgency::Later };
+                    slot.dirty = Some((urgency, Instant::now()));
                 }
             }
             Done::Locked {

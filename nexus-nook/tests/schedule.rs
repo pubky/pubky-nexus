@@ -89,6 +89,7 @@ impl Source {
                         mark: None,
                     },
                 )]),
+                whole: true,
                 ..Snapshot::default()
             }),
             changes: Mutex::new(HashMap::new()),

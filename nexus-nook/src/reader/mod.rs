@@ -2082,7 +2082,11 @@ impl crate::writer::IndexSource for NookReader {
                 ))
             })
             .collect();
+        let whole = members
+            .keys()
+            .all(|user| state.people.get(user).is_some_and(|known| known.caught_up));
         Some(crate::writer::Snapshot {
+            whole,
             dropped: state.leaf_dropped.get(seed).cloned().unwrap_or_default(),
             seed: seed.to_owned(),
             hops: state.store.hops(),
