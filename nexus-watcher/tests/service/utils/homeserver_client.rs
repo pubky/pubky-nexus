@@ -14,6 +14,10 @@ type UserEventsResult = Result<Vec<HsStreamEvent>, HsErrorKind>;
 /// [`HomeserverClient`] that serves scripted answers, without a network.
 #[derive(Default)]
 pub struct MockHomeserverClient {
+    /// Event lines a test scripts for [`Self::lines`], which a test's own reader hands to the
+    /// handler one by one. No client call serves them.
+    lines: Vec<String>,
+
     /// User event batches returned in fetch order.
     /// Useful when user ordering is not important and tests only care about processor flow.
     events: Mutex<VecDeque<UserEventsResult>>,
@@ -47,14 +51,14 @@ pub struct MockHomeserverClient {
 }
 
 impl MockHomeserverClient {
-    /// Lines of a homeserver's `/events/` feed, which the client no longer reads.
-    ///
-    /// # Panics
-    ///
-    /// Always: no processor would read these lines, so a test that scripts them would run
-    /// no event and could pass without testing anything. It fails here instead.
-    pub fn with_lines(self, _lines: Vec<String>) -> Self {
-        panic!("MockHomeserverClient::with_lines: the `/events/` feed it scripted is gone");
+    pub fn with_lines(mut self, lines: Vec<String>) -> Self {
+        self.lines = lines;
+        self
+    }
+
+    /// The event lines scripted with [`Self::with_lines`], in order.
+    pub fn lines(&self) -> &[String] {
+        &self.lines
     }
 
     pub fn with_events(mut self, events: Vec<Vec<HsStreamEvent>>) -> Self {
@@ -72,11 +76,6 @@ impl MockHomeserverClient {
             .into_iter()
             .map(|(user_id, events)| (user_id, Ok(events)))
             .collect();
-        self
-    }
-
-    pub fn with_user_results(mut self, results: Vec<(String, UserEventsResult)>) -> Self {
-        *self.user_events.get_mut() = results.into_iter().collect();
         self
     }
 

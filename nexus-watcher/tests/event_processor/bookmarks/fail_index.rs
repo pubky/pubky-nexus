@@ -40,7 +40,7 @@ async fn test_homeserver_bookmark_without_user() -> Result<()> {
 
     // In that case, that user will act as a NotSyncUser or user not registered in pubky.app
     // It will not have a profile.json
-    test.register_user(&shadow_user_kp).await?;
+    test.register_user_unknown_to_nexus(&shadow_user_kp).await?;
 
     // Create a bookmark content
     let bookmark = PubkyAppBookmark {

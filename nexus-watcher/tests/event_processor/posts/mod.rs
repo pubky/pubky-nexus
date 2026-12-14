@@ -40,7 +40,6 @@ mod repost;
 mod repost_collection_notification;
 mod repost_notification;
 mod retry_all;
-mod retry_post;
 mod retry_reply;
 mod retry_repost;
 mod tagged_pagination;

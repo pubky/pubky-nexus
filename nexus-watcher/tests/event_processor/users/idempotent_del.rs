@@ -1,4 +1,4 @@
-use crate::event_processor::users::utils::find_user_details;
+use crate::event_processor::users::utils::{find_user_details, unbind_user};
 use crate::event_processor::utils::watcher::WatcherTest;
 use anyhow::Result;
 use nexus_common::models::user::UserSearch;
@@ -24,9 +24,12 @@ async fn test_user_del_idempotent() -> Result<()> {
         status: None,
     };
     let user_id = test.create_user(&user_kp, &user).await?;
+    // No relationship at all: not even the homeserver mapping of a user Nexus reads
+    unbind_user(&user_id).await?;
+    let user_pubky = PubkyId::from(user_kp.public_key());
 
-    // Delete through event processor (normal flow — everything succeeds)
-    test.cleanup_user(&user_kp).await?;
+    // Delete (normal flow — everything succeeds)
+    user::del(user_pubky.clone()).await?;
 
     // Verify clean state after deletion
     let user_details_result = find_user_details(&user_id).await;
@@ -36,7 +39,6 @@ async fn test_user_del_idempotent() -> Result<()> {
     );
 
     // Simulate retry: call del() directly — graph node is gone so expect SkipIndexing
-    let user_pubky = PubkyId::from(user_kp.public_key());
     let result = user::del(user_pubky).await;
     assert!(
         matches!(result, Err(EventProcessorError::SkipIndexing)),
@@ -72,6 +74,8 @@ async fn test_user_del_graph_last_recovery() -> Result<()> {
         status: None,
     };
     let user_id = test.create_user(&user_kp, &user).await?;
+    // No relationship at all: not even the homeserver mapping of a user Nexus reads
+    unbind_user(&user_id).await?;
 
     // Sanity: verify everything is set up
     let user_details = find_user_details(&user_id).await;

@@ -1,13 +1,15 @@
 key_based_events_limit = 50
-# Maximum number of homeservers indexed per run; 0 stops all indexing.
-monitored_homeservers_limit = 50
-external_hs_monitoring_interval_ms = 5000
+user_poll_interval_ms = 5000
+user_idle_poll_interval_ms = 300000
+user_tasks_sync_interval_ms = 10000
 hs_resolver_interval_ms = 10000
-# Initial backoff duration (in seconds) after the first failure of a homeserver
+# Initial backoff duration (in seconds) after a failed read of a user's events
 initial_backoff_secs = 60
-# Maximum backoff duration (in seconds) for a failing homeserver
+# Maximum backoff duration (in seconds) for a user whose reads keep failing
 max_backoff_secs = 3600
 # User public key to trust for moderating content (test user key, change as needed)
+# The moderator is read like any user: its tags take effect once it is bound to a homeserver,
+# and a takedown can wait up to user_idle_poll_interval_ms to be read.
 moderation_id = "uo7jgkykft4885n8cruizwy6khw71mnu5pq3ay9i8pw1ymcn85ko"
 # Users to ingest at start, after the moderator (not the trust-rank seed). A key not
 # yet in the graph is looked up in PKARR at each start. Example:

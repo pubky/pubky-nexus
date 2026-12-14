@@ -1,8 +1,8 @@
 mod hs_mapping;
-mod key_based;
+mod user;
 
 pub(crate) use hs_mapping::HsMapping;
-pub use key_based::KeyBasedEventProcessor;
+pub use user::{ReadOutcome, UserEventProcessor, RATE_LIMITED_FETCH_ATTEMPTS};
 
 use std::{fmt::Display, future::Future, sync::Arc, time::Duration};
 
@@ -10,34 +10,14 @@ use crate::errors::EventProcessorError;
 use crate::events::retry::RetryScheduler;
 use crate::events::Event;
 use crate::events::EventHandler;
-use crate::service::SLOW_RUN_THRESHOLD;
 use pubky_social_specs::PubkyId;
 use tracing::{debug, error, warn, Instrument};
-
-/// How a run of an event processor ended when it did not fail.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunOutcome {
-    /// The run ended without failing or spending its budget: it did the work it found, or
-    /// stopped early for shutdown.
-    Completed,
-    /// The run stopped at its budget with work left, keeping the cursors it reached. Not an
-    /// event failure: nothing is retried. See [`KeyBasedEventProcessor::budget`].
-    BudgetSpent,
-}
 
 /// Possible error types of an event processor run
 #[derive(Debug)]
 pub enum RunError {
     Internal(EventProcessorError),
     Panicked,
-    /// The run stopped at its budget, see [`RunOutcome::BudgetSpent`]
-    BudgetSpent,
-}
-
-impl RunError {
-    pub fn is_panic(&self) -> bool {
-        matches!(self, RunError::Panicked)
-    }
 }
 
 impl std::error::Error for RunError {}
@@ -47,30 +27,18 @@ impl Display for RunError {
         match self {
             RunError::Internal(err) => write!(f, "Internal error: {err}"),
             RunError::Panicked => write!(f, "Execution panicked"),
-            RunError::BudgetSpent => write!(f, "Run budget spent"),
         }
     }
 }
 
-/// Asynchronous event processor interface for the Watcher service.
-///
-/// This trait represents a component that can process events asynchronously and can be
-/// gracefully shut down through a watch channel.
-///
-/// # Implementation Notes
-/// - Implementors should regularly check the `shutdown_rx` channel for shutdown signals
-///   and terminate gracefully when received
-/// - The method returns an `EventProcessorError` to allow for typed error handling across
-///   different processor implementations
+/// What a reader of a homeserver's events does with each event: hand it to the event handler,
+/// and stop on, drop or queue a failure.
 #[async_trait::async_trait]
 pub trait TEventProcessor: Send + Sync + 'static {
     /// Returns the event handler used to process events.
     ///
     /// This allows for flexible event handling implementations, including mocked versions for testing.
     fn event_handler(&self) -> &Arc<dyn EventHandler>;
-
-    /// Returns a short service label for monitoring and tracing spans (e.g. `KeyBasedEventProcessor`).
-    fn instance_name(&self) -> &'static str;
 
     /// Returns the retry scheduler used by [`Self::handle_error`] to enqueue failed
     /// events for later retry. Returns `None` for a processor that queues no retries, as the
@@ -84,42 +52,26 @@ pub trait TEventProcessor: Send + Sync + 'static {
     /// it queues carries it as the origin homeserver.
     fn homeserver_id(&self) -> &PubkyId;
 
-    /// Runs [`Self::run_internal`] on its own task, and waits for it to end: see
-    /// [`run_on_own_task`].
-    async fn run(self: Arc<Self>) -> Result<(), RunError> {
-        let slow_run_threshold = self.slow_run_threshold().unwrap_or(SLOW_RUN_THRESHOLD);
-        let instance_name = self.instance_name();
-        let homeserver_id = self.homeserver_id().clone();
-        run_on_own_task(
-            instance_name,
-            Some(&homeserver_id),
-            slow_run_threshold,
-            self.run_internal(),
-        )
-        .await
-    }
-
-    /// Runs the event processor asynchronously.
-    ///
-    /// Returns how the run ended, or `Err(EventProcessorError)` on failure.
-    async fn run_internal(self: Arc<Self>) -> Result<RunOutcome, EventProcessorError>;
-
-    /// How long a run of this event processor may take before it is logged as slow.
-    ///
-    /// If not set, the [`SLOW_RUN_THRESHOLD`] is applied.
-    fn slow_run_threshold(&self) -> Option<Duration> {
-        None
-    }
-
     /// Handles an error of event processing from event processing (e.g. logging, scheduling retries).
     ///
-    /// Called in the event processing loop.
+    /// Called in the event processing loop. By default [`Self::stop_or_queue`] decides; a
+    /// processor that stops its batch on more errors overrides this.
     ///
     /// Returns:
     /// - `Ok(())` - Continue processing the batch (errors not worth retrying are dropped, the
     ///   rest are queued for retry)
     /// - `Err(e)` - Stop processing and return error (for errors that should not be retried right now)
     async fn handle_error(
+        &self,
+        event: &Event,
+        error: EventProcessorError,
+    ) -> Result<(), EventProcessorError> {
+        self.stop_or_queue(event, error).await
+    }
+
+    /// Stops the batch on an error that should not be retried right now, drops one not worth
+    /// retrying, and queues the rest for retry.
+    async fn stop_or_queue(
         &self,
         event: &Event,
         error: EventProcessorError,
@@ -202,7 +154,7 @@ pub(crate) async fn run_on_own_task(
     instance_name: &'static str,
     homeserver: Option<&PubkyId>,
     slow_run_threshold: Duration,
-    run_internal: impl Future<Output = Result<RunOutcome, EventProcessorError>> + Send + 'static,
+    run_internal: impl Future<Output = Result<(), EventProcessorError>> + Send + 'static,
 ) -> Result<(), RunError> {
     let homeserver = homeserver.map(tracing::field::display);
     let span = tracing::info_span!(
@@ -244,8 +196,7 @@ pub(crate) async fn run_on_own_task(
         .map_err(|_| RunError::Panicked)?;
 
     match run_internal_result {
-        Ok(RunOutcome::Completed) => Ok(()),
-        Ok(RunOutcome::BudgetSpent) => Err(RunError::BudgetSpent),
+        Ok(()) => Ok(()),
         Err(e) => {
             error!(
                 service = %instance_name,
@@ -255,5 +206,66 @@ pub(crate) async fn run_on_own_task(
             );
             Err(RunError::Internal(e))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AN_HOUR: Duration = Duration::from_secs(3_600);
+
+    /// A run that panics is reported as such, and does not take its caller down.
+    #[tokio::test]
+    async fn a_run_that_panics_is_reported_as_panicked() {
+        let result =
+            run_on_own_task("Test", None, AN_HOUR, async { panic!("the run panics") }).await;
+
+        assert!(matches!(result, Err(RunError::Panicked)), "{result:?}");
+    }
+
+    /// A run that fails returns its error.
+    #[tokio::test]
+    async fn a_run_that_fails_returns_its_error() {
+        let failing = async { Err(EventProcessorError::Generic("the run fails".into())) };
+
+        let result = run_on_own_task("Test", None, AN_HOUR, failing).await;
+
+        assert!(
+            matches!(
+                &result,
+                Err(RunError::Internal(EventProcessorError::Generic(message)))
+                    if message == "the run fails"
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// A run past its threshold is waited for, not stopped. The warning is the only sign of a
+    /// run that never returns, so it repeats after every threshold, with how long the run has
+    /// been going.
+    #[tokio::test(start_paused = true)]
+    #[tracing_test::traced_test]
+    async fn a_slow_run_is_logged_at_every_threshold_and_waited_for() {
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(250)).await;
+            Ok(())
+        };
+
+        let result = run_on_own_task("Test", None, Duration::from_secs(60), slow).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        logs_assert(|lines| {
+            for secs in [60, 120, 180, 240] {
+                let field = format!("running_for_secs={secs}");
+                if !lines
+                    .iter()
+                    .any(|line| line.contains(" WARN ") && line.contains(&field))
+                {
+                    return Err(format!("no WARN line with {field}"));
+                }
+            }
+            Ok(())
+        });
     }
 }

@@ -1,5 +1,5 @@
 //! The `/events-stream` request the client builds: which homeserver and user it asks, from
-//! which cursor, and that a rate-limited request is retried. The count is capped by the
+//! which cursor, and that a rate-limited request fails as such. The count is capped by the
 //! client itself (`read_user_events`), so it is covered by a unit test instead, and the
 //! `/pub/` path filter cannot be observed, because the homeserver accepts writes only under
 //! `/pub/`.
@@ -11,6 +11,7 @@ use crate::event_processor::utils::watcher::{
     retrieve_and_handle_event_line, unrank_user, WatcherTest,
 };
 use nexus_common::types::DynError;
+use nexus_watcher::errors::EventProcessorError;
 use pubky::{Keypair, PublicKey};
 use pubky_social_specs::PubkyId;
 use pubky_testnet::pubky_homeserver::{
@@ -84,11 +85,12 @@ async fn homeserver_allowing_one_stream_request_a_second(
     Ok(homeserver.public_key())
 }
 
-/// A rate-limited `/events-stream` request is retried through the real client: a homeserver
-/// that allows one such request a second still answers the second request in a row, once
-/// the client has waited out the 429.
+/// A rate-limited `/events-stream` request fails at once, as the homeserver's rate limit: a
+/// homeserver that allows one such request a second answers the second request in a row with
+/// a 429, which the client does not wait out. The user's task reads again after its backoff.
 #[tokio_shared_rt::test(shared)]
-async fn test_rate_limited_user_events_are_retried_against_a_homeserver() -> Result<(), DynError> {
+async fn test_rate_limited_user_events_fail_as_the_event_streams_rate_limit() -> Result<(), DynError>
+{
     let mut test = WatcherTest::setup(None).await?;
     let hs = homeserver_allowing_one_stream_request_a_second(&mut test).await?;
     let user_kp = Keypair::random();
@@ -99,13 +101,20 @@ async fn test_rate_limited_user_events_are_retried_against_a_homeserver() -> Res
 
     client.user_events(&hs_id, &user_pk, 0, 10).await?;
     let asked_again = Instant::now();
-    let events = client.user_events(&hs_id, &user_pk, 0, 10).await?;
+    let error = client
+        .user_events(&hs_id, &user_pk, 0, 10)
+        .await
+        .expect_err("the second request in a row is rate limited");
 
-    assert!(events.is_empty(), "{events:?}");
     assert!(
-        asked_again.elapsed() >= Duration::from_secs(1),
-        "the second request should have waited out a 429, took {:?}",
+        asked_again.elapsed() < Duration::from_secs(1),
+        "the client should not wait out a 429, took {:?}",
         asked_again.elapsed()
+    );
+    let error = EventProcessorError::from(error);
+    assert!(
+        matches!(error, EventProcessorError::HsEventsStreamRateLimited),
+        "{error:?}"
     );
 
     Ok(())

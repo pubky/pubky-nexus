@@ -1,18 +1,25 @@
 # A build that still reads the primary homeserver's `/events/` feed also requires
-# `homeserver`, `events_limit` and `primary_hs_monitoring_interval_ms`, which this
-# build ignores: add them back before rolling back to one.
+# `homeserver`, `events_limit`, `primary_hs_monitoring_interval_ms` and
+# `monitored_homeservers_limit`, which this build ignores: add them back before rolling
+# back to one.
 
-# Maximum events per user per run, on every homeserver (max: 100)
+# Maximum events per read of a user, on every homeserver (max: 100)
 key_based_events_limit = 50
-# Maximum number of homeservers indexed per run; 0 stops all indexing.
-monitored_homeservers_limit = 50
-external_hs_monitoring_interval_ms = 5000
+# Each user is read by their own task. Wait (ms) before a user is read again after a read
+# that found events; a read that filled key_based_events_limit is followed at once.
+user_poll_interval_ms = 5000
+# Longest wait (ms) between the reads of a user with no new events. The wait doubles from
+# user_poll_interval_ms with every read that finds none.
+user_idle_poll_interval_ms = 300000
+# How often (ms) the users' tasks are brought in line with the graph: started for users newly
+# read, stopped for users no longer read.
+user_tasks_sync_interval_ms = 10000
 hs_resolver_interval_ms = 10000
 # Minimum time (ms) before a user's homeserver mapping is considered stale and therefore eligible to be re-resolved (default: 1 hour)
 hs_resolver_ttl = 3600000
-# Initial backoff duration (in seconds) after the first failure of a homeserver
+# Initial backoff duration (in seconds) after a failed read of a user's events
 initial_backoff_secs = 60
-# Maximum backoff duration (in seconds) for a failing homeserver
+# Maximum backoff duration (in seconds) for a user whose reads keep failing
 max_backoff_secs = 3600
 retry_processor_interval_ms = 10000
 # Maximum allowed file size (in bytes) for ingested files.
@@ -22,6 +29,8 @@ retry_processor_interval_ms = 10000
 # Unset, it defaults to the blob size cap declared by the `pubky-social-specs` v0 reader.
 # max_file_size = <bytes>
 # User public key to trust for moderating content (test user key, change as needed)
+# The moderator is read like any user: its tags take effect once it is bound to a homeserver,
+# and a takedown can wait up to user_idle_poll_interval_ms to be read.
 moderation_id = "uo7jgkykft4885n8cruizwy6khw71mnu5pq3ay9i8pw1ymcn85ko"
 # Users to ingest at start, after the moderator (not the trust-rank seed). A key not
 # yet in the graph is looked up in PKARR at each start. Example:

@@ -1,6 +1,5 @@
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures::{FutureExt, Stream, StreamExt};
 use nexus_common::db::PubkyClientResult;
@@ -8,15 +7,12 @@ use nexus_common::models::user::{pkdns_record_of, PkdnsHomeserverResolver, Pkdns
 use nexus_common::WatcherConfig;
 use pubky::{EventCursor, Method, Pubky, PubkyResource, PublicKey};
 use pubky_social_specs::PubkyId;
-use tracing::{error, warn};
+use tracing::error;
 use url::Url;
 
 use super::fetch::{fetch_capped, read_stream_capped, MAX_ERROR_BODY, MAX_RESOURCE_SIZE};
 use super::{HsError, HsErrorKind, HsOp};
 use crate::events::EventType;
-
-/// Waits between the retries of a rate-limited `/events-stream` request.
-const USER_EVENTS_429_BACKOFF_SECS: [u64; 3] = [1, 2, 3];
 
 /// One event from a homeserver's per-user `/events-stream`: all the key-based
 /// processor needs from it.
@@ -66,7 +62,7 @@ impl From<pubky::Event> for HsStreamEvent {
 #[async_trait::async_trait]
 pub trait HomeserverClient: PkdnsHomeserverResolver + Send + Sync + 'static {
     /// Per-user `GET /events-stream?user=<pk>:<cursor>&limit=&path=/pub/`, not live.
-    /// At most `limit` events are returned. A rate-limited request is retried.
+    /// At most `limit` events are returned.
     async fn user_events(
         &self,
         hs: &PubkyId,
@@ -228,7 +224,7 @@ impl HomeserverClient for PubkyHomeserverClient {
         cursor: u64,
         limit: u16,
     ) -> Result<Vec<HsStreamEvent>, HsError> {
-        user_events_with(hs, user, || self.fetch_user_events(hs, user, cursor, limit)).await
+        user_events_with(hs, self.fetch_user_events(hs, user, cursor, limit)).await
     }
 
     async fn get_resource(
@@ -257,18 +253,14 @@ async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, HsE
         .map_err(|e| HsErrorKind::from_reqwest(&e))
 }
 
-/// Fetches a user's events with `fetch`, retrying while rate limited, and labels a failure
-/// as the `/events-stream` request's, which decides that it stops the homeserver's run.
-async fn user_events_with<F, Fut>(
+/// Fetches a user's events with `fetch`, and labels a failure as the `/events-stream`
+/// request's, which decides that it ends the user's read. A rate-limited request is not
+/// retried here: the user's task reads them again after its backoff.
+async fn user_events_with(
     hs: &PubkyId,
-    user: &PublicKey,
-    fetch: F,
-) -> Result<Vec<HsStreamEvent>, HsError>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<Vec<HsStreamEvent>, HsErrorKind>>,
-{
-    retry_rate_limited(user, fetch)
+    fetch: impl Future<Output = Result<Vec<HsStreamEvent>, HsErrorKind>>,
+) -> Result<Vec<HsStreamEvent>, HsError> {
+    fetch
         .await
         .map_err(|kind| HsError::new(hs, HsOp::UserEvents, kind))
 }
@@ -311,31 +303,6 @@ fn asked_of(hs: Option<&PubkyId>, resource: &PubkyResource) -> PubkyId {
         .unwrap_or_else(|| PubkyId::from(resource.owner.clone()))
 }
 
-/// Calls `fetch` and, while it is rate limited, again after each of
-/// [`USER_EVENTS_429_BACKOFF_SECS`]. Returns the last 429 once they run out.
-async fn retry_rate_limited<T, F, Fut>(user: &PublicKey, mut fetch: F) -> Result<T, HsErrorKind>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, HsErrorKind>>,
-{
-    let mut backoffs = USER_EVENTS_429_BACKOFF_SECS.into_iter();
-    loop {
-        let kind = match fetch().await {
-            Ok(value) => return Ok(value),
-            Err(kind) => kind,
-        };
-        let (HsErrorKind::RateLimited(_), Some(backoff_secs)) = (&kind, backoffs.next()) else {
-            return Err(kind);
-        };
-
-        warn!(
-            user_id = %user.z32(), retry_after_secs = backoff_secs,
-            "Homeserver rate-limited user event fetch; retrying",
-        );
-        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-    }
-}
-
 /// The storage URL of `resource`, `https://<host>/storage/<owner>/<path>`. The host is `hs`
 /// when given, so the request goes to that homeserver whatever the owner's record names and
 /// its connection is pooled under the homeserver's key; else the owner's `_pubky` name, which
@@ -364,8 +331,7 @@ async fn successful(response: reqwest::Response) -> Result<reqwest::Response, Hs
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::time::Instant;
+    use std::time::Duration;
 
     const HS_ID: &str = "1hb71xx9km3f4pw5izsy1gn19ff1uuuqonw4mcygzobwkryujoiy";
 
@@ -627,7 +593,7 @@ mod tests {
     }
 
     /// A failure after the response headers fails the read as a transport error, which
-    /// aborts the homeserver's run.
+    /// ends the user's read.
     #[tokio::test]
     async fn user_event_stream_error_is_a_transport_failure() {
         let error = pubky::Error::from(pubky::errors::RequestError::Validation {
@@ -645,21 +611,18 @@ mod tests {
 
     // --- user_events_with ---
 
-    /// A 5xx or a transport failure on the `/events-stream` request stops the homeserver's
-    /// run, unlike the same failure on a file fetch.
+    /// A 5xx, a transport failure or a 429 on the `/events-stream` request ends the user's
+    /// read, unlike the same failure on a file fetch.
     #[tokio::test]
-    async fn user_event_stream_failures_stop_the_run() {
-        let user = pubky::Keypair::random().public_key();
+    async fn user_event_stream_failures_end_the_read() {
         for kind in [
             HsErrorKind::ServerError(530, "".into()),
             HsErrorKind::transport("connection reset"),
+            HsErrorKind::RateLimited("slow down".into()),
         ] {
-            let error = user_events_with(&hs_id(), &user, || {
-                let kind = kind.clone();
-                async move { Err(kind) }
-            })
-            .await
-            .unwrap_err();
+            let error = user_events_with(&hs_id(), async { Err(kind) })
+                .await
+                .unwrap_err();
 
             let error = crate::errors::EventProcessorError::from(error);
             assert!(
@@ -667,47 +630,12 @@ mod tests {
                     error,
                     crate::errors::EventProcessorError::HsEventsStreamServerError(_)
                         | crate::errors::EventProcessorError::HsEventsStreamTransportFailed(_)
+                        | crate::errors::EventProcessorError::HsEventsStreamRateLimited
                 ),
                 "{error:?}"
             );
             assert!(error.should_not_retry_now(), "{error:?}");
         }
-    }
-
-    /// A rate-limited `/events-stream` request is retried, and only a 429 that outlasts the
-    /// retries stops the homeserver's run.
-    #[tokio::test(start_paused = true)]
-    async fn user_events_retry_a_rate_limited_stream_request() {
-        let user = pubky::Keypair::random().public_key();
-        let fetch_failing = |failures: usize, calls: &AtomicUsize| {
-            let call = calls.fetch_add(1, Ordering::SeqCst);
-            let outcome = if call < failures {
-                Err(rate_limited())
-            } else {
-                Ok(vec![])
-            };
-            async move { outcome }
-        };
-
-        let calls = AtomicUsize::new(0);
-        let result = user_events_with(&hs_id(), &user, || fetch_failing(2, &calls)).await;
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-
-        let calls = AtomicUsize::new(0);
-        let error = user_events_with(&hs_id(), &user, || fetch_failing(usize::MAX, &calls))
-            .await
-            .unwrap_err();
-        assert_eq!(calls.load(Ordering::SeqCst), 4);
-        let error = crate::errors::EventProcessorError::from(error);
-        assert!(
-            matches!(
-                error,
-                crate::errors::EventProcessorError::HsEventsStreamRateLimitExhausted
-            ),
-            "{error:?}"
-        );
-        assert!(error.should_not_retry_now());
     }
 
     // --- get_resource_with / get_blob_with ---
@@ -787,63 +715,5 @@ mod tests {
 
         assert_eq!(asked_of(Some(&hs_id()), &resource), hs_id());
         assert_eq!(asked_of(None, &resource).to_string(), owner.z32());
-    }
-
-    // --- retry_rate_limited ---
-
-    /// Calls `retry_rate_limited` over a fetch that fails with `failures` in order,
-    /// then succeeds, and returns its result and the number of calls it made.
-    async fn retry_over(failures: Vec<HsErrorKind>) -> (Result<(), HsErrorKind>, usize) {
-        let user = pubky::Keypair::random().public_key();
-        let calls = AtomicUsize::new(0);
-
-        let result = retry_rate_limited(&user, || {
-            let call = calls.fetch_add(1, Ordering::SeqCst);
-            let outcome = failures.get(call).cloned().map_or(Ok(()), Err);
-            async move { outcome }
-        })
-        .await;
-
-        (result, calls.load(Ordering::SeqCst))
-    }
-
-    fn rate_limited() -> HsErrorKind {
-        HsErrorKind::RateLimited("slow down".into())
-    }
-
-    /// A 429 is retried after 1 s, then 2 s, and the fetch succeeds on the third call.
-    #[tokio::test(start_paused = true)]
-    async fn rate_limited_fetch_is_retried_with_backoff() {
-        let started = Instant::now();
-
-        let (result, calls) = retry_over(vec![rate_limited(), rate_limited()]).await;
-
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(calls, 3);
-        assert_eq!(started.elapsed(), Duration::from_secs(1 + 2));
-    }
-
-    /// Once the three retries are used up, the last 429 is returned.
-    #[tokio::test(start_paused = true)]
-    async fn rate_limited_fetch_gives_up_after_three_retries() {
-        let (result, calls) = retry_over(vec![rate_limited(); 5]).await;
-
-        assert!(
-            matches!(result, Err(HsErrorKind::RateLimited(_))),
-            "{result:?}"
-        );
-        assert_eq!(calls, 4, "the first call and three retries");
-    }
-
-    /// Any other failure is returned at once.
-    #[tokio::test(start_paused = true)]
-    async fn other_failures_are_not_retried() {
-        let (result, calls) = retry_over(vec![HsErrorKind::ServerError(530, String::new())]).await;
-
-        assert!(
-            matches!(result, Err(HsErrorKind::ServerError(530, _))),
-            "{result:?}"
-        );
-        assert_eq!(calls, 1);
     }
 }

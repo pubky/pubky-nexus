@@ -74,7 +74,7 @@ impl RetryScheduler {
             | EventProcessorError::PostParentChanged(_)
             | EventProcessorError::HsBlacklisted { .. }
             | EventProcessorError::Homeserver(_)
-            | EventProcessorError::HsEventsStreamRateLimitExhausted
+            | EventProcessorError::HsEventsStreamRateLimited
             | EventProcessorError::FetchSizeExceeded(_, _)
             | EventProcessorError::DataAnomaly(..)
             | EventProcessorError::UserIdMismatch { .. }

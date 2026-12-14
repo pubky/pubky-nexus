@@ -32,12 +32,12 @@ use nexus_watcher::events::retry::{
     IndexKey, InitialBackoff, RedisRetryStore, RetryEvent, RetryProcessor, RetryScheduler,
     RetryStore, RETRY_MANAGER_EVENTS_INDEX, RETRY_MANAGER_PREFIX,
 };
-use nexus_watcher::events::EventType;
-use nexus_watcher::events::{handlers, DefaultEventHandler, EventHandler};
-use nexus_watcher::homeserver::HsErrorKind;
-use nexus_watcher::service::{
-    KeyBasedEventProcessorRunner, RunOutcome, TEventProcessor, TEventProcessorRunner,
+use nexus_watcher::events::{
+    handlers, DefaultEventHandler, Event, EventHandler, EventType, ParseResult,
 };
+use nexus_watcher::homeserver::HsErrorKind;
+use nexus_watcher::service::{TEventProcessor, UserEventProcessor};
+use pubky::Keypair;
 use pubky_social_specs::legacy_v0::traits::{HashId as _, TimestampId};
 use pubky_social_specs::legacy_v0::{
     blob_uri_builder, file_uri_builder as v0_file_uri_builder, follow_uri_builder,
@@ -1267,7 +1267,7 @@ async fn test_shutdown_interrupts_batch() -> Result<()> {
     shutdown_tx.send(true)?;
 
     // Run the processor - should return Ok(()) immediately due to shutdown
-    let result: Result<RunOutcome, EventProcessorError> = processor.run_internal().await;
+    let result: Result<(), EventProcessorError> = processor.run_internal().await;
 
     assert!(
         result.is_ok(),
@@ -1344,7 +1344,7 @@ async fn test_infrastructure_error_stops_batch() -> Result<()> {
     );
 
     // Run the processor - should propagate should_not_retry_now error
-    let result: Result<RunOutcome, EventProcessorError> = processor.run_internal().await;
+    let result: Result<(), EventProcessorError> = processor.run_internal().await;
 
     // Verify the error propagated up
     assert!(
@@ -1424,7 +1424,7 @@ async fn test_empty_batch_returns_ok() -> Result<()> {
     );
 
     // No events in queue - should return Ok(())
-    let result: Result<RunOutcome, EventProcessorError> = processor.run_internal().await;
+    let result: Result<(), EventProcessorError> = processor.run_internal().await;
     assert!(result.is_ok(), "Empty batch should return Ok(())");
 
     // No events, handler must never be called.
@@ -2928,19 +2928,39 @@ const MISSING_DEP_MS: i64 = 60_000;
 /// Attempts a missing dependency gets before it is dead-lettered.
 const MAX_DEPENDENCY_RETRIES: u32 = 50;
 
-/// A processor the key-based runner builds for a fresh homeserver: reads its users' streams
-/// from `client`, handles their events through `handler` and queues what fails on `store`.
-/// No user is bound to that homeserver, so a run reads no stream. The name is left from the
-/// batch runner of the primary homeserver it replaced; there is no primary any more.
+/// Handles the event lines scripted on a client, in order, the way a user's read handles
+/// the events it fetched: each through `handler`, a failure stopping the read, dropped or
+/// queued on `store`, with a fresh homeserver as the one the events were read from.
+struct ScriptedRead {
+    lines: Vec<String>,
+    processor: UserEventProcessor,
+}
+
+impl ScriptedRead {
+    async fn run_internal(&self) -> Result<(), EventProcessorError> {
+        for line in &self.lines {
+            if let ParseResult::Parsed(event) = Event::parse_event(line)? {
+                self.processor.handle_event(&event).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A [`ScriptedRead`] of the lines scripted on `client`. The name is left from the batch
+/// runner of the primary homeserver it replaced; there is no primary any more.
 async fn primary_runner(
     client: Arc<MockHomeserverClient>,
     handler: Arc<dyn EventHandler>,
     store: Arc<dyn RetryStore>,
-) -> Result<Arc<dyn TEventProcessor>> {
-    let runner = KeyBasedEventProcessorRunner::new(
-        &WatcherConfig::default(),
-        client,
+) -> Result<ScriptedRead> {
+    let lines = client.lines().to_vec();
+    let processor = UserEventProcessor::new(
+        random_pubky_id(),
+        Keypair::random().public_key(),
+        WatcherConfig::default().key_based_events_limit,
         handler,
+        client,
         Arc::new(RetryScheduler::new(
             store,
             InitialBackoff {
@@ -2950,19 +2970,12 @@ async fn primary_runner(
         )),
         watch::channel(false).1,
     );
-    runner
-        .build(random_pubky_id().as_ref())
-        .await
-        .map_err(|e| anyhow::anyhow!(e))
+    Ok(ScriptedRead { lines, processor })
 }
 
-/// Closes `event_lines` with a `cursor: 1` line, the shape of an answer from the retired
-/// `/events/` feed. Only [`MockHomeserverClient::with_lines`] takes it, and that panics.
+/// The event lines of one read, in the order they are handled.
 fn batch(event_lines: impl IntoIterator<Item = String>) -> Vec<String> {
-    event_lines
-        .into_iter()
-        .chain(["cursor: 1".to_string()])
-        .collect()
+    event_lines.into_iter().collect()
 }
 
 /// The URI of `user_id`'s `pubky.app` profile.

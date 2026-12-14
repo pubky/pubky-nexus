@@ -1,20 +1,20 @@
 # Homeservers: configuration reference
 
-How the watcher finds and indexes homeservers, and the config fields that drive it: the key-based indexing of every homeserver, the user → homeserver resolution and the event retries.
+How the watcher finds and indexes homeservers, and the config fields that drive it: the per-user tasks that read every homeserver, the user → homeserver resolution and the event retries.
 
 ---
 
 ## 1. Background
 
-Nexus indexes every user by their key: for each homeserver it knows, the
-watcher pulls each hosted user's events from that HS's user-events endpoint,
+Nexus indexes every user by their key: each user it reads has a task of their
+own, which pulls the user's events from their HS's user-events endpoint,
 starting from the user's own cursor. A separate task resolves each user's
 currently-published HS from PKDNS/DHT and records it as a
 `(:User)-[:HOSTED_BY]->(:Homeserver)` edge, so the indexer knows which users to
 pull from which HS.
 
-These run as parallel tasks started in `NexusWatcher::start`, each driving one
-runner; the sections below group each config field under the runner it drives:
+These run as parallel tasks started in `NexusWatcher::start`; the sections below
+group each config field under the task it drives:
 
 - [Section 2: Key-based indexing of every homeserver](#2-indexing-homeservers-key-based)
 - [Section 3: User → HS resolution](#3-user--hs-resolution)
@@ -25,84 +25,167 @@ runner; the sections below group each config field under the runner it drives:
 
 ## 2. Indexing homeservers (key-based)
 
-Driven by `KeyBasedEventProcessorRunner` (task `external-homeservers`),
-configured in `KeyBasedEventProcessorRunner::new`. Every homeserver is read the
-same way, including the one that hosts most users: there is no primary
-homeserver and no rule that pins one first.
+Every homeserver is read the same way, including the one that hosts most users:
+there is no primary homeserver and no rule that pins one first. Each user's
+events are pulled from their HS's `/events-stream` endpoint, from that user's own
+cursor (hence "key-based": keyed on each user's pubky).
 
-On each run the runner lists the HSs that host at least one user with a
-non-stale `HOSTED_BY` edge (`Homeserver::get_all_active_from_graph`), ordered by
-the hosted trust of those users, then by their number. It drops blacklisted HSs,
-skips those in backoff, and indexes the rest in that order up to
-`monitored_homeservers_limit`. HSs are read one after another, each within an
-8-minute budget per run, and so are the users of each HS: each user's events are
-pulled from the HS `/events-stream` endpoint from that user's own cursor (hence
-"key-based": keyed on each user's pubky).
+Each user is read by **their own task**. A user with a lot of new content, or
+whose HS is slow or down, holds up nobody else. `UserTaskSupervisor` (task
+`user-tasks`) keeps one task running for every user with a `HOSTED_BY` mapping
+that is not stale, to an HS that is not blacklisted. There is no limit on the
+number of HSs read.
+
+Nor is there a limit on how many users are read at once. Every bound user has a
+task, and a user with a backlog is read again as soon as a read fills
+`key_based_events_limit`. A read that finds nothing is one request to the user's
+HS. A read that finds events also fetches each event's content from the HS, and
+a file's blob, so a full read costs the HS about `key_based_events_limit` + 1
+requests, more with files, and each event its Neo4j and Redis writes, on the
+connection pools the API shares under `nexusd run`. Anyone can have a key read, by publishing an HS record for it and
+calling `PUT /v0/ingest/{user_id}`, so the load on Nexus and on an HS grows with
+the number of keys ingested. An HS that abuses this is stopped with
+[`external_hs_pk_blacklist`](#external_hs_pk_blacklist--hs-public-key-blacklist).
+
+**The moderator** (`moderation_id`) is read like any other user. A moderator
+Nexus does not know is ingested when the watcher starts: its HS is looked up and
+the moderator bound to it. When that fails (no HS record, a blacklisted HS, a
+failed lookup) the start logs an error and goes on, no takedown is applied, and
+the next start tries again. Once bound, a moderator who has been quiet is read
+every `user_idle_poll_interval_ms` (5 minutes by default), so a takedown can
+wait that long to be applied, and up to `max_backoff_secs` when the reads of the
+moderator fail.
 
 Only bound users are read. A user is bound when the resolver
 ([Section 3](#3-user--hs-resolution)) or the user ingestor (an event referencing
 the user, or `PUT /v0/ingest/{user_id}`) records their `HOSTED_BY` edge.
 
-The `homeserver`, `events_limit` and `primary_hs_monitoring_interval_ms` (alias
-`watcher_sleep`) fields are no longer read: a config file that still sets them
-loads, and they are ignored.
+One read of a user fetches at most `key_based_events_limit` events past their
+cursor, handles them in order, and stores the cursor of the last one handled.
+When the user is read next depends on how that read went:
 
-### `monitored_homeservers_limit`
+| The read | Next read |
+| --- | --- |
+| filled `key_based_events_limit` | at once: more events are waiting |
+| found events | after `user_poll_interval_ms` |
+| found none | after a wait that doubles with every such read, from `user_poll_interval_ms` up to `user_idle_poll_interval_ms`; any event resets it |
+| failed | after a backoff, see [below](#initial_backoff_secs--max_backoff_secs--failed-read-backoff) |
 
-> Bounds the number of HSs indexed per run.
+Every wait is made up to a tenth longer, at random, and a task's first read comes
+somewhere within one `user_poll_interval_ms`, so users are not all read at the
+same moment.
 
-`0` disables indexing; `1` indexes only the first eligible HS in priority order.
+The `homeserver`, `events_limit`, `primary_hs_monitoring_interval_ms` (alias
+`watcher_sleep`), `external_hs_monitoring_interval_ms` and
+`monitored_homeservers_limit` fields are no longer read: a config file that still
+sets them loads, and they are ignored.
 
-*Tuning:* each additional monitored HS adds HS requests (and, upstream, PKDNS
-resolutions) per tick. Raise deliberately as the network of indexed HSs grows.
+**Upgrading from a build that read a homeserver's `/events/` feed.** That build
+kept one position for the whole homeserver; this one keeps a cursor per user, and
+reads a user with none from their first event. In this order
+([migrations.md](migrations.md)):
 
-*Monitoring:* the runner exports two gauges on every run
-(`external_hs_monitoring_interval_ms`). Their `external_hs` names predate the
-key-based read of every HS; they cover all of them:
+1. Call `PUT /v0/ingest/{moderation_id}`. The feed applied the moderator's tags
+   whether or not Nexus had a user row for the moderator. A moderator with no
+   row gets no cursor in step 3 and is then read from their first event: every
+   takedown they ever made is applied again, a profile takedown included, which
+   removes the profile of a user who has written a new one since. The call does
+   nothing for a moderator Nexus already knows.
+2. Stop the watcher. A watcher left running moves the feed's position after
+   step 3 has read it, and the events it handles from there are handled again by
+   the new one: their lines are appended to `/v0/events` a second time and their
+   notifications sent again.
+3. Run `nexusd db migration run`. The `PrimaryUserCursorsSeed` migration gives
+   the feed's position to every user bound to the homeserver the feed read, then
+   deletes the feed's position. A user bound to no homeserver, or whose mapping
+   is stale, gets none: they are read from their first event once they are
+   bound.
+4. Start the new watcher.
 
-| Metric | Type | Meaning |
-| --- | --- | --- |
-| `watcher.external_hs.monitored_limit` | gauge | The cap in force. |
-| `watcher.external_hs.indexed` | gauge | HSs the last run selected for indexing: the active HSs, minus blacklisted ones and ones in backoff, truncated to the limit. |
+There is no way back after step 3: with the feed's position deleted, a build
+that reads the feed would read the homeserver's whole history again.
 
-`indexed / monitored_limit` is the saturation ratio: it reaches `1` when the
-eligible HSs fill the cap, which is when the limit binds coverage. It
-does not separate a set that exactly fills the cap from one truncated by it, so
-treat `1` as "at capacity, raise the limit deliberately" rather than proof that
-homeservers were dropped. Gauges keep their last value while the process is
-alive, so a `monitored_homeservers_limit` of `0` exports a zero denominator.
+*Monitoring:* `watcher.user_tasks.running` (gauge) is the number of user tasks
+after the last sync with the graph, the ones told to stop and still finishing a
+read included.
 
-### `external_hs_monitoring_interval_ms`
+### `user_tasks_sync_interval_ms`
 
-> Scheduling interval[^1] for this `KeyBasedEventProcessorRunner` (the
-> `external-homeservers` task), the only indexing tick.
+> Scheduling interval[^1] at which the users' tasks are brought in line with the
+> graph: a task is started for every user newly read (ingested, bound to an HS, or
+> whose mapping is live again) and stopped for every user no longer read on its HS
+> (mapping stale, moved to another HS, HS blacklisted).
 
-*Tuning:* lower → fresher data, more load on HSs and the DBs. Higher → less
-load, more lag between an event being published and indexed.
+A task told to stop ends after the read it is in. A user is never read by two
+tasks from one HS at once: one who comes back before their stopped task has ended
+gets a new task at a later sync. A read that panics is logged and counts as a
+failed read, see [below](#initial_backoff_secs--max_backoff_secs--failed-read-backoff).
+
+*Tuning:* lower → a newly ingested user is read sooner, at the cost of the graph
+queries listing the users (one per HS) more often.
+
+### `user_poll_interval_ms`
+
+> Wait before a user is read again after a read that found events, and the first
+> wait of a user with none.
+
+*Tuning:* lower → fresher data from active users, more requests to their HSs.
+Higher → fewer requests, more lag.
+
+### `user_idle_poll_interval_ms`
+
+> Longest wait between the reads of a user with no new events.
+
+Most users have nothing new most of the time, so this sets the request rate a
+quiet HS sees: about `users / user_idle_poll_interval_ms`. It is also the longest
+a quiet user's first new event waits to be read. A value below
+`user_poll_interval_ms` counts as `user_poll_interval_ms`.
+
+*Tuning:* lower → a quiet user's new content shows up sooner, more requests to
+every HS. Higher → fewer requests, more lag on the first event after a pause.
 
 ### `key_based_events_limit`
 
-> Maximum events **per user, per run** when pulling from an HS.
+> Maximum events **per read of a user** when pulling from an HS.
 
 Validated at deserialize time (`deserialize_key_based_events_limit`).
 
-*Why the ceiling is low:* this limit is *per user*, not *per HS*. A run may
-touch many users across many HSs, so the per-user batch is kept small to bound
-total work and per-HS request size.
+*Why the ceiling is low:* this limit is *per user*, not *per HS*. Many users are
+read side by side, so the per-user batch is kept small to bound the work of one
+read and the size of one request.
 
-### `initial_backoff_secs` / `max_backoff_secs` — offline-HS backoff
+### `initial_backoff_secs` / `max_backoff_secs` — failed-read backoff
 
-> Per-HS exponential backoff for HSs found to be **offline/unreachable**
-> (`HomeserverBackoff`). After a failure the HS is skipped for `initial_backoff_secs`;
-> the skip interval doubles on each consecutive failure, capped at `max_backoff_secs`.
-> A skipped HS does not count towards `monitored_homeservers_limit`, so the next
-> eligible HS in priority order takes its slot.
-> A run that spends its 8-minute budget counts as a failure too, so a homeserver whose
-> pass keeps needing more than one budget is indexed about once per `max_backoff_secs`;
-> a larger cap slows it further.
+> Per-user exponential backoff after a **failed read**. The wait doubles with
+> every read that fails in a row, capped at `max_backoff_secs`, and one read that
+> succeeds resets it.
 
-*Constraint:* `initial_backoff_secs` must not exceed `max_backoff_secs`
-(`HomeserverBackoff::new`).
+Where the backoff starts depends on whose failure it was:
+
+- **The HS's or the user's**: the `/events-stream` request answered a 429, a 5xx,
+  a 404 or another rejection, did not answer, or sent events out of cursor order
+  or of another user; or the read panicked. The first wait is
+  `initial_backoff_secs`.
+- **Ours**: Neo4j or Redis failed, or the fetch of an event's content was rate
+  limited. The read is tried again soon: the first wait is
+  `user_poll_interval_ms`.
+
+No backoff is shorter than `user_poll_interval_ms`, whatever the two keys are set
+to, and an `initial_backoff_secs` above `max_backoff_secs` waits
+`max_backoff_secs`.
+
+A failed read never moves the cursor past the event it failed on, so the next
+read starts from that event. After a read that panicked, or whose cursor could
+not be stored, the cursor is where that read began: the next read handles again
+the events it had handled, and their lines are stored again. The backoff is each user's own: an HS that is down
+fails every one of its users' reads, and each of them backs off.
+
+A rate-limited fetch of an event's content ends the read at that event instead of
+queueing it for retry, so the user's events stay in order. After 5 such reads in a
+row for one event, the event goes to the retry queue
+([Section 4](#4-event-retry--backoff--watcherretry)) and the read moves on: a file
+can point at any host, and one that always answers 429 must not hold up its user
+for good.
 
 *Tuning:* larger initial/cap → fewer wasted requests to dead HSs, but slower to
 notice one coming back. Smaller → faster recovery, more retry traffic.
@@ -115,7 +198,7 @@ notice one coming back. Smaller → faster recovery, more retry traffic.
 
 > Configured in `[stack.net]`. List of HS PKs from which new events
 > are not being indexed, for as long as they are on this list. Consulted when
-> listing the HSs to index, and also checked when ingesting new users (e.g. via
+> listing the users to read, and also checked when ingesting new users (e.g. via
 > the Nexus REST API).
 
 Each entry is parsed as a `PubkyId` at deserialize time, so an invalid pubky in
@@ -163,7 +246,7 @@ pkarr packet, so it could not be kept as proof either.
 
 > Scheduling interval[^1] for triggering runs of the resolver task.
 
-**Independent** of `external_hs_monitoring_interval_ms` — resolution and indexing tick on separate clocks.
+**Independent** of the users' reads — resolution and indexing tick on separate clocks.
 
 *Tuning:* lower → mappings react faster to users migrating HSs, more PKDNS/DHT
 traffic. Higher → less traffic, slower to notice a user's HS change.
@@ -278,15 +361,13 @@ avoid hammering an HS for content that may not exist yet.
 > ⚠️ **Two distinct "backoff" systems — do not conflate them:**
 >
 > - **`[watcher].initial_backoff_secs` / `max_backoff_secs`**
->   ([Section 2](#2-indexing-homeservers-key-based)) — skips
->   an **entire HS** found to be **offline/unreachable**, or whose run spent its 8-minute
->   budget: a homeserver whose pass keeps needing more than one budget is indexed about
->   once per `max_backoff_secs`, and a larger cap slows it further.
+>   ([Section 2](#2-indexing-homeservers-key-based)) — delays the
+>   next **read of a user** whose last read **failed**.
 > - **`[watcher.retry].initial_backoff_secs` / `max_backoff_secs`** — retries an
 >   **individual event** that hit a **transient processing error**.
 >
-> They share field names but operate at different granularities (HS vs. event)
-> and on different triggers (unreachable vs. transient failure).
+> They share field names but operate at different granularities (user vs. event)
+> and on different triggers (failed read vs. transient failure).
 
 ---
 
@@ -294,8 +375,9 @@ avoid hammering an HS for content that may not exist yet.
 
 | Field | TOML path | Type | Default |
 |---|---|---|---|
-| `external_hs_monitoring_interval_ms` | `[watcher]` | `u64` ms | `5000` |
-| `monitored_homeservers_limit` | `[watcher]` | `usize` | `50` |
+| `user_tasks_sync_interval_ms` | `[watcher]` | `u64` ms | `10000` |
+| `user_poll_interval_ms` | `[watcher]` | `u64` ms | `5000` |
+| `user_idle_poll_interval_ms` | `[watcher]` | `u64` ms | `300000` |
 | `key_based_events_limit` | `[watcher]` | `u16` | `50` (max `100`) |
 | `initial_backoff_secs` | `[watcher]` | `u64` s | `60` |
 | `max_backoff_secs` | `[watcher]` | `u64` s | `3600` |

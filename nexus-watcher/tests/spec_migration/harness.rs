@@ -12,25 +12,20 @@ use nexus_common::config::EventRetryConfig;
 use nexus_common::db::PubkyConnector;
 use nexus_common::media::file_folder;
 use nexus_common::models::follow::{Followers, Following, UserFollows};
-use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
+use nexus_common::models::homeserver::Homeserver;
 use nexus_common::models::notification::Notification;
 use nexus_common::models::post::{PostStream, PostView};
 use nexus_common::models::tag::TagDetails;
 use nexus_common::models::user::{Epoch, UserIngestor, UserView};
 use nexus_common::types::Pagination;
 use nexus_common::utils::test_utils::default_ingestor_tests;
-use nexus_common::{StackConfig, StackManager, WatcherConfig, DEFAULT_MAX_FILE_SIZE};
+use nexus_common::{StackConfig, StackManager, DEFAULT_MAX_FILE_SIZE};
 use nexus_watcher::events::retry::{
     InMemoryRetryStore, IndexKey, InitialBackoff, RetryEvent, RetryProcessor, RetryScheduler,
     RetryStore,
 };
 use nexus_watcher::events::{DefaultEventHandler, EventHandler, Moderation};
 use nexus_watcher::homeserver::{HomeserverClient, PubkyHomeserverClient};
-use nexus_watcher::service::indexer::{KeyBasedEventProcessor, TEventProcessor};
-use nexus_watcher::service::runner::{UserNotFoundBackoff, UserResumePoints};
-use nexus_watcher::service::{
-    KeyBasedEventProcessorRunner, TEventProcessorRunner, KEY_BASED_RUN_BUDGET,
-};
 use nexus_watcher::EventProcessorError;
 use pubky::{ClientId, Keypair, PubkySession};
 use pubky_social_specs::legacy_v0::traits::{HasIdPath, HasPath, HashId, TimestampId};
@@ -49,22 +44,19 @@ use tempfile::TempDir;
 use tokio::sync::watch;
 
 use crate::migrator::{self, Report};
+use crate::reads::UserReads;
 
 pub struct SpecMigrationTest {
     /// Keeps the homeservers running.
     testnet: Testnet,
-    /// Read per user, through the key-based runner.
+    /// Read per user, like the other. The name is left from when it was read as a whole.
     pub primary: PubkyId,
     /// Read per user.
     pub external: PubkyId,
-    primary_runner: KeyBasedEventProcessorRunner,
-    client: Arc<dyn HomeserverClient>,
+    reads: UserReads,
     handler: Arc<dyn EventHandler>,
     ingestor: Arc<UserIngestor>,
     retry_queue: Arc<RetryQueue>,
-    retry: Arc<RetryScheduler>,
-    not_found_backoff: Arc<UserNotFoundBackoff>,
-    shutdown_rx: watch::Receiver<bool>,
     _shutdown_tx: watch::Sender<bool>,
     files: TempDir,
 }
@@ -116,26 +108,21 @@ impl SpecMigrationTest {
             },
         ));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let primary_runner = KeyBasedEventProcessorRunner::new(
-            &WatcherConfig::default(),
-            client.clone(),
-            handler.clone(),
-            retry.clone(),
-            shutdown_rx.clone(),
-        );
+        let reads = UserReads {
+            event_handler: handler.clone(),
+            client,
+            retry_scheduler: retry,
+            shutdown_rx,
+        };
 
         Ok(Self {
             testnet,
             primary,
             external,
-            primary_runner,
-            client,
+            reads,
             handler,
             ingestor,
             retry_queue,
-            retry,
-            not_found_backoff: Arc::new(UserNotFoundBackoff::default()),
-            shutdown_rx,
             _shutdown_tx: shutdown_tx,
             files,
         })
@@ -143,32 +130,11 @@ impl SpecMigrationTest {
 
     // ----- nexus, one step at a time -----
 
-    /// One per-user read of the primary through the key-based runner, then one of the
-    /// external homeserver: everything written so far, read once.
+    /// The users of the primary read, then the users of the external homeserver: everything
+    /// written so far, read once, each homeserver's events in the order they were written.
     pub async fn index(&self) -> Result<()> {
-        self.primary_runner
-            .build(self.primary.as_ref())
-            .await
-            .map_err(|e| anyhow!("{e}"))?
-            .run()
-            .await
-            .map_err(|e| anyhow!("{e:?}"))?;
-        Arc::new(KeyBasedEventProcessor {
-            homeserver_id: self.external.clone(),
-            limit: 100,
-            event_handler: self.handler.clone(),
-            client: self.client.clone(),
-            user_not_found_backoff: self.not_found_backoff.clone(),
-            hs_blacklist: HsBlacklist::default(),
-            retry_scheduler: self.retry.clone(),
-            shutdown_rx: self.shutdown_rx.clone(),
-            // One read at a time, each a full pass: nothing to resume
-            user_resume_points: Arc::new(UserResumePoints::default()),
-            budget: KEY_BASED_RUN_BUDGET,
-        })
-        .run()
-        .await
-        .map_err(|e| anyhow!("{e:?}"))
+        self.reads.read_homeserver(&self.primary).await?;
+        self.reads.read_homeserver(&self.external).await
     }
 
     /// One pass of the retry processor over everything queued so far, as if every entry's
@@ -177,7 +143,7 @@ impl SpecMigrationTest {
         self.retry_queue.all_due.store(true, Ordering::SeqCst);
         Arc::new(RetryProcessor {
             event_handler: self.handler.clone(),
-            shutdown_rx: self.shutdown_rx.clone(),
+            shutdown_rx: self.reads.shutdown_rx.clone(),
             config: EventRetryConfig::default(),
             store: self.retry_queue.clone(),
         })
@@ -210,8 +176,8 @@ impl SpecMigrationTest {
 
     // ----- users -----
 
-    /// A user signed up on `hs` with a `pubky.app` profile named `name`. Nexus meets a user of
-    /// the external homeserver the way it meets an unknown one, through the ingestor.
+    /// A user signed up on `hs` with a `pubky.app` profile named `name`. Nexus meets a user
+    /// the way it meets an unknown one, through the ingestor.
     pub async fn user(&self, name: &str, hs: &PubkyId) -> Result<User> {
         let kp = Keypair::random();
         let device = self.testnet.sdk()?;
@@ -227,12 +193,10 @@ impl SpecMigrationTest {
         };
         user.put_json(&PubkyAppUser::create_path(), &v0_profile(name))
             .await?;
-        if hs == &self.external {
-            self.ingestor
-                .maybe_ingest_user(&user.id)
-                .await
-                .map_err(|e| anyhow!("ingesting the user: {e}"))?;
-        }
+        self.ingestor
+            .maybe_ingest_user(&user.id)
+            .await
+            .map_err(|e| anyhow!("ingesting the user: {e}"))?;
         Ok(user)
     }
 }

@@ -15,7 +15,7 @@ use super::IndexKey;
 use super::RetryEvent;
 use super::RetryScheduler;
 use crate::events::{confirm_flip, is_flip, EventHandler, SkipReason};
-use crate::service::indexer::{run_on_own_task, RunError, RunOutcome};
+use crate::service::indexer::{run_on_own_task, RunError};
 use crate::service::SLOW_RUN_THRESHOLD;
 
 /// Maximum number of retry events to fetch per batch to avoid memory spikes
@@ -51,7 +51,7 @@ impl RetryProcessor {
 
     /// Retries every entry that is ready, batch by batch, until none is left or shutdown is
     /// signalled.
-    pub async fn run_internal(self: Arc<Self>) -> Result<RunOutcome, EventProcessorError> {
+    pub async fn run_internal(self: Arc<Self>) -> Result<(), EventProcessorError> {
         let now = Utc::now().timestamp_millis();
 
         loop {
@@ -59,7 +59,7 @@ impl RetryProcessor {
 
             if events.is_empty() {
                 debug!("No more events ready for retry");
-                return Ok(RunOutcome::Completed);
+                return Ok(());
             }
 
             info!("Processing batch of {} retry events", events.len());
@@ -67,7 +67,7 @@ impl RetryProcessor {
             for (index_key, retry_event) in events {
                 if *self.shutdown_rx.borrow() {
                     debug!("Shutdown detected; exiting retry processing loop");
-                    return Ok(RunOutcome::Completed);
+                    return Ok(());
                 }
 
                 self.process_retry_event(&index_key, retry_event).await?;

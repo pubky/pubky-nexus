@@ -1,6 +1,5 @@
-use crate::{
-    event_processor::users::utils::find_user_details, event_processor::utils::watcher::WatcherTest,
-};
+use crate::event_processor::users::utils::{find_user_details, unbind_user};
+use crate::event_processor::utils::watcher::{retrieve_and_handle_event_line, WatcherTest};
 use anyhow::Result;
 use nexus_common::models::user::{UserSearch, UserView};
 use pubky::Keypair;
@@ -34,8 +33,17 @@ async fn test_delete_user_without_relationships() -> Result<()> {
         "User should be findable by ID in search index before deletion"
     );
 
-    // Delete the user
+    // A user Nexus reads keeps their homeserver mapping, which is a relationship. Only one
+    // with no mapping has none at all, and such a user is read nowhere, so their profile is
+    // deleted on the homeserver and the DEL handed to the handler.
+    unbind_user(&user_id).await?;
     test.cleanup_user(&user_kp).await?;
+    retrieve_and_handle_event_line(
+        &format!("DEL pubky://{user_id}/pub/pubky.app/profile.json"),
+        &test.homeserver_id,
+        test.event_processor_runner.event_handler.clone(),
+    )
+    .await?;
 
     // Attempt to find user details; should not exist
     let user_details_result = find_user_details(&user_id).await;

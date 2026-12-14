@@ -24,7 +24,7 @@ async fn test_homeserver_user_tag_event_to_queue() -> Result<()> {
 
     // Create a user key but it would not be synchronised in nexus
     let shadow_kp = Keypair::random();
-    test.register_user(&shadow_kp).await?;
+    test.register_user_unknown_to_nexus(&shadow_kp).await?;
     let shadow_user_id = shadow_kp.public_key().to_z32();
 
     // => Create user tag

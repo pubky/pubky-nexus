@@ -124,3 +124,15 @@ pub async fn assert_flipped(user_id: &str) {
         "{user_id}'s indexed profile must be the social/v1 one"
     );
 }
+
+/// Removes `user_id`'s `HOSTED_BY` mapping, leaving a user Nexus knows but reads nowhere: the
+/// only kind that can have no relationship at all, since reading a user takes a mapping.
+pub async fn unbind_user(user_id: &str) -> Result<()> {
+    let query = Query::new(
+        "unbind_user",
+        "MATCH (:User {id: $user_id})-[r:HOSTED_BY]->(:Homeserver) DELETE r",
+    )
+    .param("user_id", user_id);
+    exec_single_row(query).await?;
+    Ok(())
+}

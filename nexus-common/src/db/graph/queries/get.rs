@@ -905,15 +905,11 @@ pub fn get_homeserver_by_id(id: &str) -> Query {
 /// (incoming `HOSTED_BY` relationships from `User` nodes).
 ///
 /// Sorted by aggregate hosted trust descending, then by active user count.
-/// The caller truncates this list, so the order decides which homeservers get
-/// polled at all: ranking by hosted trust spends a bounded polling budget on
-/// the homeservers whose users are expensive to fake, rather than on whichever
-/// one registered the most keys.
+/// No caller truncates this list: the users of every homeserver in it are read,
+/// so the order decides nothing. It ranks the homeservers whose users are
+/// expensive to fake above whichever one registered the most keys.
 ///
-/// Homeservers with equal trust and equal user count are deliberately left in
-/// no particular order: with no tiebreak, which of them lands past the cut can
-/// vary from run to run, so a tie straddling the limit is shared out rather
-/// than always falling on the same homeserver.
+/// Homeservers with equal trust and equal user count are in no particular order.
 ///
 /// `coalesce(u.trust, 0.0)` matters for the default install: `[trust_rank] seed`
 /// ships empty, so no user carries trust, every sum is 0.0, and the ordering

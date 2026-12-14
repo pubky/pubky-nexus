@@ -13,7 +13,8 @@ async fn test_homeserver_follow_cannot_index() -> Result<()> {
     let followee_id = followee_keypair.public_key().to_z32();
     // In that case, that user will act as a NotSyncUser or user not registered in pubky.app
     // It will not have a profile.json
-    test.register_user(&followee_keypair).await?;
+    test.register_user_unknown_to_nexus(&followee_keypair)
+        .await?;
 
     let follower_kp = Keypair::random();
     let follower_user = PubkyAppUser {

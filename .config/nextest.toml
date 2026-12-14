@@ -16,6 +16,7 @@
 influencers-sorted-set = { max-threads = 1 }
 most-followed-sorted-set = { max-threads = 1 }
 event-lines = { max-threads = 1 }
+moderator-homeserver = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = 'test(=stream::user::influencers::test_global_influencers) | test(=stream::user::influencers::test_global_influencers_skip_limit) | test(=stream::user::influencers::test_global_influencers_alltime_cache_recovery) | test(=stream::user::influencers::test_global_influencers_preview) | test(=stream::user::influencers::test_global_influencers_rejects_skip_past_cache) | test(=event_processor::tags::user_to_user_put::test_homeserver_put_tag_user_another)'
@@ -28,6 +29,14 @@ test-group = 'influencers-sorted-set'
 [[profile.default.overrides]]
 filter = 'test(=stream::user::score::test_stream_most_followed) | test(=stream::user::score::test_stream_most_followed_rebuilds_a_missing_ranking) | test(=stream::user::score::test_stream_most_followed_serves_an_empty_window_without_a_rebuild) | test(=stream::user::score::test_stream_most_followed_filters_deleted_users) | test(=stream::user::ids::test_stream_user_ids_most_followed_align) | test(=event_processor::users::raw::test_homeserver_user_put_event) | test(=event_processor::follows::put::test_homeserver_put_follow) | test(=event_processor::follows::del::test_homeserver_unfollow)'
 test-group = 'most-followed-sorted-set'
+
+# These watcher tests sign the one moderator key up on their own test homeserver and bind
+# the moderator to it, since only a user bound to a homeserver is read there. Two of them at
+# once would move the moderator's mapping under each other, and the one that lost it would
+# not have the moderator's tags read.
+[[profile.default.overrides]]
+filter = 'package(nexus-watcher) and (test(/^event_processor::(tags|posts|users)::moderated::/) | test(/^event_processor::files::takedown::/) | test(=event_processor::v0_to_v1::files::test_a_tsid_takedown_after_the_flip_removes_the_copy) | test(=event_processor::v0_to_v1::files::test_a_tsid_takedown_before_the_flip_takes_its_blob_down_shared_or_not) | test(=event_processor::v0_to_v1::files::test_a_v1_address_taken_down_before_the_flip_is_not_copied) | test(=event_processor::resource_references::a_deleted_posts_view_names_no_relationships) | test(=event_processor::resource_references::an_unreadable_outbox_blocks_no_put_delete_or_takedown_of_its_post))'
+test-group = 'moderator-homeserver'
 
 # test_events_homeserver_key_is_opt_in appends three lines to the shared Event:Events
 # list. test_events_endpoint reads that list twice, whole and then in pages, and asserts

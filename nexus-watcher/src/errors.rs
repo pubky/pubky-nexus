@@ -100,10 +100,9 @@ pub enum EventProcessorError {
     #[error("PubkyClientError: {0}")]
     PubkyClientError(Arc<PubkyClientError>),
 
-    /// A homeserver's /events-stream keeps returning 429 Too Many Requests
-    /// even after all internal backoff retries were exhausted.
-    #[error("HS /events-stream rate limit exhausted (429 after all backoff retries)")]
-    HsEventsStreamRateLimitExhausted,
+    /// A homeserver's /events-stream answered 429 Too Many Requests.
+    #[error("HS /events-stream rate limited (429)")]
+    HsEventsStreamRateLimited,
 
     /// Transport to a homeserver's /events-stream failed.
     #[error("HsEventsStreamTransportFailed: {0}")]
@@ -117,8 +116,8 @@ pub enum EventProcessorError {
     HsBlacklisted { hs_id: String },
 
     /// A homeserver request that could not be built ([`HsErrorKind::Malformed`]). Not
-    /// retried: a fetch's event is dropped, and an event-stream request's user is skipped
-    /// for the run, cursor kept. The run goes on.
+    /// retried: a fetch's event is dropped, and an event-stream request fails its user's
+    /// read, cursor kept, so the user's task backs off.
     #[error("{0}")]
     Homeserver(HsError),
 
@@ -182,7 +181,7 @@ impl From<pubky::Error> for EventProcessorError {
 /// Maps a homeserver call's failure onto the variants the processors classify.
 ///
 /// The `/events-stream` request is the homeserver itself, so a 5xx, a transport
-/// failure or an exhausted 429 there fails the whole run. On any other request
+/// failure or a 429 there fails the whole read. On any other request
 /// (a file a user can point at any host) they stay per-event.
 impl From<HsError> for EventProcessorError {
     fn from(error: HsError) -> Self {
@@ -190,7 +189,7 @@ impl From<HsError> for EventProcessorError {
         let message = error.to_string();
         match error.kind {
             HsErrorKind::TooLarge { got, max } => Self::FetchSizeExceeded(got, max),
-            HsErrorKind::RateLimited(_) if on_stream => Self::HsEventsStreamRateLimitExhausted,
+            HsErrorKind::RateLimited(_) if on_stream => Self::HsEventsStreamRateLimited,
             HsErrorKind::ServerError(..) if on_stream => Self::HsEventsStreamServerError(message),
             HsErrorKind::Transport(_) | HsErrorKind::Timeout if on_stream => {
                 Self::HsEventsStreamTransportFailed(message)
@@ -266,8 +265,8 @@ impl EventProcessorError {
     /// consequence:
     ///
     /// - Event-processing loops abort the current batch or HS run.
-    /// - In the external key-based runner, a propagated error produces a non-`Ok`
-    ///   run status and therefore triggers per-HS backoff.
+    /// - A user's task ends its read there, and reads the user again after a backoff
+    ///   ([`Self::is_ours`] picks how long).
     /// - The retry processor reschedules the event without consuming its retry
     ///   allowance, then stops its current batch.
     ///
@@ -278,17 +277,35 @@ impl EventProcessorError {
             self,
             Self::GraphQueryFailed(true, _)
                 | Self::IndexOperationFailed(true, _)
-                | Self::HsEventsStreamRateLimitExhausted
+                | Self::HsEventsStreamRateLimited
                 | Self::HsEventsStreamTransportFailed(_)
                 // Only the /events-stream request maps a 5xx to this variant. A 5xx
                 // on any other fetch (a file a user can point at any host) stays a
-                // per-event error, or one such file would stall the whole run.
+                // per-event error, or one such file would stall the whole read.
                 | Self::HsEventsStreamServerError(_)
 
-                // For a key-based runner, this indicates the HS either
-                // has a temporary glitch or is malicious. Including it here to
-                // abort this run and let the runner apply per-HS backoff.
+                // The external HS either has a temporary glitch or is malicious.
+                // Including it here to end the read and back the user's task off.
                 | Self::EventCursorOutOfOrder { .. }
+        )
+    }
+
+    /// Whether a failed read of a user's events failed on our side, not on the homeserver's:
+    /// the graph or Redis failed, or a content fetch was rate limited. Such a read is tried
+    /// again soon; any other failure is the homeserver's or the user's, and backs the user's
+    /// task off for longer.
+    pub fn is_ours(&self) -> bool {
+        matches!(
+            self,
+            Self::GraphQueryFailed(..) | Self::IndexOperationFailed(..)
+        ) || self.is_rate_limited_fetch()
+    }
+
+    /// Whether a fetch of an event's content, not of the event stream, answered 429.
+    pub fn is_rate_limited_fetch(&self) -> bool {
+        matches!(
+            self,
+            Self::PubkyClientError(e) if matches!(e.as_ref(), PubkyClientError::TooManyRequests429 { .. })
         )
     }
 
@@ -324,7 +341,7 @@ mod tests {
         let err = EventProcessorError::HsEventsStreamServerError("status 530".to_string());
         assert!(
             err.should_not_retry_now(),
-            "an /events-stream 5xx must abort the run so the per-HS backoff applies"
+            "an /events-stream 5xx must end the read so the user's task backs off"
         );
     }
 
@@ -361,8 +378,8 @@ mod tests {
         HsError::new(&hs, op, kind).into()
     }
 
-    /// On the event stream, a 5xx, a transport failure or an exhausted 429 fail the
-    /// whole homeserver run, so the runner backs it off.
+    /// On the event stream, a 5xx, a transport failure or a 429 fail the
+    /// read, so the user's task backs off.
     #[test]
     fn event_stream_failures_abort_the_run() {
         let server_error = hs_error(HsOp::UserEvents, HsErrorKind::ServerError(530, "".into()));
@@ -387,7 +404,7 @@ mod tests {
         ));
         assert!(matches!(
             rate_limited,
-            EventProcessorError::HsEventsStreamRateLimitExhausted
+            EventProcessorError::HsEventsStreamRateLimited
         ));
         for err in [server_error, transport, timeout, rate_limited] {
             assert!(err.should_not_retry_now(), "{err}");

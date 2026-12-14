@@ -59,9 +59,9 @@ impl Homeserver {
     /// hosted trust descending, then by user count. Ties are in no particular
     /// order.
     ///
-    /// Callers truncate this list, so the order decides which homeservers are
-    /// polled at all. With no seed set configured nothing carries trust and the
-    /// order falls through to user count, which is what it has always been.
+    /// No caller truncates this list: the users of every homeserver in it are
+    /// read, so the order decides nothing. With no seed set configured nothing
+    /// carries trust and the order falls through to user count.
     ///
     /// # Returns
     /// A list of active homeserver IDs.

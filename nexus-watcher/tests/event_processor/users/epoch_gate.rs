@@ -290,7 +290,9 @@ async fn test_new_user_social_v1_profile_put_creates_the_user_at_v1() -> Result<
     let user_kp = Keypair::random();
     let user_id = user_kp.public_key().to_z32();
     test.register_user(&user_kp).await?;
-    assert!(find_user_details(&user_id).await.is_err(), "no node yet");
+    // Only the stub the sign-up's ingestion wrote: named by its id, with no epoch
+    assert_eq!(find_user_details(&user_id).await?.name, user_id);
+    assert_eq!(find_user_epoch(&user_id).await, None);
 
     let profile_path = test
         .put_v1_profile(

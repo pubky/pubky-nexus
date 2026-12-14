@@ -18,6 +18,7 @@ nexus-common = { path = "../nexus-common" }
 opentelemetry = { workspace = true }
 pubky = { workspace = true }
 pubky-social-specs = { workspace = true }
+rand = "0.10.1"
 reqwest = { version = "0.13", default-features = false, features = ["stream"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -36,7 +37,6 @@ opentelemetry_sdk = { workspace = true, features = ["testing"] }
 # `migrate::transform`. The feature stays off in every production build.
 pubky-social-specs = { workspace = true, features = ["migrator"] }
 pubky-testnet = { workspace = true }
-rand = "0.10.1"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-shared-rt = { workspace = true }

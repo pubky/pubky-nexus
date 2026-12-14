@@ -84,23 +84,19 @@ async fn test_delete_user_with_relationships() -> Result<()> {
     // Now delete the user's post
     test.cleanup_post(&user_kp, &post_path).await?;
 
-    // Write and delete the user again; this time it should be fully removed
+    // Write and delete the user again. With the post gone the homeserver mapping is the
+    // one relationship left, which a user Nexus reads always has: still a tombstone, so the
+    // profile write that brings the user back can be read.
     test.create_profile(&user_kp, &user).await?;
+    assert!(!find_user_details(&user_id).await?.deleted);
     test.cleanup_user(&user_kp).await?;
 
-    // Attempt to find user details; should not exist
-    let user_details_result = find_user_details(&user_id).await;
+    let user_details = find_user_details(&user_id).await?;
     assert!(
-        user_details_result.is_err(),
-        "User details should not be found after final deletion"
+        user_details.deleted,
+        "User should be marked as deleted after the final deletion"
     );
-
-    // User view should not be found
-    let user_view = UserView::get_by_id(&user_id, None, None).await.unwrap();
-    assert!(
-        user_view.is_none(),
-        "User view should not be found after final deletion"
-    );
+    assert_eq!(user_details.name, "");
 
     // Create a User with image and links
     let user_with_kp = Keypair::random();
@@ -205,27 +201,19 @@ async fn test_delete_user_with_relationships() -> Result<()> {
     // Now delete the user's post
     test.cleanup_post(&user_with_kp, &post_b_path).await?;
 
-    // Write and delete the user again; this time it should be fully removed
+    // Write and delete the user again: still a tombstone, the homeserver mapping being the
+    // relationship a user Nexus reads always has
     test.create_profile(&user_with_kp, &user_with).await?;
     test.cleanup_user(&user_with_kp).await?;
     // Delete the file
     test.cleanup_file(&user_with_kp, &file_path).await?;
 
-    // Attempt to find user details; should not exist
-    let user_details_result = find_user_details(&user_with_id).await;
+    let user_details = find_user_details(&user_with_id).await?;
     assert!(
-        user_details_result.is_err(),
-        "User details should not be found after final deletion"
+        user_details.deleted,
+        "User should be marked as deleted after the final deletion"
     );
-
-    // User view should not be found
-    let user_view = UserView::get_by_id(&user_with_id, None, None)
-        .await
-        .unwrap();
-    assert!(
-        user_view.is_none(),
-        "User view should not be found after final deletion"
-    );
+    assert_eq!(user_details.name, "");
 
     Ok(())
 }
@@ -368,7 +356,7 @@ async fn test_user_resurrection() -> Result<()> {
 }
 
 /// Resurrection on an external homeserver, read the way the watcher reads one: the
-/// key-based processor hands the profile DEL and the PUT that follows to the real
+/// per-user processor hands the profile DEL and the PUT that follows to the real
 /// handler. The PUT is only read if the tombstoned user stays on the homeserver's
 /// read list.
 #[tokio_shared_rt::test(shared)]

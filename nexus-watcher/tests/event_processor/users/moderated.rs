@@ -45,9 +45,11 @@ async fn test_moderated_user_lifecycle() -> Result<()> {
     let tag_path = tag.hs_path();
     test.put(&mod_kp, &tag_path, tag.clone()).await?;
 
-    // 5. Confirm the user no longer exists
-    let details = find_user_details(&target_id).await;
-    assert!(details.is_err());
+    // 5. Confirm the profile has been cleaned. The user keeps their homeserver mapping, so
+    //    the node stays, as a tombstone
+    let details = find_user_details(&target_id).await?;
+    assert_eq!(details.name, "");
+    assert!(details.deleted, "Moderated user should be flagged deleted");
 
     // 6. Confirm the user profile can be re-creating by pushing a new profile.json
     let new_profile = PubkyAppUser {

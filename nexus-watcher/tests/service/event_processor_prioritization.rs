@@ -1,120 +1,14 @@
-use crate::event_processor::utils::default_moderation_tests;
-use crate::service::utils::HS_IDS;
-use crate::service::utils::{
-    create_mock_event_processors, setup, MockEventProcessorRunner, MockHomeserverClient,
-};
+use crate::service::utils::setup;
 
 use anyhow::Result;
 use chrono::Utc;
 use nexus_common::db::graph::exec::exec_single_row;
 use nexus_common::db::graph::Query;
-use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
+use nexus_common::models::homeserver::Homeserver;
 use nexus_common::models::user::{set_user_homeserver, Epoch, UserDetails};
 use nexus_common::types::DynError;
-use nexus_common::utils::test_utils::{default_ingestor_tests, random_pubky_id};
-use nexus_watcher::events::retry::{InitialBackoff, RedisRetryStore, RetryScheduler, RetryStore};
-use nexus_watcher::events::{DefaultEventHandler, EventHandler};
-use nexus_watcher::service::runner::{HomeserverBackoff, UserNotFoundBackoff, UserResumePoints};
-use nexus_watcher::service::{
-    KeyBasedEventProcessorRunner, TEventProcessorRunner, KEY_BASED_RUN_BUDGET,
-};
+use nexus_common::utils::test_utils::random_pubky_id;
 use pubky_social_specs::PubkyId;
-use std::path::PathBuf;
-use std::sync::Arc;
-
-#[tokio_shared_rt::test(shared)]
-async fn test_event_processor_runner_blacklisted_homeserver_excluded() -> Result<(), DynError> {
-    // Initialize the test
-    setup().await?;
-
-    let client = Arc::new(MockHomeserverClient::default());
-    let store: Arc<dyn RetryStore> = Arc::new(RedisRetryStore::new());
-    let event_handler: Arc<dyn EventHandler> = Arc::new(DefaultEventHandler::new(
-        default_moderation_tests(),
-        default_ingestor_tests(),
-        client.clone(),
-        PathBuf::from("/tmp/nexus-watcher-test"),
-        store.clone(),
-    ));
-    let retry_scheduler = Arc::new(RetryScheduler::new(
-        store,
-        InitialBackoff {
-            missing_dep_ms: 60_000,
-            transient_ms: 10_000,
-        },
-    ));
-
-    // Fresh random HSs so this test's active-user graph state is isolated.
-    let blacklisted_hs = random_pubky_id();
-    let allowed_hs = random_pubky_id();
-    let runner = KeyBasedEventProcessorRunner {
-        limit: 1000,
-        monitored_hs_limit: 100,
-        event_handler,
-        client,
-        shutdown_rx: tokio::sync::watch::channel(false).1,
-        hs_blacklist: HsBlacklist::new([blacklisted_hs.clone()]),
-        backoff: HomeserverBackoff::default(),
-        user_not_found_backoff: Arc::new(UserNotFoundBackoff::default()),
-        user_resume_points: Arc::new(UserResumePoints::default()),
-        budget: KEY_BASED_RUN_BUDGET,
-        retry_scheduler,
-    };
-
-    // Both HSs need a hosted user to count as "active" in `get_all_active_from_graph`.
-    Homeserver::new(blacklisted_hs.clone())
-        .put_to_graph()
-        .await?;
-    Homeserver::new(allowed_hs.clone()).put_to_graph().await?;
-    create_active_user_on_homeserver(&blacklisted_hs).await?;
-    create_active_user_on_homeserver(&allowed_hs).await?;
-
-    let hs_ids = runner.pre_run().await?;
-    assert!(
-        !hs_ids.contains(&blacklisted_hs.to_string()),
-        "Blacklisted HS should be excluded from pre_run"
-    );
-    // The non-blacklisted active HS must still be present, proving the blacklist
-    // (not just inactivity) removed the other one.
-    assert!(
-        hs_ids.contains(&allowed_hs.to_string()),
-        "Non-blacklisted active HS should be included in pre_run"
-    );
-
-    Ok(())
-}
-
-#[tokio_shared_rt::test(shared)]
-async fn test_mock_event_processor_runner_primary_homeserver_excluded() -> Result<(), DynError> {
-    // Initialize the test
-    setup().await?;
-
-    let event_processors = create_mock_event_processors(None, tokio::sync::watch::channel(false).1)
-        .into_iter()
-        .map(Arc::new)
-        .collect();
-
-    let runner = MockEventProcessorRunner {
-        event_processors,
-        monitored_hs_limit: 100,
-        shutdown_rx: tokio::sync::watch::channel(false).1,
-    };
-
-    // Persist the homeservers
-    for hs_id in HS_IDS {
-        let hs = Homeserver::new(PubkyId::try_from(hs_id).unwrap());
-        hs.put_to_graph().await.unwrap();
-    }
-
-    // The primary homeserver (HS_IDS[0]) should be excluded from the list
-    let hs_ids = runner.hs_by_priority().await?;
-    assert!(
-        !hs_ids.contains(&HS_IDS[0].to_string()),
-        "Primary homeserver should be excluded from hs_by_priority"
-    );
-
-    Ok(())
-}
 
 /// Ordering is by aggregate hosted trust, so a homeserver hosting a couple of
 /// well-connected users must outrank one hosting a crowd of unranked keys —
@@ -168,13 +62,7 @@ async fn test_event_processor_runner_orders_homeservers_by_hosted_trust() -> Res
 }
 
 /// Creates a user node with a `HOSTED_BY` edge to `hs_id`, making the HS
-/// "active" for `get_all_active_from_graph`.
-async fn create_active_user_on_homeserver(hs_id: &PubkyId) -> Result<(), DynError> {
-    create_active_user_on_homeserver_with_trust(hs_id, None).await?;
-    Ok(())
-}
-
-/// As [`create_active_user_on_homeserver`], but optionally scores the user.
+/// "active" for `get_all_active_from_graph`, and optionally scores the user.
 ///
 /// `None` leaves `trust` unset rather than writing 0.0, which is what an
 /// unranked account actually looks like: absent from the ranking, not scored
