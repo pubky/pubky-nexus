@@ -193,6 +193,22 @@ mod tests {
         assert_eq!(secs(&mut schedule, Ok(ReadOutcome::Idle)), 40);
     }
 
+    /// The idle wait is the floor above a lower max backoff too: a quiet user waits it
+    /// whether the homeserver asks for less than it or for more than the max.
+    #[test]
+    fn a_refused_quiet_user_waits_their_idle_wait_above_a_lower_max_backoff() {
+        let mut schedule = PollSchedule::new(PollTiming {
+            max_backoff: Duration::from_secs(30),
+            ..timing()
+        });
+        for _ in 0..3 {
+            schedule.wait_after(&Ok(ReadOutcome::Idle));
+        }
+
+        assert_eq!(secs(&mut schedule, rate_limited(Some(1))), 40);
+        assert_eq!(secs(&mut schedule, rate_limited(Some(90))), 40);
+    }
+
     /// A user who has events is asked again after the poll interval when the homeserver
     /// asks for less, however quiet they were before.
     #[test]

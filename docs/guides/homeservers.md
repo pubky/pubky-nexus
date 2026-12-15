@@ -186,12 +186,12 @@ to, and an `initial_backoff_secs` above `max_backoff_secs` waits
 `/events-stream` request answers a 429 with a `Retry-After` in seconds, the user
 is read again after that wait, not after a backoff: it does not double however
 often the HS repeats it, and it does not count as a failure for the backoff of
-the failures around it. The wait is never longer than `max_backoff_secs`, and
-never shorter than the wait the user would have had after a read that found
-nothing, which is `user_poll_interval_ms` for a user with new events and up to
-`user_idle_poll_interval_ms` for a quiet one. So a refusal never has a user ask
-sooner than an answer would have. A 429 without the header, or with a date in
-it, backs off as above.
+the failures around it. The wait is never shorter than the wait the user would
+have had after a read that found nothing, which is `user_poll_interval_ms` for a
+user with new events and up to `user_idle_poll_interval_ms` for a quiet one. So
+a refusal never has a user ask sooner than an answer would have. It is never
+longer than `max_backoff_secs`, unless that wait of the user's is longer. A 429
+without the header, or with a date in it, backs off as above.
 
 A failed read never moves the cursor past the event it failed on, so the next
 read starts from that event. After a read that panicked, or whose cursor could
