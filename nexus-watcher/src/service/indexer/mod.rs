@@ -41,11 +41,8 @@ pub trait TEventProcessor: Send + Sync + 'static {
     fn event_handler(&self) -> &Arc<dyn EventHandler>;
 
     /// Returns the retry scheduler used by [`Self::handle_error`] to enqueue failed
-    /// events for later retry. Returns `None` for a processor that queues no retries, as the
-    /// test mocks do: [`Self::handle_error`] then drops a retryable failure.
-    fn retry_scheduler(&self) -> Option<&Arc<RetryScheduler>> {
-        None
-    }
+    /// events for later retry.
+    fn retry_scheduler(&self) -> &Arc<RetryScheduler>;
 
     /// The homeserver this processor reads events from. Every event line it stores starts with
     /// this key ([`EventLine`](nexus_common::models::event::EventLine)), and every retry entry
@@ -93,10 +90,7 @@ pub trait TEventProcessor: Send + Sync + 'static {
             return Ok(());
         }
 
-        let Some(scheduler) = self.retry_scheduler() else {
-            return Ok(());
-        };
-
+        let scheduler = self.retry_scheduler();
         let homeserver_id = self.homeserver_id();
         if error.is_missing_dependency() {
             scheduler.queue_missing_dep(event, homeserver_id).await

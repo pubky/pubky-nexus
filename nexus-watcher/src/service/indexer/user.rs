@@ -272,8 +272,8 @@ impl TEventProcessor for UserEventProcessor {
         &self.event_handler
     }
 
-    fn retry_scheduler(&self) -> Option<&Arc<RetryScheduler>> {
-        Some(&self.retry_scheduler)
+    fn retry_scheduler(&self) -> &Arc<RetryScheduler> {
+        &self.retry_scheduler
     }
 
     fn homeserver_id(&self) -> &PubkyId {
