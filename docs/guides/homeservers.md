@@ -102,17 +102,16 @@ reads a user with none from their first event. In this order
    mapping is stale, gets none: they are read from their first event once they
    are bound.
 4. Check in the migration's log that the homeserver it names is the one the
-   feed read, and that it seeded its users. If it logged `no batch cursor for`
-   another homeserver, it picked that one, seeded nobody and still counts as
-   done. Do not start the new watcher then: it would read the feed's users from
-   their first event. Nothing was changed in that case, the feed's position
-   included, so the build that reads the feed can be started again and goes on
-   from where it stopped.
+   feed read. If it names another homeserver, it picked that one and still
+   counts as done. Do not start the new watcher then: it would read the feed's
+   users from their first event. The feed's own position is untouched in that
+   case, so the build that reads the feed can be started again and goes on from
+   where it stopped.
 5. Start the new watcher.
 
-There is no way back once step 3 has seeded users: with the feed's position
-deleted, a build that reads the feed would read the homeserver's whole history
-again.
+There is no way back once the log says `batch cursor of` the feed's homeserver
+`deleted`: a build that reads the feed would then read that homeserver's whole
+history again.
 
 *Monitoring:* `watcher.user_tasks.running` (gauge) is the number of user tasks
 after the last sync with the graph, the ones told to stop and still finishing a
