@@ -182,6 +182,14 @@ No backoff is shorter than `user_poll_interval_ms`, whatever the two keys are se
 to, and an `initial_backoff_secs` above `max_backoff_secs` waits
 `max_backoff_secs`.
 
+**A rate limit that says how long to wait is obeyed instead.** When the
+`/events-stream` request answers a 429 with a `Retry-After` in seconds, the user
+is read again after that wait, not after a backoff: it does not double however
+often the HS repeats it, and it does not count as a failure for the backoff of
+the failures around it. The wait is never shorter than `user_poll_interval_ms`
+and never longer than `max_backoff_secs`. A 429 without the header, or with a
+date in it, backs off as above.
+
 A failed read never moves the cursor past the event it failed on, so the next
 read starts from that event. After a read that panicked, or whose cursor could
 not be stored, the cursor is where that read began: the next read handles again

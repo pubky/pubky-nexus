@@ -246,7 +246,7 @@ async fn event_stream_failures_fail_the_read() -> Result<(), DynError> {
     let failures = [
         HsErrorKind::transport("connection refused"),
         HsErrorKind::ServerError(530, "Event stream request failed with status 530".into()),
-        HsErrorKind::RateLimited("rate limited".into()),
+        HsErrorKind::RateLimited("rate limited".into(), None),
         HsErrorKind::NotFound("user not found".into()),
         HsErrorKind::Rejected(400, "bad request".into()),
     ];

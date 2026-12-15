@@ -322,10 +322,15 @@ async fn successful(response: reqwest::Response) -> Result<reqwest::Response, Hs
     if status.is_success() {
         return Ok(response);
     }
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(pubky::parse_retry_after);
     let (body, _) = read_stream_capped(response.bytes_stream(), MAX_ERROR_BODY)
         .await
         .unwrap_or_default();
-    Err(HsErrorKind::from_status(status, &body))
+    Err(HsErrorKind::from_status(status, &body, retry_after))
 }
 
 #[cfg(test)]
@@ -491,12 +496,39 @@ mod tests {
             let classified_right = matches!(
                 (status, &kind),
                 (404, HsErrorKind::NotFound(_))
-                    | (429, HsErrorKind::RateLimited(_))
+                    | (429, HsErrorKind::RateLimited(..))
                     | (503, HsErrorKind::ServerError(503, _))
                     | (400, HsErrorKind::Rejected(400, _))
             );
             assert!(classified_right, "HTTP {status} classified as {kind:?}");
         }
+    }
+
+    /// A 429's `Retry-After` in seconds is kept with the failure; a missing one, or one that
+    /// is no number of seconds, is no wait.
+    #[tokio::test]
+    async fn a_rate_limited_response_keeps_its_retry_after() {
+        let rate_limited = |retry_after: Option<&str>| {
+            let mut response = http::Response::builder().status(429);
+            if let Some(value) = retry_after {
+                response = response.header("retry-after", value);
+            }
+            reqwest::Response::from(response.body(reqwest::Body::from("slow down")).unwrap())
+        };
+        let wait_of = |kind| match kind {
+            HsErrorKind::RateLimited(_, wait) => wait,
+            other => panic!("expected a rate limit, got {other:?}"),
+        };
+
+        let asked = successful(rate_limited(Some("12"))).await.unwrap_err();
+        let silent = successful(rate_limited(None)).await.unwrap_err();
+        let a_date = successful(rate_limited(Some("Wed, 21 Oct 2026 07:28:00 GMT")))
+            .await
+            .unwrap_err();
+
+        assert_eq!(wait_of(asked), Some(Duration::from_secs(12)));
+        assert_eq!(wait_of(silent), None);
+        assert_eq!(wait_of(a_date), None);
     }
 
     /// An oversized error body is truncated into the message, not rejected as
@@ -618,7 +650,7 @@ mod tests {
         for kind in [
             HsErrorKind::ServerError(530, "".into()),
             HsErrorKind::transport("connection reset"),
-            HsErrorKind::RateLimited("slow down".into()),
+            HsErrorKind::RateLimited("slow down".into(), None),
         ] {
             let error = user_events_with(&hs_id(), async { Err(kind) })
                 .await
@@ -630,7 +662,7 @@ mod tests {
                     error,
                     crate::errors::EventProcessorError::HsEventsStreamServerError(_)
                         | crate::errors::EventProcessorError::HsEventsStreamTransportFailed(_)
-                        | crate::errors::EventProcessorError::HsEventsStreamRateLimited
+                        | crate::errors::EventProcessorError::HsEventsStreamRateLimited { .. }
                 ),
                 "{error:?}"
             );

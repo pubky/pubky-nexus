@@ -1,5 +1,6 @@
 use std::fmt::Display;
 use std::sync::Arc;
+use std::time::Duration;
 
 use nexus_common::db::kv::RedisError;
 use nexus_common::db::{GraphError, PubkyClientError};
@@ -100,9 +101,10 @@ pub enum EventProcessorError {
     #[error("PubkyClientError: {0}")]
     PubkyClientError(Arc<PubkyClientError>),
 
-    /// A homeserver's /events-stream answered 429 Too Many Requests.
+    /// A homeserver's /events-stream answered 429 Too Many Requests. `retry_after` is the
+    /// wait its `Retry-After` header asked for, if it had one.
     #[error("HS /events-stream rate limited (429)")]
-    HsEventsStreamRateLimited,
+    HsEventsStreamRateLimited { retry_after: Option<Duration> },
 
     /// Transport to a homeserver's /events-stream failed.
     #[error("HsEventsStreamTransportFailed: {0}")]
@@ -189,13 +191,15 @@ impl From<HsError> for EventProcessorError {
         let message = error.to_string();
         match error.kind {
             HsErrorKind::TooLarge { got, max } => Self::FetchSizeExceeded(got, max),
-            HsErrorKind::RateLimited(_) if on_stream => Self::HsEventsStreamRateLimited,
+            HsErrorKind::RateLimited(_, retry_after) if on_stream => {
+                Self::HsEventsStreamRateLimited { retry_after }
+            }
             HsErrorKind::ServerError(..) if on_stream => Self::HsEventsStreamServerError(message),
             HsErrorKind::Transport(_) | HsErrorKind::Timeout if on_stream => {
                 Self::HsEventsStreamTransportFailed(message)
             }
             HsErrorKind::NotFound(_) => PubkyClientError::NotFound404 { message }.into(),
-            HsErrorKind::RateLimited(_) => PubkyClientError::TooManyRequests429 { message }.into(),
+            HsErrorKind::RateLimited(..) => PubkyClientError::TooManyRequests429 { message }.into(),
             HsErrorKind::ServerError(..) => PubkyClientError::ServerError5xx { message }.into(),
             // 408 is a timeout, retried like one.
             HsErrorKind::Rejected(status, _) if (400..500).contains(&status) && status != 408 => {
@@ -276,7 +280,7 @@ impl EventProcessorError {
             self,
             Self::GraphQueryFailed(true, _)
                 | Self::IndexOperationFailed(true, _)
-                | Self::HsEventsStreamRateLimited
+                | Self::HsEventsStreamRateLimited { .. }
                 | Self::HsEventsStreamTransportFailed(_)
                 // Only the /events-stream request maps a 5xx to this variant. A 5xx
                 // on any other fetch (a file a user can point at any host) stays a
@@ -298,6 +302,15 @@ impl EventProcessorError {
             self,
             Self::GraphQueryFailed(..) | Self::IndexOperationFailed(..)
         ) || self.is_rate_limited_fetch()
+    }
+
+    /// The wait a homeserver asked for when it rate limited a user's event stream: its 429's
+    /// `Retry-After`. `None` for any other failure, and for a 429 that named no wait.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::HsEventsStreamRateLimited { retry_after } => *retry_after,
+            _ => None,
+        }
     }
 
     /// Whether a fetch of an event's content, not of the event stream, answered 429.
@@ -377,6 +390,22 @@ mod tests {
         HsError::new(&hs, op, kind).into()
     }
 
+    /// The wait a rate-limited event stream asked for reaches the read's error. No other
+    /// failure names one: not a rate limit without the header, not a rate-limited content
+    /// fetch, whose wait is not the homeserver's to set for the user's whole read.
+    #[test]
+    fn the_wait_a_rate_limited_event_stream_asked_for_is_kept() {
+        let asked = Some(Duration::from_secs(7));
+        let rate_limited =
+            |op, retry_after| hs_error(op, HsErrorKind::RateLimited("".into(), retry_after));
+
+        assert_eq!(rate_limited(HsOp::UserEvents, asked).retry_after(), asked);
+        assert_eq!(rate_limited(HsOp::UserEvents, None).retry_after(), None);
+        assert_eq!(rate_limited(HsOp::GetResource, asked).retry_after(), None);
+        let server_error = hs_error(HsOp::UserEvents, HsErrorKind::ServerError(503, "".into()));
+        assert_eq!(server_error.retry_after(), None);
+    }
+
     /// On the event stream, a 5xx, a transport failure or a 429 fail the
     /// read, so the user's task backs off.
     #[test]
@@ -387,7 +416,7 @@ mod tests {
             HsErrorKind::transport("connection refused"),
         );
         let timeout = hs_error(HsOp::UserEvents, HsErrorKind::Timeout);
-        let rate_limited = hs_error(HsOp::UserEvents, HsErrorKind::RateLimited("".into()));
+        let rate_limited = hs_error(HsOp::UserEvents, HsErrorKind::RateLimited("".into(), None));
 
         assert!(matches!(
             server_error,
@@ -403,7 +432,7 @@ mod tests {
         ));
         assert!(matches!(
             rate_limited,
-            EventProcessorError::HsEventsStreamRateLimited
+            EventProcessorError::HsEventsStreamRateLimited { retry_after: None }
         ));
         for err in [server_error, transport, timeout, rate_limited] {
             assert!(err.should_not_retry_now(), "{err}");
@@ -417,7 +446,7 @@ mod tests {
         for (op, kind) in [
             (HsOp::GetResource, HsErrorKind::ServerError(500, "".into())),
             (HsOp::GetBlob, HsErrorKind::transport("connection refused")),
-            (HsOp::GetBlob, HsErrorKind::RateLimited("".into())),
+            (HsOp::GetBlob, HsErrorKind::RateLimited("".into(), None)),
             (HsOp::UserEvents, HsErrorKind::NotFound("".into())),
             (
                 HsOp::UserEvents,
@@ -434,7 +463,7 @@ mod tests {
             matches!(&server_error, EventProcessorError::PubkyClientError(e) if matches!(e.as_ref(), PubkyClientError::ServerError5xx { .. })),
             "{server_error:?}"
         );
-        let rate_limited = hs_error(HsOp::GetBlob, HsErrorKind::RateLimited("".into()));
+        let rate_limited = hs_error(HsOp::GetBlob, HsErrorKind::RateLimited("".into(), None));
         assert!(
             matches!(&rate_limited, EventProcessorError::PubkyClientError(e) if matches!(e.as_ref(), PubkyClientError::TooManyRequests429 { .. })),
             "{rate_limited:?}"
@@ -528,7 +557,7 @@ mod tests {
     fn retried_fetch_errors_take_the_transient_class_and_keep_the_limit() {
         for err in [
             hs_error(HsOp::GetResource, HsErrorKind::ServerError(500, "".into())),
-            hs_error(HsOp::GetResource, HsErrorKind::RateLimited("".into())),
+            hs_error(HsOp::GetResource, HsErrorKind::RateLimited("".into(), None)),
             hs_error(HsOp::GetResource, HsErrorKind::Rejected(408, "".into())),
             hs_error(HsOp::GetResource, HsErrorKind::Timeout),
             hs_error(

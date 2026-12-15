@@ -1,4 +1,5 @@
 use std::fmt::Display;
+use std::time::Duration;
 
 use pubky::errors::RequestError;
 use pubky_social_specs::PubkyId;
@@ -46,8 +47,9 @@ pub enum HsOp {
 pub enum HsErrorKind {
     #[error("HTTP 404: {0}")]
     NotFound(String),
+    /// The wait is what the answer's `Retry-After` header asked for, if it had one.
     #[error("HTTP 429: {0}")]
-    RateLimited(String),
+    RateLimited(String, Option<Duration>),
     #[error("HTTP {0}: {1}")]
     ServerError(u16, String),
     /// Any other non-2xx status.
@@ -71,11 +73,12 @@ pub enum HsErrorKind {
 
 impl HsErrorKind {
     /// Classifies a non-2xx status, keeping at most [`MAX_ERROR_BODY`] bytes of its body.
-    pub fn from_status(status: StatusCode, body: &[u8]) -> Self {
+    /// `retry_after` is the wait its `Retry-After` header asked for, kept for a 429.
+    pub fn from_status(status: StatusCode, body: &[u8], retry_after: Option<Duration>) -> Self {
         let body = format_error_body(body, MAX_ERROR_BODY);
         match status {
             StatusCode::NOT_FOUND => Self::NotFound(body),
-            StatusCode::TOO_MANY_REQUESTS => Self::RateLimited(body),
+            StatusCode::TOO_MANY_REQUESTS => Self::RateLimited(body, retry_after),
             s if s.is_server_error() => Self::ServerError(s.as_u16(), body),
             s => Self::Rejected(s.as_u16(), body),
         }
@@ -110,8 +113,10 @@ impl HsErrorKind {
     pub fn from_sdk(error: pubky::Error) -> Self {
         match error {
             pubky::Error::Request(RequestError::Server {
-                status, message, ..
-            }) => Self::from_status(status, message.as_bytes()),
+                status,
+                message,
+                retry_after,
+            }) => Self::from_status(status, message.as_bytes(), retry_after),
             pubky::Error::Request(RequestError::Transport(e)) => Self::from_reqwest(&e),
             pubky::Error::Request(
                 RequestError::Validation { .. }
@@ -169,6 +174,25 @@ mod tests {
         error
     }
 
+    /// The wait a 429's `Retry-After` asked for, which the SDK reads, is kept with the kind.
+    #[test]
+    fn a_rate_limit_keeps_the_wait_the_sdk_read() {
+        let rate_limited = |retry_after| {
+            HsErrorKind::from_sdk(pubky::Error::from(RequestError::Server {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                message: "slow down".into(),
+                retry_after,
+            }))
+        };
+        let asked = Some(Duration::from_secs(3));
+
+        assert!(matches!(rate_limited(asked), HsErrorKind::RateLimited(_, wait) if wait == asked));
+        assert!(matches!(
+            rate_limited(None),
+            HsErrorKind::RateLimited(_, None)
+        ));
+    }
+
     /// SDK errors are classified so that statuses land by their code, validation failures
     /// are retried like failed requests, and errors building the request never.
     #[test]
@@ -181,7 +205,7 @@ mod tests {
             }))
         };
         assert!(matches!(server(404), HsErrorKind::NotFound(_)));
-        assert!(matches!(server(429), HsErrorKind::RateLimited(_)));
+        assert!(matches!(server(429), HsErrorKind::RateLimited(..)));
         assert!(matches!(server(503), HsErrorKind::ServerError(503, _)));
         assert!(matches!(server(400), HsErrorKind::Rejected(400, _)));
 
@@ -220,10 +244,11 @@ mod tests {
 
     #[test]
     fn statuses_are_classified() {
-        let kind =
-            |status: u16| HsErrorKind::from_status(StatusCode::from_u16(status).unwrap(), b"");
+        let kind = |status: u16| {
+            HsErrorKind::from_status(StatusCode::from_u16(status).unwrap(), b"", None)
+        };
         assert!(matches!(kind(404), HsErrorKind::NotFound(_)));
-        assert!(matches!(kind(429), HsErrorKind::RateLimited(_)));
+        assert!(matches!(kind(429), HsErrorKind::RateLimited(..)));
         assert!(matches!(kind(503), HsErrorKind::ServerError(503, _)));
         assert!(matches!(kind(400), HsErrorKind::Rejected(400, _)));
         assert!(matches!(kind(302), HsErrorKind::Rejected(302, _)));
@@ -235,7 +260,7 @@ mod tests {
     fn homeserver_text_is_capped() {
         let huge = "x".repeat(MAX_ERROR_BODY * 4);
 
-        let status = HsErrorKind::from_status(StatusCode::BAD_GATEWAY, huge.as_bytes());
+        let status = HsErrorKind::from_status(StatusCode::BAD_GATEWAY, huge.as_bytes(), None);
         let sdk_status = HsErrorKind::from_sdk(pubky::Error::from(RequestError::Server {
             status: StatusCode::BAD_GATEWAY,
             message: huge.clone(),

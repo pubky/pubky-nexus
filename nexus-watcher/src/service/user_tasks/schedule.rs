@@ -41,6 +41,8 @@ impl PollTiming {
 /// - A failed read doubles the wait up to the max backoff. It starts from the poll interval
 ///   when the failure was ours ([`EventProcessorError::is_ours`]), and from the initial
 ///   backoff when it was the homeserver's or the user's. Any read that succeeds resets it.
+/// - A read the homeserver rate limited with a `Retry-After` waits what it asked for, up to
+///   the max backoff, in place of that backoff, and is not counted as a failure by it.
 ///
 /// No wait after a read that found nothing or failed is below the poll interval, whatever
 /// the idle interval and the backoffs are set to, so such a user is never read in a tight loop.
@@ -91,6 +93,12 @@ impl PollSchedule {
     }
 
     fn backoff(&mut self, error: &EventProcessorError) -> Duration {
+        // The homeserver said when to come back, which is better than a guess that doubles.
+        if let Some(retry_after) = error.retry_after() {
+            return retry_after
+                .min(self.timing.max_backoff)
+                .max(self.timing.poll_interval);
+        }
         let first = if error.is_ours() {
             self.timing.poll_interval
         } else {
@@ -133,6 +141,61 @@ mod tests {
             true,
             "deadlock".into(),
         ))
+    }
+
+    /// The homeserver rate limited the user's event stream, and asked for `retry_after`
+    /// seconds, if any.
+    fn rate_limited(retry_after: Option<u64>) -> Result<ReadOutcome, EventProcessorError> {
+        Err(EventProcessorError::HsEventsStreamRateLimited {
+            retry_after: retry_after.map(Duration::from_secs),
+        })
+    }
+
+    /// A rate-limited read waits what the homeserver asked for, each time: the wait does
+    /// not double, however often the homeserver says it again.
+    #[test]
+    fn a_rate_limited_read_waits_what_the_homeserver_asked_for() {
+        let mut schedule = PollSchedule::new(timing());
+
+        let waits: Vec<u64> = (0..4)
+            .map(|_| secs(&mut schedule, rate_limited(Some(30))))
+            .collect();
+
+        assert_eq!(waits, [30, 30, 30, 30]);
+    }
+
+    /// A homeserver that asks for less than the poll interval is asked again after one poll
+    /// interval, and one that asks for more than the max backoff after the max backoff.
+    #[test]
+    fn a_retry_after_stays_between_the_poll_interval_and_the_max_backoff() {
+        let mut schedule = PollSchedule::new(timing());
+
+        assert_eq!(secs(&mut schedule, rate_limited(Some(1))), 5);
+        assert_eq!(secs(&mut schedule, rate_limited(Some(0))), 5);
+        assert_eq!(secs(&mut schedule, rate_limited(Some(86_400))), 3_600);
+    }
+
+    /// A rate limit that names no wait backs off like any failure of the homeserver.
+    #[test]
+    fn a_rate_limit_without_a_retry_after_backs_off() {
+        let mut schedule = PollSchedule::new(timing());
+
+        let waits: Vec<u64> = (0..3)
+            .map(|_| secs(&mut schedule, rate_limited(None)))
+            .collect();
+
+        assert_eq!(waits, [60, 120, 240]);
+    }
+
+    /// A wait the homeserver asked for is no step of the backoff: the failures around it
+    /// double as if it had not happened.
+    #[test]
+    fn a_retry_after_is_not_counted_by_the_backoff() {
+        let mut schedule = PollSchedule::new(timing());
+
+        assert_eq!(secs(&mut schedule, homeserver_failure()), 60);
+        assert_eq!(secs(&mut schedule, rate_limited(Some(30))), 30);
+        assert_eq!(secs(&mut schedule, homeserver_failure()), 120);
     }
 
     /// A quiet user is read less and less often, down to once per idle interval.

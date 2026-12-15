@@ -113,7 +113,7 @@ async fn test_rate_limited_user_events_fail_as_the_event_streams_rate_limit() ->
     );
     let error = EventProcessorError::from(error);
     assert!(
-        matches!(error, EventProcessorError::HsEventsStreamRateLimited),
+        matches!(error, EventProcessorError::HsEventsStreamRateLimited { .. }),
         "{error:?}"
     );
 
