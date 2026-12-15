@@ -610,11 +610,14 @@ mod tests {
     }
 
     #[test]
-    fn hs_not_found_404_stays_retryable_per_user() {
+    fn a_fetch_404_does_not_end_the_read() {
         let err = EventProcessorError::from(PubkyClientError::NotFound404 {
             message: "Not found".to_string(),
         });
-        assert!(!err.should_not_retry_now(), "a 404 must not end the read");
+        assert!(
+            !err.should_not_retry_now(),
+            "a 404 on an event's fetch must not end the read"
+        );
     }
 
     /// A failed flip step names the step and its cause, and takes one retry class whatever
