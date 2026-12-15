@@ -20,7 +20,7 @@ pub(super) type Jitter = fn(Duration) -> Duration;
 ///
 /// The first read comes after `first_wait`, and each later one after the wait `schedule`
 /// gives for how the last one ended, spread by `jitter`. A failed read is logged and the user
-/// is read again after its backoff: the task never ends on an error. A read that panics
+/// is read again after the wait the schedule gives it: the task never ends on an error. A read that panics
 /// counts as one that failed on the homeserver's side, so events that make a handler panic
 /// are not handled again, up to the one that panics, more often than a failing homeserver is
 /// asked. A read in progress is not interrupted, so the task ends after it.

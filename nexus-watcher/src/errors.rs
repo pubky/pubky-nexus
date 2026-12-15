@@ -268,8 +268,9 @@ impl EventProcessorError {
     /// This method does not schedule a retry or backoff itself. Callers decide the
     /// consequence:
     ///
-    /// - A user's task ends its read there, and reads the user again after a backoff
-    ///   ([`Self::is_ours`] picks how long).
+    /// - A user's task ends its read there, and reads the user again after a backoff, or
+    ///   after the wait a rate-limited stream's `Retry-After` asked for ([`Self::is_ours`]
+    ///   and [`Self::retry_after`] pick how long).
     /// - The retry processor reschedules the event without consuming its retry
     ///   allowance, then stops its current batch.
     ///
