@@ -132,7 +132,7 @@ pub enum EventProcessorError {
     /// the copy skips it like a missing one. It only ever leaves the copy step wrapped in
     /// [`Self::FlipFailed`], so its retry class is the flip's: enqueued, never a batch stop, and
     /// no limit while the user is `v0`. So a full disk can never dead-letter a flip, nor can one
-    /// bad folder stall the homeserver's run: the retry runs the whole flip again, and the copy
+    /// bad folder stall the user's reads: the retry runs the whole flip again, and the copy
     /// skips what already exists. A file PUT's
     /// own failed write stays the counted [`Self::StaticSaveFailed`]: there the cost of giving
     /// up is one file, here it is a user stuck at `v0`.
@@ -264,7 +264,6 @@ impl EventProcessorError {
     /// This method does not schedule a retry or backoff itself. Callers decide the
     /// consequence:
     ///
-    /// - Event-processing loops abort the current batch or HS run.
     /// - A user's task ends its read there, and reads the user again after a backoff
     ///   ([`Self::is_ours`] picks how long).
     /// - The retry processor reschedules the event without consuming its retry
@@ -357,7 +356,7 @@ mod tests {
     }
 
     /// A failed grant credential refresh comes only from a signed-in client, which Nexus
-    /// is not in production: never retried, and the run goes on.
+    /// is not in production: never retried, and no read ends on it.
     #[test]
     fn credential_refresh_failure_is_not_retried() {
         let err = EventProcessorError::from(pubky::Error::from(CredentialRefreshError::Request {
@@ -381,7 +380,7 @@ mod tests {
     /// On the event stream, a 5xx, a transport failure or a 429 fail the
     /// read, so the user's task backs off.
     #[test]
-    fn event_stream_failures_abort_the_run() {
+    fn event_stream_failures_end_the_read() {
         let server_error = hs_error(HsOp::UserEvents, HsErrorKind::ServerError(530, "".into()));
         let transport = hs_error(
             HsOp::UserEvents,
@@ -443,10 +442,10 @@ mod tests {
         assert!(hs_error(HsOp::UserEvents, HsErrorKind::NotFound("".into())).is_not_found());
     }
 
-    /// A malformed event-stream request fails one user for the run: nothing is enqueued, the
-    /// run goes on, and the user's kept cursor has the next run ask again.
+    /// A malformed event-stream request fails that user's read: nothing is enqueued, and the
+    /// user's task asks again after its backoff, from the cursor it kept.
     #[test]
-    fn malformed_stream_request_skips_one_user_for_the_run() {
+    fn malformed_stream_request_fails_one_users_read() {
         let err = hs_error(HsOp::UserEvents, HsErrorKind::malformed("bad url"));
 
         assert!(matches!(err, EventProcessorError::Homeserver(_)), "{err:?}");
@@ -476,8 +475,8 @@ mod tests {
         }
     }
 
-    /// Any other 4xx is the server refusing the request: never retried, and the run goes
-    /// on (a fetch drops its event, the event stream skips its user) (#1202).
+    /// Any other 4xx is the server refusing the request: never retried. A fetch drops its
+    /// event, and the event stream fails its user's read, whose task backs off (#1202).
     #[test]
     fn rejected_fetches_are_not_retried() {
         for op in [HsOp::GetResource, HsOp::GetBlob, HsOp::UserEvents] {
@@ -554,8 +553,8 @@ mod tests {
         assert!(!not_found.is_flip_failed());
     }
 
-    /// The copy's disk error never stops a batch: one unreadable folder must not stall a
-    /// homeserver's run. Its retry class is the flip's, whose `FlipFailed` wraps it. A file
+    /// The copy's disk error never stops a batch: one unreadable folder must not stall the
+    /// user's reads. Its retry class is the flip's, whose `FlipFailed` wraps it. A file
     /// PUT's own failed write stays a counted retry.
     #[test]
     fn migration_disk_failure_is_a_per_event_error_wrapped_by_the_flip() {

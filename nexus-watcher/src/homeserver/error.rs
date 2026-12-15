@@ -61,8 +61,7 @@ pub enum HsErrorKind {
     TooLarge { got: u64, max: u64 },
     /// The SDK refused the request, could not decode the answer, or could not resolve a
     /// key: neither a status nor a transport failure. A failed fetch is retried; a failed
-    /// event-stream request skips its user for the run, cursor kept, and unlike a transport
-    /// failure never stops the run.
+    /// event-stream request ends its user's read, cursor kept, and the user's task backs off.
     #[error("sdk: {0}")]
     Sdk(String),
     /// A request that could not be built, e.g. from a malformed homeserver URL.
@@ -339,7 +338,7 @@ mod tests {
         assert!(matches!(kind, HsErrorKind::Timeout), "{kind:?}");
     }
 
-    /// A transport failure stops the run on the event stream, and is retried on a fetch.
+    /// A transport failure ends the read on the event stream, and is retried on a fetch.
     #[tokio::test]
     async fn transport_failures_stop_the_stream_and_retry_fetches() {
         let error = pubky::Error::from(RequestError::Transport(transport_error().await));

@@ -1,7 +1,7 @@
 //! Spec migration suite: a user moving from `pubky.app` (`v0`) to `social/v1`, end to end.
 //!
 //! Each test starts its own testnet with two homeservers, named primary and external, both
-//! read per user by the key-based runner. Users act through their own SDK
+//! read per user by the per-user processor. Users act through their own SDK
 //! sessions. A migration is what the app does: it runs the migration engine over the user's
 //! tree on the homeserver, which copies every `pub/pubky.app/` object to its `social/v1`
 //! form through the crate's own transforms and writes the `social/v1` profile last among the
