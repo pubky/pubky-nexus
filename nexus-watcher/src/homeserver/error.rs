@@ -47,7 +47,9 @@ pub enum HsOp {
 pub enum HsErrorKind {
     #[error("HTTP 404: {0}")]
     NotFound(String),
-    /// The wait is what the answer's `Retry-After` header asked for, if it had one.
+    /// The wait is the one the SDK read from the `Retry-After` of a refused `/events-stream`
+    /// request, if it named one. It is never read for the fetch of a resource or a blob,
+    /// whose `None` says nothing about the answer's header.
     #[error("HTTP 429: {0}")]
     RateLimited(String, Option<Duration>),
     #[error("HTTP {0}: {1}")]
@@ -73,7 +75,8 @@ pub enum HsErrorKind {
 
 impl HsErrorKind {
     /// Classifies a non-2xx status, keeping at most [`MAX_ERROR_BODY`] bytes of its body.
-    /// `retry_after` is the wait its `Retry-After` header asked for, kept for a 429.
+    /// `retry_after` is the wait the caller read from its `Retry-After` header, kept for a
+    /// 429: the SDK's for `/events-stream`, and none for a fetch.
     pub fn from_status(status: StatusCode, body: &[u8], retry_after: Option<Duration>) -> Self {
         let body = format_error_body(body, MAX_ERROR_BODY);
         match status {
