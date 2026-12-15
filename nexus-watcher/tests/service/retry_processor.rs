@@ -1984,7 +1984,7 @@ async fn test_social_v1_profile_entry_flips_a_v0_user() -> Result<()> {
 // with a homeserver client stub that answers the profile fetch.
 // ============================================================================
 
-/// The real event handler, fetching through `client` (owned, or an `Arc` a runner shares)
+/// The real event handler, fetching through `client` (owned, or an `Arc` a read shares)
 /// and reading the retry queue `store`; `files` must outlive it. The stub also resolves the
 /// homeserver lookups (a file PUT checks its blob's host), so nothing goes to the network.
 fn default_handler(
@@ -2192,11 +2192,10 @@ async fn test_a_5xx_at_the_fetch_flips_the_user_and_queues_the_profile_put_as_a_
         Epoch::V0,
         "the API reads the pubky.app profile at v0 before the flip"
     );
-    let runner = primary_runner(client, handler, store.clone()).await?;
+    let read = scripted_read(client, handler, store.clone()).await?;
 
     let now = Utc::now().timestamp_millis();
-    runner
-        .run_internal()
+    read.run_internal()
         .await
         .expect("a 5xx at the fetch must not fail the batch");
 
@@ -2481,7 +2480,7 @@ async fn test_a_failed_migration_step_comes_out_of_the_handler_as_flip_failed() 
     );
     assert!(
         store.get(&IndexKey::for_uri(&flip_uri)).await?.is_none(),
-        "the handler queues nothing itself; the runner does"
+        "the handler queues nothing itself; the read does"
     );
 
     // The row reads again: the retry runs the step whole and the flip lands
@@ -2603,9 +2602,8 @@ async fn test_a_flip_replayed_by_the_feed_and_retried_from_the_queue_converge() 
     store.put(&ready_put_entry(&flip_uri, 1)).await?;
 
     // The feed replays the batch
-    let runner = primary_runner(client, handler.clone(), store.clone()).await?;
-    runner
-        .run_internal()
+    let read = scripted_read(client, handler.clone(), store.clone()).await?;
+    read.run_internal()
         .await
         .expect("the replayed flip must not fail the batch");
 
@@ -2916,7 +2914,7 @@ async fn test_graph_error_on_the_flip_is_rescheduled_without_counting_and_stops_
 // sits in the retry queue with the user still at `v0`; the DELs that follow would
 // otherwise be handled and delete what the flip's internal migration is about to move,
 // and the writes ignored and lost. These tests drive the events through
-// the primary runner and the retry processor with the real handler, one in-memory
+// a scripted read and the retry processor with the real handler, one in-memory
 // queue shared by the scheduler, the handler's gate and the processor.
 // ============================================================================
 
@@ -2947,9 +2945,8 @@ impl ScriptedRead {
     }
 }
 
-/// A [`ScriptedRead`] of the lines scripted on `client`. The name is left from the batch
-/// runner of the primary homeserver it replaced; there is no primary any more.
-async fn primary_runner(
+/// A [`ScriptedRead`] of the lines scripted on `client`.
+async fn scripted_read(
     client: Arc<MockHomeserverClient>,
     handler: Arc<dyn EventHandler>,
     store: Arc<dyn RetryStore>,
@@ -3047,11 +3044,10 @@ async fn test_pubky_app_dels_of_a_v0_user_are_deferred_while_their_flip_is_queue
     )
     .await?;
     corrupt_post_indexed_at(&user_id, &post_id).await?;
-    let runner = primary_runner(client, handler.clone(), store.clone()).await?;
+    let read = scripted_read(client, handler.clone(), store.clone()).await?;
 
     let now = Utc::now().timestamp_millis();
-    runner
-        .run_internal()
+    read.run_internal()
         .await
         .expect("a queued flip and deferred DELs must not fail the batch");
 
@@ -3075,14 +3071,14 @@ async fn test_pubky_app_dels_of_a_v0_user_are_deferred_while_their_flip_is_queue
             "the DEL of {uri} is queued with the dependency class"
         );
 
-        // What the runner queued: a missing dependency naming the flip
+        // What the read queued: a missing dependency naming the flip
         let err = retrieve_and_handle_event_line(
             &format!("DEL {uri}"),
             &test_homeserver_id(),
             handler.clone(),
         )
         .await
-        .expect_err("a deferred DEL is an error, so the runner queues it");
+        .expect_err("a deferred DEL is an error, so the read queues it");
         assert!(
             matches!(&err, EventProcessorError::MissingDependency { dependency } if *dependency == vec![flip_uri.clone()]),
             "{uri}: {err:?}"
@@ -3161,11 +3157,10 @@ async fn test_a_social_v1_write_behind_a_failed_flip_is_held_and_indexed_once_th
     // The flip's posts step fails on this row; the graph answers every other query
     let indexed_at = find_post_details(&user_id, &post_id).await?.indexed_at;
     corrupt_post_indexed_at(&user_id, &post_id).await?;
-    let runner = primary_runner(client, handler.clone(), store.clone()).await?;
+    let read = scripted_read(client, handler.clone(), store.clone()).await?;
 
     let now = Utc::now().timestamp_millis();
-    runner
-        .run_internal()
+    read.run_internal()
         .await
         .expect("a queued flip and a held write must not fail the batch");
 
@@ -3492,10 +3487,9 @@ async fn test_pubky_app_del_of_a_v0_user_without_a_queued_flip_is_handled() -> R
     let store = new_in_memory_store();
     let files = tempfile::TempDir::new()?;
     let handler = default_handler(client.clone(), &files, store.clone());
-    let runner = primary_runner(client, handler, store.clone()).await?;
+    let read = scripted_read(client, handler, store.clone()).await?;
 
-    runner
-        .run_internal()
+    read.run_internal()
         .await
         .expect("a handled DEL must not fail the batch");
 
@@ -3521,7 +3515,7 @@ async fn test_pubky_app_del_of_a_v0_user_without_a_queued_flip_is_handled() -> R
 // backoff while the batch goes on, counted with `max_retries`, and rescheduled past
 // that limit for as long as the user is still `v0` in the graph. The flip step
 // produces it (the tests through the real handler above); these return it from a
-// stub handler, through the primary runner and the retry processor with the
+// stub handler, through a scripted read and the retry processor with the
 // in-memory queue. The source is the connection-class graph error, whose own class
 // would stop the batch; the error's unit tests pin every source to the one class.
 // The `v1` user's case, dead-lettered at `warn`, is in the processor's own tests,
@@ -3552,7 +3546,7 @@ fn another_users_post_uri() -> String {
     post_uri_builder(random_pubky_id().to_string(), "0032SSN7Q4EVG".to_string())
 }
 
-/// The runner's first attempt: the flip step fails, the flip is queued with the transient
+/// The read's first attempt: the flip step fails, the flip is queued with the transient
 /// class and the next event is handled. The retry processor then picks that entry up below the
 /// limit: the flip step fails again, the entry is rescheduled with the transient backoff and
 /// its count raised, and the entry behind it is handled.
@@ -3569,11 +3563,10 @@ async fn test_a_failed_flip_step_is_queued_and_rescheduled_with_the_transient_cl
     ])));
     let store = new_in_memory_store();
     let handler = create_mock_handler(Err(flip_failed_on_a_connection()), Some(&flip_uri));
-    let runner = primary_runner(client, handler.clone(), store.clone()).await?;
+    let read = scripted_read(client, handler.clone(), store.clone()).await?;
 
     let now = Utc::now().timestamp_millis();
-    runner
-        .run_internal()
+    read.run_internal()
         .await
         .expect("a failed flip step must not fail the batch");
 
