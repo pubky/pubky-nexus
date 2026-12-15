@@ -13,13 +13,13 @@ use pubky_social_specs::legacy_v0::traits::{HasIdPath, HasPath};
 use pubky_social_specs::legacy_v0::{
     self, try_parse_pubky_path, ExtendedParsedUri, PubkyAppBlob, PubkyAppBookmark, PubkyAppFeed,
     PubkyAppFile, PubkyAppFollow, PubkyAppLastRead, PubkyAppMute, PubkyAppPost, PubkyAppTag,
-    PubkyAppUser, APP_PATH,
+    PubkyAppUser, APP_PATH, PUBLIC_PATH,
 };
 use pubky_social_specs::traits::{HasIdPath as _, HasPath as _};
 use pubky_social_specs::{
     epoch_segment, is_pubky_scheme, ParsedUri, PubkyId, PubkySocialBookmark, PubkySocialFeed,
     PubkySocialFile, PubkySocialFollow, PubkySocialMute, PubkySocialPost, PubkySocialTag,
-    PubkySocialUser, Resource, Visibility, SOCIAL_NAMESPACE,
+    PubkySocialUser, Resource, Root, Visibility, SOCIAL_NAMESPACE,
 };
 use url::Url;
 
@@ -38,6 +38,22 @@ pub enum Routed {
     /// No namespace, a `social` path without an epoch segment, or a path its own namespace's
     /// parser rejects.
     Malformed { reason: String },
+}
+
+/// The folders of a user's storage whose events the watcher asks a homeserver for: the
+/// `social` namespace, with every epoch, and the `pubky.app` folder. Only there does [`route`]
+/// find what [`super::classify`] indexes, or counts as skipped for its epoch.
+///
+/// Every other folder is left out. All [`route`] reads there is another app's tag file,
+/// which is skipped and not counted.
+///
+/// `pubky.app` comes last. A homeserver older than 0.10 reads one path filter from a
+/// request, the last, and it is where the users of such a homeserver write.
+pub fn event_folders() -> [String; 2] {
+    [
+        format!("/{}/{SOCIAL_NAMESPACE}/", Root::Pub.segment()),
+        format!("{PUBLIC_PATH}{APP_PATH}"),
+    ]
 }
 
 /// Routes `uri` by its namespace segment, taken from the frozen reader's lenient splitter.

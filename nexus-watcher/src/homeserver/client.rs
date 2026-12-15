@@ -12,7 +12,7 @@ use url::Url;
 
 use super::fetch::{fetch_capped, read_stream_capped, MAX_ERROR_BODY, MAX_RESOURCE_SIZE};
 use super::{HsError, HsErrorKind, HsOp};
-use crate::events::EventType;
+use crate::events::{event_folders, EventType};
 
 /// One event from a homeserver's per-user `/events-stream`: all the key-based
 /// processor needs from it.
@@ -61,7 +61,8 @@ impl From<pubky::Event> for HsStreamEvent {
 /// user ingestor and the periodic user-to-homeserver resolver.
 #[async_trait::async_trait]
 pub trait HomeserverClient: PkdnsHomeserverResolver + Send + Sync + 'static {
-    /// Per-user `GET /events-stream?user=<pk>:<cursor>&limit=&path=/pub/`, not live.
+    /// Per-user `GET /events-stream?user=<pk>:<cursor>&limit=`, not live, with one `path=`
+    /// for each of the [`event_folders`]: the user's events elsewhere are not sent.
     /// At most `limit` events are returned.
     async fn user_events(
         &self,
@@ -153,13 +154,17 @@ impl PubkyHomeserverClient {
         let hs_pk = hs.to_public_key().map_err(HsErrorKind::malformed)?;
         // We are building the stream without the live flag, so it performs an HTTP GET and closes.
         // See rustdoc of EventStreamBuilder::live()
-        let mut stream = self
+        let mut request = self
             .pubky
             .event_stream_for(&hs_pk)
             .add_users(vec![(user, Some(EventCursor::new(cursor)))])
             .map_err(HsErrorKind::from_sdk)?
-            .limit(limit)
-            .path("/pub/")
+            .limit(limit);
+        // The homeserver sends the events under any of the paths asked for.
+        for folder in event_folders() {
+            request = request.path(folder);
+        }
+        let mut stream = request
             .subscribe()
             .await
             .map_err(HsErrorKind::from_sdk)

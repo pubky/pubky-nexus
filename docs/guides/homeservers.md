@@ -28,7 +28,9 @@ group each config field under the task it drives:
 Every homeserver is read the same way, including the one that hosts most users:
 there is no primary homeserver and no rule that pins one first. Each user's
 events are pulled from their HS's `/events-stream` endpoint, from that user's own
-cursor (hence "key-based": keyed on each user's pubky).
+cursor (hence "key-based": keyed on each user's pubky). Only the events under
+`/pub/pubky.app/` and `/pub/social/` are asked for: what a user's other apps
+write is not sent, and costs no read.
 
 Each user is read by **their own task**. A user with a lot of new content, or
 whose HS is slow or down, holds up nobody else. `UserTaskSupervisor` (task

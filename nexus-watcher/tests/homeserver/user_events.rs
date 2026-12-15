@@ -1,8 +1,7 @@
 //! The `/events-stream` request the client builds: which homeserver and user it asks, from
-//! which cursor, and that a rate-limited request fails as such. The count is capped by the
-//! client itself (`read_user_events`), so it is covered by a unit test instead, and the
-//! `/pub/` path filter cannot be observed, because the homeserver accepts writes only under
-//! `/pub/`.
+//! which cursor and for which folders, and that a rate-limited request fails as such. The
+//! count is capped by the client itself (`read_user_events`), so it is covered by a unit test
+//! instead.
 
 use std::time::{Duration, Instant};
 
@@ -12,7 +11,7 @@ use crate::event_processor::utils::watcher::{
 };
 use nexus_common::types::DynError;
 use nexus_watcher::errors::EventProcessorError;
-use pubky::{Keypair, PublicKey};
+use pubky::{Keypair, PublicKey, ResourcePath};
 use pubky_social_specs::PubkyId;
 use pubky_testnet::pubky_homeserver::{
     ConfigToml, GlobPattern, HttpMethod, LimitKeyType, PathLimit,
@@ -58,6 +57,39 @@ async fn test_user_events_come_from_the_homeserver_after_the_cursor() -> Result<
     assert_eq!(rest.len(), 1, "{rest:?}");
     assert!(rest[0].cursor > cursor, "{rest:?}");
     assert_eq!(rest[0].owner().z32(), user_id);
+
+    Ok(())
+}
+
+/// A user's events come from the folders Nexus reads only: a file they wrote in another
+/// app's folder is not among them, whatever came before and after it, while a file in the
+/// `social` namespace is, and so is their `pubky.app` profile.
+#[tokio_shared_rt::test(shared)]
+async fn test_user_events_leave_out_the_folders_of_other_apps() -> Result<(), DynError> {
+    let mut test = WatcherTest::setup(None).await?;
+    let user_kp = Keypair::random();
+    let user_id = test.create_user(&user_kp, &profile("user")).await?;
+    let elsewhere: ResourcePath = "/pub/example.app/notes/1".parse()?;
+    test.put(&user_kp, &elsewhere, "a note").await?;
+    // Not a resource of the epoch, so reading it changes nothing in Nexus.
+    let social: ResourcePath = "/pub/social/v1/notes/1".parse()?;
+    test.put(&user_kp, &social, "a note").await?;
+    let client = &test.event_processor_runner.client;
+
+    let events = client
+        .user_events(&test.homeserver_id, &user_kp.public_key(), 0, 100)
+        .await?;
+
+    test.cleanup_user(&user_kp).await?;
+
+    let uris: Vec<&str> = events.iter().map(|event| event.uri()).collect();
+    assert_eq!(
+        uris,
+        [
+            format!("pubky://{user_id}/pub/pubky.app/profile.json"),
+            format!("pubky://{user_id}/pub/social/v1/notes/1"),
+        ]
+    );
 
     Ok(())
 }
