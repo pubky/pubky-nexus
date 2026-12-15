@@ -22,3 +22,14 @@ groups:
         annotations:
           summary: "Nexus is reporting Neo4j query errors"
           description: "{{ $value | printf \"%.2f\" }} Neo4j query errors/s over the last 5 minutes."
+
+      # Users who carry trust and are beyond `max_user_tasks`: the limit is set too low
+      # for the users it is meant to keep. Always 0 with no limit set.
+      - alert: NexusTrustedUsersWithoutTask
+        expr: max(watcher_user_tasks_trusted_without_task) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Trusted users are not being indexed"
+          description: "{{ $value }} trusted users are beyond max_user_tasks and are not read. Raise the limit."

@@ -1044,6 +1044,19 @@ pub fn get_first_active_users_with_homeserver(limit: usize, hs_blacklist: &[Stri
     .param("hs_blacklist", hs_blacklist.to_vec())
 }
 
+/// How many of the users [`get_first_active_users_with_homeserver`] orders carry trust. They
+/// come before every user who carries none, so the ones past a limit are this count less
+/// the limit.
+pub fn count_trusted_active_users(hs_blacklist: &[String]) -> Query {
+    Query::new(
+        "count_trusted_active_users",
+        "MATCH (u:User)-[r:HOSTED_BY]->(hs:Homeserver)
+         WHERE u.trust > 0 AND NOT coalesce(r.stale, false) AND NOT hs.id IN $hs_blacklist
+         RETURN count(u) AS trusted_users",
+    )
+    .param("hs_blacklist", hs_blacklist.to_vec())
+}
+
 /// Tags on a user applied by users in the viewer's Web of Trust (transitive
 /// FOLLOWS, 1..=depth). A follow cycle that reaches the viewer again does not add
 /// the viewer to the trusted tagger set. User existence is the anchor: the user

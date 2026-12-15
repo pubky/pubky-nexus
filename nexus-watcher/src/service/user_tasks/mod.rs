@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nexus_common::db::{fetch_all_rows_from_graph, queries};
+use nexus_common::db::{fetch_all_rows_from_graph, fetch_key_from_graph, queries};
 use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
 use nexus_common::types::DynError;
 use nexus_common::WatcherConfig;
@@ -40,6 +40,9 @@ struct UserTaskMetrics {
     /// User tasks the last sync left running, the ones told to stop and still finishing a
     /// read included.
     running: Gauge<u64>,
+    /// Users who carry trust and whom [`WatcherConfig::max_user_tasks`] leaves without a
+    /// task. Anything above 0 means trusted users are not read.
+    trusted_without_task: Gauge<u64>,
 }
 
 impl UserTaskMetrics {
@@ -54,6 +57,12 @@ impl UserTaskMetrics {
             running: meter
                 .u64_gauge("watcher.user_tasks.running")
                 .with_description("User tasks running after the last sync with the graph")
+                .build(),
+            trusted_without_task: meter
+                .u64_gauge("watcher.user_tasks.trusted_without_task")
+                .with_description(
+                    "Trusted users max_user_tasks left without a task at the last sync",
+                )
                 .build(),
         }
     }
@@ -183,11 +192,17 @@ impl UserTaskSupervisor {
         if *self.shutdown_rx.borrow() {
             return Ok(());
         }
-        let users = match self.max_tasks {
-            None => self.users_to_read().await?,
-            Some(max_tasks) => self.first_users_to_read(max_tasks).await?,
+        let (users, trusted_without_task) = match self.max_tasks {
+            None => (self.users_to_read().await?, 0),
+            Some(max_tasks) => (
+                self.first_users_to_read(max_tasks).await?,
+                self.trusted_users_left_out(max_tasks).await?,
+            ),
         };
         self.reconcile(users).await;
+        self.metrics
+            .trusted_without_task
+            .record(trusted_without_task, &[]);
         Ok(())
     }
 
@@ -300,6 +315,20 @@ impl UserTaskSupervisor {
             users.extend(UserToRead::new(row.get("user_id")?, &homeserver_id));
         }
         Ok(users)
+    }
+
+    /// How many users who carry trust the limit leaves without a task. They come first, so
+    /// it is the number of them past `max_tasks`. Only asked of the graph when the last
+    /// [`Self::first_users_to_read`] left any user out.
+    async fn trusted_users_left_out(&self, max_tasks: usize) -> Result<u64, DynError> {
+        if !self.users_left_out.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        let query = queries::get::count_trusted_active_users(&self.hs_blacklist.ids());
+        let trusted: u64 = fetch_key_from_graph(query, "trusted_users")
+            .await?
+            .unwrap_or_default();
+        Ok(trusted.saturating_sub(max_tasks as u64))
     }
 
     fn spawn(&self, user: &UserToRead) -> UserTask {
@@ -497,6 +526,11 @@ mod tests {
         assert_eq!(
             gauge_value(&exported, "watcher.user_tasks.running"),
             Some(running as u64)
+        );
+        // No limit, so no user is left without a task, trusted or not.
+        assert_eq!(
+            gauge_value(&exported, "watcher.user_tasks.trusted_without_task"),
+            Some(0)
         );
 
         Ok(())
@@ -784,6 +818,50 @@ mod tests {
         assert_eq!(limited.running().await.len(), 1);
         assert!(off.running().await.is_empty());
         limited.shutdown().await;
+
+        Ok(())
+    }
+
+    /// The graph is shared, so other trusted users may be counted with this test's two:
+    /// the numbers are the least they can be.
+    #[tokio_shared_rt::test(shared)]
+    async fn the_trusted_users_a_limit_leaves_without_a_task_are_counted() -> Result<(), DynError> {
+        StackManager::setup(&StackConfig::default()).await?;
+        let homeserver = random_id();
+        Homeserver::new(homeserver.clone()).put_to_graph().await?;
+        let trusted = [
+            create_user_on(&homeserver, 0, Some(0.02)).await?,
+            create_user_on(&homeserver, 0, Some(0.03)).await?,
+        ];
+        let (roomy, _roomy_shutdown_tx) = supervisor(Some(NO_USER_LEFT_OUT), Vec::new());
+        let (off, _off_shutdown_tx) = supervisor(Some(0), Vec::new());
+        let (mut one, _one_shutdown_tx) = supervisor(Some(1), Vec::new());
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        one.metrics = UserTaskMetrics::with_meter(provider.meter("test"));
+
+        // Cleaned up before the `?` and the asserts, so a failure leaves no trusted user.
+        let counted = async {
+            roomy.first_users_to_read(NO_USER_LEFT_OUT).await?;
+            let with_room_for_all = roomy.trusted_users_left_out(NO_USER_LEFT_OUT).await?;
+            off.first_users_to_read(0).await?;
+            let with_room_for_none = off.trusted_users_left_out(0).await?;
+            one.sync().await?;
+            Ok::<_, DynError>((with_room_for_all, with_room_for_none))
+        }
+        .await;
+        delete_users(&[&trusted[0], &trusted[1]]).await?;
+        one.shutdown().await;
+        provider.force_flush()?;
+        let exported = exporter.get_finished_metrics()?;
+        let (with_room_for_all, with_room_for_none) = counted?;
+
+        assert_eq!(with_room_for_all, 0);
+        assert!(with_room_for_none >= 2, "{with_room_for_none}");
+        let recorded = gauge_value(&exported, "watcher.user_tasks.trusted_without_task");
+        assert!(recorded >= Some(1), "{recorded:?}");
 
         Ok(())
     }

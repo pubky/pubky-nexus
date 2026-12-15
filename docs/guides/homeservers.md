@@ -166,14 +166,22 @@ a task again is read on from their cursor.
 
 `0` reads no user.
 
-*Monitoring:* the watcher logs `More users to read than max_user_tasks` at WARN
-once, when the limit starts to leave users out. From then on
+*Monitoring:* `watcher.user_tasks.trusted_without_task` (gauge) is the number of
+users who carry trust and are beyond the limit, as of the last sync. It is 0 with
+no limit set, and should stay 0 with one: the limit is meant to leave out
+accounts nobody trusts. Alert on any value above 0, as
+`NexusTrustedUsersWithoutTask` in
+[`docker/otel/alerts.yaml`](../../docker/otel/alerts.yaml) does, and raise
+`max_user_tasks` when it fires.
+
+The watcher also logs `More users to read than max_user_tasks` at WARN once,
+when the limit starts to leave any user out. From then on
 `watcher.user_tasks.running` stays at the limit, below
 `nexus.task.hs-resolver.mapped_users` minus `nexus.task.hs-resolver.stale_users`.
 
 *Tuning:* lower → less memory and fewer requests, more users whose content is
 not indexed. Keep it above the number of users who carry trust, or trusted users
-go unread too.
+go unread too, which the gauge above shows.
 
 ### `user_poll_interval_ms`
 
@@ -357,8 +365,8 @@ catch both:
 | `nexus.task.hs-resolver.heartbeat_timestamp` | gauge, unit `s` | Unix time of the resolver's most recent progress: a user handled or a run finished. |
 
 > ⚠️ **No resolver alert ships yet.** [`docker/otel/alerts.yaml`](../../docker/otel/alerts.yaml),
-> which the local [observability stack](observability.md) loads, holds only the
-> Neo4j query error rule. A resolver outage raises no alert
+> which the local [observability stack](observability.md) loads, holds the
+> Neo4j query error rule and the one for `max_user_tasks`. A resolver outage raises no alert
 > until you add rules for these metrics yourself.
 
 The three alerts below are the ones these metrics are built for. Write them
