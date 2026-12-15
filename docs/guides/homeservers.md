@@ -95,12 +95,18 @@ reads a user with none from their first event. In this order
    step 3 has read it, and the events it handles from there are handled again by
    the new one: their lines are appended to `/v0/events` a second time and their
    notifications sent again.
-3. Run `nexusd db migration run`. The `PrimaryUserCursorsSeed` migration gives
-   the feed's position to every user bound to the homeserver the feed read, then
-   deletes the feed's position. A user bound to no homeserver, or whose mapping
-   is stale, gets none: they are read from their first event once they are
-   bound.
-4. Start the new watcher.
+3. Run `nexusd db migration run`. The `PrimaryUserCursorsSeed` migration picks
+   the homeserver whose bound users have the most trust in sum, then the most
+   bound users, gives that homeserver's feed position to every user bound to
+   it, then deletes the feed's position. A user bound to no homeserver, or whose
+   mapping is stale, gets none: they are read from their first event once they
+   are bound.
+4. Check in the migration's log that the homeserver it names is the one the
+   feed read, and that it seeded its users. If it logged `no batch cursor for`
+   another homeserver, it picked that one, seeded nobody and still counts as
+   done: do not start the new watcher, which would read the feed's users from
+   their first event.
+5. Start the new watcher.
 
 There is no way back after step 3: with the feed's position deleted, a build
 that reads the feed would read the homeserver's whole history again.
