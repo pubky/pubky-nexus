@@ -29,12 +29,14 @@ homeserver they live on.
 
 1. **Remove the feed reading entirely**, along with everything that only existed to
    support it.
-2. **Go through all known users in rounds**, several at the same time. For each user,
-   Nexus asks their homeserver what is new, indexes it, and remembers where it stopped.
-   Most users have nothing new, so most of a round goes quickly.
+2. **Read every known user on their own**, all at the same time. Each user has a task
+   that asks their homeserver what is new, indexes it, remembers where it stopped and
+   waits before asking again. A user with nothing new is asked less and less often,
+   down to once every few minutes.
 3. **Keep it fair.** No single user or homeserver can hold up the others. A user with a
-   lot of new content gets part of it each round. A homeserver that stops answering is
-   skipped for a while, then tried again.
+   lot of new content is read in parts, one after the other, and nobody waits for them.
+   A user whose homeserver stops answering is asked less and less often, then tried
+   again.
 4. **Start from a seed.** A new Nexus starts from a short list of users chosen by the
    operator, plus the moderator account.
 5. **Grow by reference and on request.** A new user is added when indexed content
@@ -56,9 +58,9 @@ homeserver they live on.
 ### Negative ❌
 
 - New posts can take a little longer to show up. Today a post on the main homeserver
-  appears within a few seconds. After the change it appears when the round reaches its
-  author, which depends on how many users Nexus follows and how fast their homeservers
-  answer.
+  appears within a few seconds. After the change it appears when its author is next
+  asked: within a few seconds for a user who has been writing, and up to a few minutes
+  for one who had been quiet.
 - The main homeserver gets more requests, because Nexus asks about each user separately
   instead of reading one feed.
 - New accounts have to be found. Today Nexus notices a new account on the main
@@ -78,13 +80,16 @@ homeserver they live on.
 
 ## Open Questions
 
-- **How many users at once.** This decides how long a round takes and how much load
-  each homeserver sees.
+- **Whether to cap how many users are read at once.** The first version has no cap but
+  the database connections the reads share. A cap decides how much load each homeserver
+  sees.
 - **Whether the main homeserver can take the extra requests.** Its operators should
   agree.
 - **How apps other than Pubky App get new accounts indexed.**
 - **Whether to keep the limit on how many homeservers Nexus follows.** It stops anyone
-  from flooding Nexus with accounts on untrusted homeservers. We think it should stay.
+  from flooding Nexus with accounts on untrusted homeservers. The first version has
+  none and reads every homeserver that is not blacklisted; whether it comes back is
+  open.
 - **How the switch-over is done** on a running Nexus.
 
 ## Alternatives Considered
@@ -98,8 +103,13 @@ The state today: every rule stays written twice, and the feed can still skip eve
 One busy user could take the whole answer and leave the others waiting, and one bad
 user could make the request fail for everyone. So Nexus asks about one user at a time.
 
+### Going through the users in rounds, several at a time
+
+A round is as slow as its slowest users, and a user with new content waits for the
+round to come back to them. A task per user needs no round, and stays fair without a
+limit on how many users are read at once.
+
 ### Later, not part of this decision
 
-- Check quiet users less often.
 - Use the homeserver's planned "all users" read where it is available.
 - Keep connections open so new content arrives within seconds.
