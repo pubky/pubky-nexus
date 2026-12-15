@@ -641,7 +641,7 @@ mod tests {
     // --- get_resource_with / get_blob_with ---
 
     /// A 5xx or a transport failure fetching a resource or a blob, which any user can point
-    /// at any host, stays one event's failure and does not stop the run.
+    /// at any host, stays one event's failure and does not end the read.
     #[tokio::test]
     async fn resource_and_blob_failures_stay_per_event() {
         use crate::errors::EventProcessorError;

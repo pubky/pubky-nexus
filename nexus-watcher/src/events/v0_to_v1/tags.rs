@@ -555,7 +555,7 @@ mod tests {
 
     /// A page whose write changed nothing would be read forever: the drain fails instead, with
     /// a data anomaly. On its own it would be dropped; through the flip step it comes out as
-    /// `FlipFailed`, queued and retried whole rather than aborting the run or being lost.
+    /// `FlipFailed`, queued and retried whole rather than ending the read or being lost.
     #[tokio::test]
     async fn the_drain_fails_the_flip_step_when_a_page_changes_nothing() {
         let (result, steps) = drain_over(vec![Ok((2, 0))]).await;

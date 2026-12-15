@@ -31,7 +31,7 @@ static POST_LOCKS: LazyLock<StripedLocks> = LazyLock::new(|| StripedLocks::new(1
 /// before it reads the graph. A PUT of any of its version files and its DEL hold it from their
 /// first read of the post's external references to their last resource changes feed append.
 ///
-/// The live runners and the retry processor run in parallel. Without the lock, a handler paused
+/// The user tasks and the retry processor run in parallel. Without the lock, a handler paused
 /// between its post write and its references could, once another version's handler finished,
 /// replace that version's references with its own, or append an outbox that a concurrent
 /// delete already published and retracted. With it, the post's references are the ones of the

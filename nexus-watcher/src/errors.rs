@@ -351,7 +351,7 @@ mod tests {
         });
         assert!(
             !err.should_not_retry_now(),
-            "a 5xx outside the event stream is per-event and must not abort the run"
+            "a 5xx outside the event stream is per-event and must not end the read"
         );
     }
 
@@ -614,10 +614,7 @@ mod tests {
         let err = EventProcessorError::from(PubkyClientError::NotFound404 {
             message: "Not found".to_string(),
         });
-        assert!(
-            !err.should_not_retry_now(),
-            "a 404 is per-user and must not abort the run"
-        );
+        assert!(!err.should_not_retry_now(), "a 404 must not end the read");
     }
 
     /// A failed flip step names the step and its cause, and takes one retry class whatever

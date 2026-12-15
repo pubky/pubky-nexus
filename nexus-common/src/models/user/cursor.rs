@@ -85,8 +85,8 @@ impl UserHsCursor {
     /// Seeded atomically (`ZADD NX`) rather than under [`Self::write`]'s
     /// single-writer invariant, which does not reach here: the caller is the user
     /// ingestor, running on the retry-processor task and in the API as well as on the
-    /// user's task, and it publishes the user's `HOSTED_BY` edge before seeding —
-    /// so the user's task can fetch, index and `write` a real cursor in between.
+    /// user tasks, and it publishes the user's `HOSTED_BY` edge before seeding —
+    /// so the task the user then gets can fetch, index and `write` a real cursor in between.
     /// A read-then-write would clobber that with 0 and re-index the user's history.
     pub async fn init(user_id: &str, hs_id: &str) -> RedisResult<()> {
         let key = user_hs_cursor_key(user_id);

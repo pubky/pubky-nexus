@@ -255,8 +255,8 @@ mod tests {
     }
 
     /// On a fetch, the client's classification and `PubkyClientError::from` decide the same
-    /// for every SDK error, a build error and a timed-out request included: whether the run
-    /// stops, whether the event is retried, and whether it was a 404. The compiler cannot
+    /// for every SDK error, a build error and a timed-out request included: whether the read
+    /// ends, whether the event is retried, and whether it was a 404. The compiler cannot
     /// check the two lists against each other, so this does.
     #[tokio::test]
     async fn sdk_classification_agrees_with_the_shared_converter() {
