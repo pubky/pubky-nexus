@@ -30,7 +30,9 @@ burst = 5
 # A build that still reads the primary homeserver's `/events/` feed also requires
 # `homeserver`, `events_limit`, `primary_hs_monitoring_interval_ms` and
 # `monitored_homeservers_limit`, which this build ignores: add them back before rolling
-# back to one.
+# back to one. Rolling back is possible only until `nexusd db migration run` has run on
+# this build: it deletes the feed's position, and a build that reads the feed would then
+# read the homeserver's whole history again.
 
 # Maximum events per read of a user, on every homeserver (max: 100)
 key_based_events_limit = 50
