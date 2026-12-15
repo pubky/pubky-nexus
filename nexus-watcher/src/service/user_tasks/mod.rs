@@ -407,7 +407,8 @@ mod tests {
     use nexus_common::db::graph::Query;
     use nexus_common::db::PubkyClientResult;
     use nexus_common::models::user::{
-        set_user_homeserver, PkdnsHomeserverResolver, PkdnsRecord, UserDetails,
+        set_user_homeserver, set_user_homeserver_stale, PkdnsHomeserverResolver, PkdnsRecord,
+        UserDetails,
     };
     use nexus_common::{StackConfig, StackManager};
     use opentelemetry::metrics::MeterProvider;
@@ -716,6 +717,9 @@ mod tests {
         let trusted = create_user_on(&homeserver, now, Some(0.02)).await?;
         let more_trusted = create_user_on(&homeserver, now, Some(0.03)).await?;
         let on_blacklisted = create_user_on(&blacklisted_homeserver, 0, Some(0.04)).await?;
+        // The most trusted of all, and not read: their mapping is stale.
+        let with_a_stale_mapping = create_user_on(&homeserver, 0, Some(0.05)).await?;
+        set_user_homeserver_stale(&with_a_stale_mapping, true, None).await?;
         // On a homeserver hosting no trust: after every user of the one that hosts some,
         // however early they were indexed.
         let untrusted_homeserver = random_id();
@@ -737,6 +741,7 @@ mod tests {
             &trusted,
             &more_trusted,
             &on_blacklisted,
+            &with_a_stale_mapping,
             &on_untrusted_homeserver,
         ])
         .await?;
@@ -769,6 +774,7 @@ mod tests {
             "a user is listed with their homeserver"
         );
         assert_eq!(place(&on_blacklisted), None);
+        assert_eq!(place(&with_a_stale_mapping), None);
 
         Ok(())
     }
@@ -830,7 +836,8 @@ mod tests {
     }
 
     /// The graph is shared, so other trusted users may be counted with this test's two:
-    /// the numbers are the least they can be.
+    /// the numbers are the least they can be. This test's three users without trust are
+    /// listed and not counted.
     #[tokio_shared_rt::test(shared)]
     async fn the_trusted_users_a_limit_leaves_without_a_task_are_counted() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
@@ -840,6 +847,9 @@ mod tests {
             create_user_on(&homeserver, 0, Some(0.02)).await?,
             create_user_on(&homeserver, 0, Some(0.03)).await?,
         ];
+        for _ in 0..3 {
+            create_user_on(&homeserver, 0, None).await?;
+        }
         let (roomy, _roomy_shutdown_tx) = supervisor(Some(NO_USER_LEFT_OUT), Vec::new());
         let (off, _off_shutdown_tx) = supervisor(Some(0), Vec::new());
         let (mut one, _one_shutdown_tx) = supervisor(Some(1), Vec::new());
@@ -851,22 +861,36 @@ mod tests {
 
         // Cleaned up before the `?` and the asserts, so a failure leaves no trusted user.
         let counted = async {
-            roomy.first_users_to_read(NO_USER_LEFT_OUT).await?;
+            let listed = roomy.first_users_to_read(NO_USER_LEFT_OUT).await?.len();
+            let with_none_left_out = roomy.trusted_users_left_out(NO_USER_LEFT_OUT).await?;
+            // As after a sync that left users out: the trusted are counted, and all of them
+            // are within the limit.
+            roomy.users_left_out.store(true, Ordering::Relaxed);
             let with_room_for_all = roomy.trusted_users_left_out(NO_USER_LEFT_OUT).await?;
             off.first_users_to_read(0).await?;
             let with_room_for_none = off.trusted_users_left_out(0).await?;
             one.sync().await?;
-            Ok::<_, DynError>((with_room_for_all, with_room_for_none))
+            Ok::<_, DynError>((
+                listed as u64,
+                with_none_left_out,
+                with_room_for_all,
+                with_room_for_none,
+            ))
         }
         .await;
         delete_users(&[&trusted[0], &trusted[1]]).await?;
         one.shutdown().await;
         provider.force_flush()?;
         let exported = exporter.get_finished_metrics()?;
-        let (with_room_for_all, with_room_for_none) = counted?;
+        let (listed, with_none_left_out, with_room_for_all, with_room_for_none) = counted?;
 
+        assert_eq!(with_none_left_out, 0);
         assert_eq!(with_room_for_all, 0);
         assert!(with_room_for_none >= 2, "{with_room_for_none}");
+        assert!(
+            with_room_for_none < listed,
+            "{with_room_for_none} trusted of {listed} users"
+        );
         let recorded = gauge_value(&exported, "watcher.user_tasks.trusted_without_task");
         assert!(recorded >= Some(1), "{recorded:?}");
 
