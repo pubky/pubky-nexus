@@ -255,7 +255,8 @@ async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, HsE
 
 /// Fetches a user's events with `fetch`, and labels a failure as the `/events-stream`
 /// request's, which decides that it ends the user's read. A rate-limited request is not
-/// retried here: the user's task reads them again after its backoff.
+/// retried here: the user's task reads them again after the wait its `Retry-After` asked for,
+/// or after its backoff when it named none.
 async fn user_events_with(
     hs: &PubkyId,
     fetch: impl Future<Output = Result<Vec<HsStreamEvent>, HsErrorKind>>,

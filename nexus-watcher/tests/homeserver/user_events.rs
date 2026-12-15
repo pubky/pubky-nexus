@@ -87,7 +87,8 @@ async fn homeserver_allowing_one_stream_request_a_second(
 
 /// A rate-limited `/events-stream` request fails at once, as the homeserver's rate limit: a
 /// homeserver that allows one such request a second answers the second request in a row with
-/// a 429, which the client does not wait out. The user's task reads again after its backoff.
+/// a 429, which the client does not wait out. The failure carries the wait the homeserver's
+/// `Retry-After` asked for, after which the user's task reads again.
 #[tokio_shared_rt::test(shared)]
 async fn test_rate_limited_user_events_fail_as_the_event_streams_rate_limit() -> Result<(), DynError>
 {
@@ -113,7 +114,12 @@ async fn test_rate_limited_user_events_fail_as_the_event_streams_rate_limit() ->
     );
     let error = EventProcessorError::from(error);
     assert!(
-        matches!(error, EventProcessorError::HsEventsStreamRateLimited { .. }),
+        matches!(
+            error,
+            EventProcessorError::HsEventsStreamRateLimited {
+                retry_after: Some(_)
+            }
+        ),
         "{error:?}"
     );
 
