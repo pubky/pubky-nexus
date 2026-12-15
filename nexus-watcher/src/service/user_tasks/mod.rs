@@ -627,16 +627,20 @@ mod tests {
     }
 
     /// A user who takes the place of another gets their task once the other's has ended, so
-    /// the tasks never outnumber the limit.
+    /// the tasks never outnumber the limit. Each sync that changed the tasks logs what it
+    /// did, which is how an operator sees a limit take effect.
     #[tokio::test]
+    #[tracing_test::traced_test]
     async fn a_task_told_to_stop_holds_its_place_until_it_has_ended() {
         let (supervisor, _shutdown_tx) = supervisor(Some(2), Vec::new());
         let (a, b, c) = (user_to_read(), user_to_read(), user_to_read());
         supervisor.reconcile(vec![copy_of(&a), copy_of(&b)]).await;
+        assert!(logs_contain("started=2 stopped=0 running=2"));
 
         supervisor.reconcile(vec![copy_of(&c), copy_of(&a)]).await;
 
         assert_eq!(users_with_a_task(&supervisor).await, sorted(&[&a, &b]));
+        assert!(logs_contain("started=0 stopped=1 running=2"));
 
         while supervisor.running().await.contains(&b.key) {
             tokio::task::yield_now().await;
@@ -644,6 +648,7 @@ mod tests {
         supervisor.reconcile(vec![copy_of(&c), copy_of(&a)]).await;
 
         assert_eq!(users_with_a_task(&supervisor).await, sorted(&[&a, &c]));
+        assert!(logs_contain("started=1 stopped=0 running=2"));
         supervisor.shutdown().await;
     }
 
@@ -794,6 +799,8 @@ mod tests {
         warnings(0);
 
         let (tight, _tight_shutdown_tx) = supervisor(Some(1), Vec::new());
+        assert_eq!(tight.first_users_to_read(1).await?.len(), 1);
+        warnings(1);
         assert_eq!(tight.first_users_to_read(1).await?.len(), 1);
         assert_eq!(tight.first_users_to_read(1).await?.len(), 1);
         warnings(1);
