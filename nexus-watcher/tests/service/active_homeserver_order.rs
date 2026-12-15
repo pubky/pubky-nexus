@@ -75,7 +75,7 @@ async fn create_active_user_on_homeserver_with_trust(
     let user_id = random_pubky_id();
     let user = UserDetails {
         id: user_id.clone(),
-        name: "prioritization-test-user".into(),
+        name: "homeserver-order-test-user".into(),
         bio: None,
         status: None,
         links: Vec::new(),
@@ -90,7 +90,7 @@ async fn create_active_user_on_homeserver_with_trust(
 
     if let Some(trust) = trust {
         let query = Query::new(
-            "prioritization_test_set_trust",
+            "homeserver_order_test_set_trust",
             "MATCH (u:User {id: $id}) SET u.trust = $trust",
         )
         .param("id", user_id.to_string())
@@ -117,7 +117,7 @@ async fn create_active_user_on_homeserver_with_trust(
 async fn delete_users(user_ids: &[PubkyId]) -> Result<(), DynError> {
     let ids: Vec<String> = user_ids.iter().map(ToString::to_string).collect();
     let query = Query::new(
-        "prioritization_test_delete_users",
+        "homeserver_order_test_delete_users",
         "MATCH (u:User) WHERE u.id IN $ids DETACH DELETE u",
     )
     .param("ids", ids);
