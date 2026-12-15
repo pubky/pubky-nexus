@@ -329,7 +329,8 @@ mod tests {
     }
 
     /// Backoffs set to zero, or a max below the poll interval, do not have a user whose reads
-    /// fail read in a tight loop: the wait is the poll interval at least.
+    /// fail read in a tight loop: the wait is the poll interval at least, also when the
+    /// homeserver asked for a wait that the max cuts down.
     #[test]
     fn a_failed_read_waits_the_poll_interval_at_least() {
         let zero_backoffs = PollTiming {
@@ -341,8 +342,10 @@ mod tests {
             max_backoff: Duration::from_secs(1),
             ..timing()
         };
+        let failures: [fn() -> Result<ReadOutcome, EventProcessorError>; 3] =
+            [homeserver_failure, our_failure, || rate_limited(Some(30))];
         for timing in [zero_backoffs, max_below_the_poll_interval] {
-            for failure in [homeserver_failure, our_failure] {
+            for failure in failures {
                 let mut schedule = PollSchedule::new(timing);
 
                 let waits: Vec<u64> = (0..3).map(|_| secs(&mut schedule, failure())).collect();
