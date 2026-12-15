@@ -37,16 +37,9 @@ pub struct RetryProcessor {
 
 impl RetryProcessor {
     /// Runs [`Self::run_internal`] on its own task, and waits for it to end: see
-    /// [`run_on_own_task`]. The span names no homeserver: a run retries every homeserver's
-    /// entries.
+    /// [`run_on_own_task`].
     pub async fn run(self: Arc<Self>) -> Result<(), RunError> {
-        run_on_own_task(
-            "RetryProcessor",
-            None,
-            SLOW_RUN_THRESHOLD,
-            self.run_internal(),
-        )
-        .await
+        run_on_own_task("RetryProcessor", SLOW_RUN_THRESHOLD, self.run_internal()).await
     }
 
     /// Retries every entry that is ready, batch by batch, until none is left or shutdown is

@@ -147,21 +147,12 @@ pub trait TEventProcessor: Send + Sync + 'static {
 /// A run that takes longer than `slow_run_threshold` is logged as slow, again after each
 /// further threshold, and still waited for: it is not stopped, so the next run cannot start
 /// next to it. A run that never returns therefore holds up its loop for good.
-///
-/// `homeserver` is the homeserver the run is bound to, named in its span. The retry processor,
-/// whose run retries every homeserver's entries, names none.
 pub(crate) async fn run_on_own_task(
     instance_name: &'static str,
-    homeserver: Option<&PubkyId>,
     slow_run_threshold: Duration,
     run_internal: impl Future<Output = Result<(), EventProcessorError>> + Send + 'static,
 ) -> Result<(), RunError> {
-    let homeserver = homeserver.map(tracing::field::display);
-    let span = tracing::info_span!(
-        "event_processor.run",
-        service = %instance_name,
-        homeserver,
-    );
+    let span = tracing::info_span!("event_processor.run", service = %instance_name);
     let started = tokio::time::Instant::now();
     let mut handle = tokio::spawn(run_internal.instrument(span));
 
@@ -170,7 +161,6 @@ pub(crate) async fn run_on_own_task(
             Ok(join_result) => break join_result,
             Err(_) => warn!(
                 service = %instance_name,
-                homeserver,
                 running_for_secs = started.elapsed().as_secs(),
                 "Event processor run is slow; waiting for it to finish"
             ),
@@ -188,7 +178,6 @@ pub(crate) async fn run_on_own_task(
         .inspect_err(|je| {
             error!(
                 service = %instance_name,
-                homeserver,
                 error = ?je,
                 "Event processor JoinError"
             )
@@ -200,7 +189,6 @@ pub(crate) async fn run_on_own_task(
         Err(e) => {
             error!(
                 service = %instance_name,
-                homeserver,
                 error = ?e,
                 "Event processor failed"
             );
@@ -218,8 +206,7 @@ mod tests {
     /// A run that panics is reported as such, and does not take its caller down.
     #[tokio::test]
     async fn a_run_that_panics_is_reported_as_panicked() {
-        let result =
-            run_on_own_task("Test", None, AN_HOUR, async { panic!("the run panics") }).await;
+        let result = run_on_own_task("Test", AN_HOUR, async { panic!("the run panics") }).await;
 
         assert!(matches!(result, Err(RunError::Panicked)), "{result:?}");
     }
@@ -229,7 +216,7 @@ mod tests {
     async fn a_run_that_fails_returns_its_error() {
         let failing = async { Err(EventProcessorError::Generic("the run fails".into())) };
 
-        let result = run_on_own_task("Test", None, AN_HOUR, failing).await;
+        let result = run_on_own_task("Test", AN_HOUR, failing).await;
 
         assert!(
             matches!(
@@ -252,7 +239,7 @@ mod tests {
             Ok(())
         };
 
-        let result = run_on_own_task("Test", None, Duration::from_secs(60), slow).await;
+        let result = run_on_own_task("Test", Duration::from_secs(60), slow).await;
 
         assert!(result.is_ok(), "{result:?}");
         logs_assert(|lines| {
