@@ -6,10 +6,12 @@ mod task;
 
 pub use schedule::{PollSchedule, PollTiming};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use nexus_common::db::{fetch_all_rows_from_graph, queries};
 use nexus_common::models::homeserver::{Homeserver, HsBlacklist};
 use nexus_common::types::DynError;
 use nexus_common::WatcherConfig;
@@ -64,6 +66,45 @@ pub struct UserTaskKey {
     pub hs_id: String,
 }
 
+/// A user to read, with the keys their task asks the homeserver with.
+struct UserToRead {
+    key: UserTaskKey,
+    homeserver_id: PubkyId,
+    user_pk: PublicKey,
+}
+
+impl UserToRead {
+    /// `None`, with a warning, when the user's id is not a public key: they cannot be asked
+    /// for, and that never changes.
+    fn new(user_id: String, homeserver_id: &PubkyId) -> Option<Self> {
+        let Ok(user_pk) = user_id.parse::<PublicKey>() else {
+            warn!(%user_id, "Invalid user public key, skipping");
+            return None;
+        };
+        Some(Self {
+            key: UserTaskKey {
+                user_id,
+                hs_id: homeserver_id.to_string(),
+            },
+            homeserver_id: homeserver_id.clone(),
+            user_pk,
+        })
+    }
+}
+
+/// The homeserver's id as a key to ask it with. `None`, with a warning, when it is not one:
+/// a format-valid id need not be a curve point, and then no user's stream on it can be read.
+/// That never changes, so its users get no task.
+fn homeserver_key(hs_id: &str) -> Option<PubkyId> {
+    match PubkyId::try_from(hs_id) {
+        Ok(homeserver_id) if homeserver_id.to_public_key().is_ok() => Some(homeserver_id),
+        _ => {
+            warn!(homeserver = %hs_id, "Homeserver id is not a valid public key, skipping its users");
+            None
+        }
+    }
+}
+
 struct UserTask {
     /// Tells the task to stop. `None` once it has been told.
     stop_tx: Option<oneshot::Sender<()>>,
@@ -77,10 +118,17 @@ struct UserTask {
 /// The users change while the watcher runs: they are ingested, move to another homeserver,
 /// or their mapping goes stale. [`Self::sync`] brings the tasks in line with the graph, and
 /// is run periodically.
+///
+/// With [`WatcherConfig::max_user_tasks`] set, no more tasks than that exist at any time,
+/// and the users beyond it are not read.
 pub struct UserTaskSupervisor {
     /// See [WatcherConfig::key_based_events_limit]
     limit: u16,
     timing: PollTiming,
+    /// See [WatcherConfig::max_user_tasks]
+    max_tasks: Option<usize>,
+    /// Whether the last sync found more users to read than [`Self::max_tasks`].
+    users_left_out: AtomicBool,
 
     /// HS PKs that must never be indexed. Their users get no task.
     hs_blacklist: HsBlacklist,
@@ -107,6 +155,8 @@ impl UserTaskSupervisor {
         Self {
             limit: config.key_based_events_limit,
             timing: PollTiming::from_config(config),
+            max_tasks: config.max_user_tasks,
+            users_left_out: AtomicBool::new(false),
             hs_blacklist: HsBlacklist::from_config(&config.stack),
             client,
             event_handler,
@@ -125,12 +175,25 @@ impl UserTaskSupervisor {
     ///   does once the read it is in ends;
     /// - a user with no task gets one. A user whose earlier task has not ended yet waits for
     ///   a later sync, so no two tasks ever read one user from one homeserver at once.
+    ///
+    /// With [`WatcherConfig::max_user_tasks`] set, only the first users up to it are read,
+    /// see [`Self::first_users_to_read`].
     pub async fn sync(&self) -> Result<(), DynError> {
         // Tasks end by themselves at shutdown, and must not be started again.
         if *self.shutdown_rx.borrow() {
             return Ok(());
         }
-        let mut users = self.users_to_read().await?;
+        let users = match self.max_tasks {
+            None => self.users_to_read().await?,
+            Some(max_tasks) => self.first_users_to_read(max_tasks).await?,
+        };
+        self.reconcile(users).await;
+        Ok(())
+    }
+
+    /// Stops the tasks of the users not in `users` and starts one for each user in it that
+    /// has none, in the order given, for as long as [`Self::max_tasks`] allows another.
+    async fn reconcile(&self, users: Vec<UserToRead>) {
         let mut tasks = self.tasks.lock().await;
 
         let ended: Vec<UserTaskKey> = tasks
@@ -151,68 +214,98 @@ impl UserTaskSupervisor {
         }
 
         let mut stopped = 0;
-        for (key, task) in tasks.iter_mut() {
-            if users.contains_key(key) {
-                continue;
-            }
-            if let Some(stop_tx) = task.stop_tx.take() {
-                // The task may have ended since it was checked above; then no one is listening.
-                let _ = stop_tx.send(());
-                stopped += 1;
+        {
+            let to_read: HashSet<&UserTaskKey> = users.iter().map(|user| &user.key).collect();
+            for (key, task) in tasks.iter_mut() {
+                if to_read.contains(key) {
+                    continue;
+                }
+                if let Some(stop_tx) = task.stop_tx.take() {
+                    // The task may have ended since it was checked above; then no one is
+                    // listening.
+                    let _ = stop_tx.send(());
+                    stopped += 1;
+                }
             }
         }
 
-        users.retain(|key, _| !tasks.contains_key(key));
-        let started = users.len();
-        for (key, (homeserver_id, user_pk)) in users {
-            let task = self.spawn(&key, homeserver_id, user_pk);
-            tasks.insert(key, task);
+        let mut started = 0;
+        for user in users {
+            // A task told to stop counts until it has ended, so the tasks never outnumber
+            // the limit. The users it keeps waiting get their task at a later sync.
+            if self.max_tasks.is_some_and(|max| tasks.len() >= max) {
+                break;
+            }
+            if tasks.contains_key(&user.key) {
+                continue;
+            }
+            let task = self.spawn(&user);
+            tasks.insert(user.key, task);
+            started += 1;
         }
 
         self.metrics.running.record(tasks.len() as u64, &[]);
         if started + stopped > 0 {
             info!(started, stopped, running = tasks.len(), "User tasks synced");
         }
-        Ok(())
     }
 
     /// The users to read, each with the homeserver they are read from: the users with a
     /// mapping that is not stale to a homeserver that is not blacklisted.
-    async fn users_to_read(&self) -> Result<HashMap<UserTaskKey, (PubkyId, PublicKey)>, DynError> {
-        let mut users = HashMap::new();
+    async fn users_to_read(&self) -> Result<Vec<UserToRead>, DynError> {
+        let mut users = Vec::new();
         for hs_id in Homeserver::get_all_active_from_graph().await? {
             if self.hs_blacklist.is_blacklisted(&hs_id) {
                 continue;
             }
-            // A format-valid id need not be a curve point, and then no user's stream on it
-            // can be read. That never changes, so its users get no task.
-            let homeserver_id = match PubkyId::try_from(hs_id.as_str()) {
-                Ok(homeserver_id) if homeserver_id.to_public_key().is_ok() => homeserver_id,
-                _ => {
-                    warn!(homeserver = %hs_id, "Homeserver id is not a valid public key, skipping its users");
-                    continue;
-                }
+            let Some(homeserver_id) = homeserver_key(&hs_id) else {
+                continue;
             };
-
             for user_id in user_hs_resolver::get_user_ids_by_homeserver(&hs_id).await? {
-                let Ok(user_pk) = user_id.parse::<PublicKey>() else {
-                    warn!(%user_id, "Invalid user public key, skipping");
-                    continue;
-                };
-                let key = UserTaskKey {
-                    user_id,
-                    hs_id: hs_id.clone(),
-                };
-                users.insert(key, (homeserver_id.clone(), user_pk));
+                users.extend(UserToRead::new(user_id, &homeserver_id));
             }
         }
         Ok(users)
     }
 
-    fn spawn(&self, key: &UserTaskKey, homeserver_id: PubkyId, user_pk: PublicKey) -> UserTask {
+    /// The users to read when at most `max_tasks` may be: of the users [`Self::users_to_read`]
+    /// lists, the most trusted first, then the ones on the homeservers hosting the most
+    /// trust, then the ones indexed first. An account costs nothing to make, so the tasks go
+    /// to the users a new account cannot get ahead of.
+    ///
+    /// Logs once, when there start to be more users than tasks for them.
+    async fn first_users_to_read(&self, max_tasks: usize) -> Result<Vec<UserToRead>, DynError> {
+        // One user more than may be read tells whether any is left out.
+        let query = queries::get::get_first_active_users_with_homeserver(
+            max_tasks.saturating_add(1),
+            &self.hs_blacklist.ids(),
+        );
+        let mut rows = fetch_all_rows_from_graph(query).await?;
+        let left_out = rows.len() > max_tasks;
+        rows.truncate(max_tasks);
+        let was_left_out = self.users_left_out.swap(left_out, Ordering::Relaxed);
+        if left_out && !was_left_out {
+            warn!(
+                max_user_tasks = max_tasks,
+                "More users to read than max_user_tasks: the users beyond it are not read"
+            );
+        }
+
+        let mut users = Vec::with_capacity(rows.len());
+        for row in rows {
+            let hs_id: String = row.get("hs_id")?;
+            let Some(homeserver_id) = homeserver_key(&hs_id) else {
+                continue;
+            };
+            users.extend(UserToRead::new(row.get("user_id")?, &homeserver_id));
+        }
+        Ok(users)
+    }
+
+    fn spawn(&self, user: &UserToRead) -> UserTask {
         let processor = Arc::new(UserEventProcessor::new(
-            homeserver_id,
-            user_pk,
+            user.homeserver_id.clone(),
+            user.user_pk.clone(),
             self.limit,
             self.event_handler.clone(),
             self.client.clone(),
@@ -225,7 +318,7 @@ impl UserTaskSupervisor {
         };
         let (stop_tx, stop_rx) = oneshot::channel();
         let handle = tokio::spawn(run_user_task(
-            key.clone(),
+            user.key.clone(),
             read,
             PollSchedule::new(self.timing),
             first_wait(self.timing.poll_interval),
@@ -281,6 +374,8 @@ mod tests {
     use crate::errors::EventProcessorError;
     use crate::events::Event;
     use crate::homeserver::{HsError, HsStreamEvent};
+    use nexus_common::db::graph::exec::exec_single_row;
+    use nexus_common::db::graph::Query;
     use nexus_common::db::PubkyClientResult;
     use nexus_common::models::user::{
         set_user_homeserver, PkdnsHomeserverResolver, PkdnsRecord, UserDetails,
@@ -403,6 +498,292 @@ mod tests {
             gauge_value(&exported, "watcher.user_tasks.running"),
             Some(running as u64)
         );
+
+        Ok(())
+    }
+
+    /// A supervisor of tasks whose first read is, with near certainty, hours away, and the
+    /// shutdown sender its tasks end without.
+    fn supervisor(
+        max_user_tasks: Option<usize>,
+        hs_blacklist: Vec<PubkyId>,
+    ) -> (UserTaskSupervisor, tokio::sync::watch::Sender<bool>) {
+        let mut config = WatcherConfig {
+            user_poll_interval_ms: 1_000 * 3_600 * 24 * 365,
+            max_user_tasks,
+            ..WatcherConfig::default()
+        };
+        config.stack.net.external_hs_pk_blacklist = hs_blacklist;
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let supervisor = UserTaskSupervisor::new(
+            &config,
+            Arc::new(NothingNew),
+            Arc::new(HandlesNothing),
+            Arc::new(RetryScheduler::from_config(&config)),
+            shutdown_rx,
+        );
+        (supervisor, shutdown_tx)
+    }
+
+    fn random_id() -> PubkyId {
+        PubkyId::from(Keypair::random().public_key())
+    }
+
+    /// A user to read who is in no graph.
+    fn user_to_read() -> UserToRead {
+        UserToRead::new(random_id().to_string(), &random_id()).expect("a valid key")
+    }
+
+    fn copy_of(user: &UserToRead) -> UserToRead {
+        UserToRead {
+            key: user.key.clone(),
+            homeserver_id: user.homeserver_id.clone(),
+            user_pk: user.user_pk.clone(),
+        }
+    }
+
+    /// The users with a task, running or ended, sorted.
+    async fn users_with_a_task(supervisor: &UserTaskSupervisor) -> Vec<String> {
+        let tasks = supervisor.tasks.lock().await;
+        let mut users: Vec<String> = tasks.keys().map(|key| key.user_id.clone()).collect();
+        users.sort();
+        users
+    }
+
+    fn sorted(users: &[&UserToRead]) -> Vec<String> {
+        let mut users: Vec<String> = users.iter().map(|u| u.key.user_id.clone()).collect();
+        users.sort();
+        users
+    }
+
+    #[tokio::test]
+    async fn without_a_limit_every_user_gets_a_task() {
+        let (supervisor, _shutdown_tx) = supervisor(None, Vec::new());
+        let (a, b, c) = (user_to_read(), user_to_read(), user_to_read());
+
+        supervisor
+            .reconcile(vec![copy_of(&a), copy_of(&b), copy_of(&c)])
+            .await;
+
+        assert_eq!(users_with_a_task(&supervisor).await, sorted(&[&a, &b, &c]));
+        supervisor.shutdown().await;
+    }
+
+    /// The users are given most deserving first, so the ones past the limit go without.
+    #[tokio::test]
+    async fn a_limit_gives_tasks_to_the_first_users_only() {
+        let (supervisor, _shutdown_tx) = supervisor(Some(2), Vec::new());
+        let (a, b, c) = (user_to_read(), user_to_read(), user_to_read());
+
+        supervisor
+            .reconcile(vec![copy_of(&a), copy_of(&b), copy_of(&c)])
+            .await;
+
+        assert_eq!(users_with_a_task(&supervisor).await, sorted(&[&a, &b]));
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_limit_of_zero_gives_no_user_a_task() {
+        let (supervisor, _shutdown_tx) = supervisor(Some(0), Vec::new());
+
+        supervisor.reconcile(vec![user_to_read()]).await;
+
+        assert!(users_with_a_task(&supervisor).await.is_empty());
+    }
+
+    /// A user who takes the place of another gets their task once the other's has ended, so
+    /// the tasks never outnumber the limit.
+    #[tokio::test]
+    async fn a_task_told_to_stop_holds_its_place_until_it_has_ended() {
+        let (supervisor, _shutdown_tx) = supervisor(Some(2), Vec::new());
+        let (a, b, c) = (user_to_read(), user_to_read(), user_to_read());
+        supervisor.reconcile(vec![copy_of(&a), copy_of(&b)]).await;
+
+        supervisor.reconcile(vec![copy_of(&c), copy_of(&a)]).await;
+
+        assert_eq!(users_with_a_task(&supervisor).await, sorted(&[&a, &b]));
+
+        while supervisor.running().await.contains(&b.key) {
+            tokio::task::yield_now().await;
+        }
+        supervisor.reconcile(vec![copy_of(&c), copy_of(&a)]).await;
+
+        assert_eq!(users_with_a_task(&supervisor).await, sorted(&[&a, &c]));
+        supervisor.shutdown().await;
+    }
+
+    /// Puts a user in the graph, bound to `homeserver`.
+    async fn create_user_on(
+        homeserver: &PubkyId,
+        indexed_at: i64,
+        trust: Option<f64>,
+    ) -> Result<PubkyId, DynError> {
+        let user_id = random_id();
+        let mut user = UserDetails::from_pubky(user_id.clone());
+        user.indexed_at = indexed_at;
+        user.put_to_graph().await?;
+        set_user_homeserver(&user_id, homeserver).await?;
+        if let Some(trust) = trust {
+            let query = Query::new(
+                "user_task_limit_test_set_trust",
+                "MATCH (u:User {id: $id}) SET u.trust = $trust",
+            )
+            .param("id", user_id.to_string())
+            .param("trust", trust);
+            exec_single_row(query).await?;
+        }
+        Ok(user_id)
+    }
+
+    /// Removes the users a test created. One that carries trust would otherwise stay in the
+    /// trust ranking every other test shares.
+    async fn delete_users(users: &[&PubkyId]) -> Result<(), DynError> {
+        let ids: Vec<String> = users.iter().map(|id| id.to_string()).collect();
+        let query = Query::new(
+            "user_task_limit_test_delete_users",
+            "MATCH (u:User) WHERE u.id IN $ids DETACH DELETE u",
+        )
+        .param("ids", ids);
+        exec_single_row(query).await?;
+        Ok(())
+    }
+
+    /// More users than the whole shared graph holds, so the limit cuts none of them off.
+    const NO_USER_LEFT_OUT: usize = 10_000_000;
+
+    /// Users come in the order of their trust, then of the trust their homeserver hosts, then
+    /// of their `indexed_at`, then of their id.
+    ///
+    /// The graph is shared with every other test, so only the order of this test's users
+    /// among themselves is looked at. The trust is below any the fixtures carry.
+    #[tokio_shared_rt::test(shared)]
+    async fn under_a_limit_users_come_by_trust_then_homeserver_trust_then_indexed_at(
+    ) -> Result<(), DynError> {
+        StackManager::setup(&StackConfig::default()).await?;
+        let homeserver = random_id();
+        Homeserver::new(homeserver.clone()).put_to_graph().await?;
+        let blacklisted_homeserver = random_id();
+        Homeserver::new(blacklisted_homeserver.clone())
+            .put_to_graph()
+            .await?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let indexed_last = create_user_on(&homeserver, now, None).await?;
+        let indexed_first = create_user_on(&homeserver, now - 2_000, None).await?;
+        let indexed_with_another = [
+            create_user_on(&homeserver, now - 1_000, None).await?,
+            create_user_on(&homeserver, now - 1_000, None).await?,
+        ];
+        let trusted = create_user_on(&homeserver, now, Some(0.02)).await?;
+        let more_trusted = create_user_on(&homeserver, now, Some(0.03)).await?;
+        let on_blacklisted = create_user_on(&blacklisted_homeserver, 0, Some(0.04)).await?;
+        // On a homeserver hosting no trust: after every user of the one that hosts some,
+        // however early they were indexed.
+        let untrusted_homeserver = random_id();
+        Homeserver::new(untrusted_homeserver.clone())
+            .put_to_graph()
+            .await?;
+        let on_untrusted_homeserver =
+            create_user_on(&untrusted_homeserver, now - 3_000, None).await?;
+        let (supervisor, _shutdown_tx) =
+            supervisor(Some(NO_USER_LEFT_OUT), vec![blacklisted_homeserver.clone()]);
+
+        // Cleaned up before the `?` and the asserts, so a failure leaves no trusted user.
+        let users = supervisor.first_users_to_read(NO_USER_LEFT_OUT).await;
+        delete_users(&[
+            &indexed_last,
+            &indexed_first,
+            &indexed_with_another[0],
+            &indexed_with_another[1],
+            &trusted,
+            &more_trusted,
+            &on_blacklisted,
+            &on_untrusted_homeserver,
+        ])
+        .await?;
+        let users = users?;
+
+        let place = |user: &PubkyId| {
+            users
+                .iter()
+                .position(|listed| listed.key.user_id == user.to_string())
+        };
+        let mut by_id = indexed_with_another.clone();
+        by_id.sort_by_key(|id| id.to_string());
+        let expected = [
+            &more_trusted,
+            &trusted,
+            &indexed_first,
+            &by_id[0],
+            &by_id[1],
+            &indexed_last,
+            &on_untrusted_homeserver,
+        ];
+        let places: Vec<usize> = expected
+            .iter()
+            .map(|user| place(user).expect("a user of this test is listed"))
+            .collect();
+        assert!(places.is_sorted(), "{places:?}");
+        assert_eq!(
+            users[places[0]].key.hs_id,
+            homeserver.to_string(),
+            "a user is listed with their homeserver"
+        );
+        assert_eq!(place(&on_blacklisted), None);
+
+        Ok(())
+    }
+
+    /// The warning is for the change: a limit that keeps leaving users out says so once.
+    #[tokio_shared_rt::test(shared)]
+    #[tracing_test::traced_test]
+    async fn a_limit_that_leaves_users_out_is_logged_once() -> Result<(), DynError> {
+        StackManager::setup(&StackConfig::default()).await?;
+        let homeserver = random_id();
+        Homeserver::new(homeserver.clone()).put_to_graph().await?;
+        create_user_on(&homeserver, 0, None).await?;
+        create_user_on(&homeserver, 0, None).await?;
+        let warnings = |expected: usize| {
+            logs_assert(move |lines: &[&str]| {
+                let warnings = lines
+                    .iter()
+                    .filter(|line| line.contains("More users to read than max_user_tasks"))
+                    .count();
+                (warnings == expected)
+                    .then_some(())
+                    .ok_or(format!("{warnings} warnings, expected {expected}"))
+            })
+        };
+
+        let (roomy, _shutdown_tx) = supervisor(Some(NO_USER_LEFT_OUT), Vec::new());
+        roomy.first_users_to_read(NO_USER_LEFT_OUT).await?;
+        warnings(0);
+
+        let (tight, _tight_shutdown_tx) = supervisor(Some(1), Vec::new());
+        assert_eq!(tight.first_users_to_read(1).await?.len(), 1);
+        assert_eq!(tight.first_users_to_read(1).await?.len(), 1);
+        warnings(1);
+
+        Ok(())
+    }
+
+    /// The graph holds this test's two users at least, and one task is all a sync starts.
+    #[tokio_shared_rt::test(shared)]
+    async fn a_sync_starts_no_more_tasks_than_the_limit() -> Result<(), DynError> {
+        StackManager::setup(&StackConfig::default()).await?;
+        let homeserver = random_id();
+        Homeserver::new(homeserver.clone()).put_to_graph().await?;
+        create_user_on(&homeserver, 0, None).await?;
+        create_user_on(&homeserver, 0, None).await?;
+        let (limited, _shutdown_tx) = supervisor(Some(1), Vec::new());
+        let (off, _off_shutdown_tx) = supervisor(Some(0), Vec::new());
+
+        limited.sync().await?;
+        off.sync().await?;
+
+        assert_eq!(limited.running().await.len(), 1);
+        assert!(off.running().await.is_empty());
+        limited.shutdown().await;
 
         Ok(())
     }

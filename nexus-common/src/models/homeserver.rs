@@ -20,6 +20,11 @@ impl HsBlacklist {
     pub fn is_blacklisted(&self, hs_id: &str) -> bool {
         self.0.iter().any(|pk| pk.as_ref() == hs_id)
     }
+
+    /// The ids of the blacklisted homeservers.
+    pub fn ids(&self) -> Vec<String> {
+        self.0.iter().map(ToString::to_string).collect()
+    }
 }
 
 /// A homeserver, known by its public key. It lives in the graph only, as the

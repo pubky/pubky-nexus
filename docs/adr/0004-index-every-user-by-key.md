@@ -89,7 +89,8 @@ homeserver they live on.
 - **Whether to keep the limit on how many homeservers Nexus follows.** It stops anyone
   from flooding Nexus with accounts on untrusted homeservers. The first version has
   none and reads every homeserver that is not blacklisted; whether it comes back is
-  open.
+  open. Against such a flood an operator can limit how many users are read, which
+  keeps the most trusted ones. No limit is set by default.
 - **How the switch-over is done** on a running Nexus.
 
 ## Alternatives Considered

@@ -112,6 +112,7 @@ mod tests {
         assert_eq!(c.watcher.user_poll_interval_ms, 5_000);
         assert_eq!(c.watcher.user_idle_poll_interval_ms, 300_000);
         assert_eq!(c.watcher.user_tasks_sync_interval_ms, 10_000);
+        assert_eq!(c.watcher.max_user_tasks, None);
         assert_eq!(c.watcher.hs_resolver_interval_ms, 10_000);
         assert_eq!(c.watcher.retry_processor_interval_ms, 10_000);
         assert_eq!(c.watcher.max_file_size, DEFAULT_MAX_FILE_SIZE);
@@ -596,6 +597,23 @@ mod tests {
         assert_eq!(c.watcher.user_poll_interval_ms, 5_000);
         assert_eq!(c.watcher.user_idle_poll_interval_ms, 300_000);
         assert_eq!(c.watcher.user_tasks_sync_interval_ms, 10_000);
+    }
+
+    /// The shipped config reads every user: the limit is a commented line until an operator
+    /// sets it, and `0` is a limit like any other.
+    #[test]
+    fn test_max_user_tasks_is_read_when_set() {
+        for (line, expected) in [
+            ("max_user_tasks = 5000", Some(5_000)),
+            ("max_user_tasks = 0", Some(0)),
+        ] {
+            let toml = DEFAULT_CONFIG_TOML.replace("# max_user_tasks = 5000", line);
+            assert!(toml.contains(&format!("\n{line}\n")), "{line} is not set");
+
+            let c = DaemonConfig::try_from_str(&toml).expect("the config loads");
+
+            assert_eq!(c.watcher_config().max_user_tasks, expected);
+        }
     }
 
     #[test]
