@@ -73,7 +73,7 @@ pub struct WatcherTest {
     pub homeserver_id: PubkyId,
     /// The homeserver's admin server, which serves the WebDAV used by [`Self::put_as_admin`]
     pub admin_socket: SocketAddr,
-    /// What the test's reads go through. The name is left from the runner it replaced.
+    /// What the test's reads go through.
     pub event_processor_runner: UserReads,
     /// Whether to ensure event processing is complete
     pub ensure_event_processing: bool,

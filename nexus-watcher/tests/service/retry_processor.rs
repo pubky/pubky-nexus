@@ -2546,14 +2546,14 @@ async fn content_snapshot(
     }))
 }
 
-/// The feed replays the batch while the queued flip waits: the replay flips the user and
+/// A read replays the batch while the queued flip waits: the replay flips the user and
 /// indexes the profile, moving their post, its attachment and their tags to the `social/v1`
 /// addresses. The retry then finds `v1`, runs as a profile fetch (it indexes the edited
 /// profile the homeserver serves by then) and leaves the queue; the content is as the replay
 /// left it, migrated once: every address and tag id is the `v1` one, with the counts the user
 /// had before the flip.
 #[tokio_shared_rt::test(shared)]
-async fn test_a_flip_replayed_by_the_feed_and_retried_from_the_queue_converge() -> Result<()> {
+async fn test_a_flip_replayed_by_a_read_and_retried_from_the_queue_converge() -> Result<()> {
     setup().await?;
 
     let user = random_pubky_id();
@@ -2601,7 +2601,7 @@ async fn test_a_flip_replayed_by_the_feed_and_retried_from_the_queue_converge() 
     // The queue as a failed flip step left it
     store.put(&ready_put_entry(&flip_uri, 1)).await?;
 
-    // The feed replays the batch
+    // A read replays the batch
     let read = scripted_read(client, handler.clone(), store.clone()).await?;
     read.run_internal()
         .await

@@ -49,7 +49,7 @@ use crate::reads::UserReads;
 pub struct SpecMigrationTest {
     /// Keeps the homeservers running.
     testnet: Testnet,
-    /// Read per user, like the other. The name is left from when it was read as a whole.
+    /// Read per user, like the other.
     pub primary: PubkyId,
     /// Read per user.
     pub external: PubkyId,

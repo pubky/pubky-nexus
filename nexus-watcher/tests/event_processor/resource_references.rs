@@ -1019,7 +1019,7 @@ async fn put_after_an_interrupted_delete_publishes_its_references_again() -> Res
     Ok(())
 }
 
-/// Handles `line`, read from `homeserver_id`, on its own task, as the live runners and the retry
+/// Handles `line`, read from `homeserver_id`, on its own task, as the user tasks and the retry
 /// processor do.
 fn spawn_event_line(
     line: String,

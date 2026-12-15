@@ -12,14 +12,14 @@ use pubky_social_specs::PubkyId;
 
 /// Ordering is by aggregate hosted trust, so a homeserver hosting a couple of
 /// well-connected users must outrank one hosting a crowd of unranked keys —
-/// otherwise minting keys buys polling priority, which is the whole point of
-/// ranking here.
+/// otherwise minting keys would buy the first place, which is the whole point
+/// of ranking here.
 ///
 /// The shared fixture cannot cover this: no fixture user has a `HOSTED_BY` edge,
 /// so every homeserver in it aggregates to 0.0 trust. This test builds its own
 /// graph on two fresh random homeservers instead.
 #[tokio_shared_rt::test(shared)]
-async fn test_event_processor_runner_orders_homeservers_by_hosted_trust() -> Result<(), DynError> {
+async fn test_active_homeservers_are_ordered_by_hosted_trust() -> Result<(), DynError> {
     setup().await?;
 
     let trusted_hs = random_pubky_id();
@@ -55,7 +55,7 @@ async fn test_event_processor_runner_orders_homeservers_by_hosted_trust() -> Res
 
     assert!(
         rank(&trusted_hs) < rank(&crowded_hs),
-        "the HS hosting trust should be polled before the one hosting more keys, got {hs_ids:?}"
+        "the HS hosting trust should come before the one hosting more keys, got {hs_ids:?}"
     );
 
     Ok(())
