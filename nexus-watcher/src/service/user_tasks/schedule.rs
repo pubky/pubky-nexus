@@ -42,7 +42,9 @@ impl PollTiming {
 ///   when the failure was ours ([`EventProcessorError::is_ours`]), and from the initial
 ///   backoff when it was the homeserver's or the user's. Any read that succeeds resets it.
 /// - A read the homeserver rate limited with a `Retry-After` waits what it asked for, up to
-///   the max backoff, in place of that backoff, and is not counted as a failure by it.
+///   the max backoff, in place of that backoff, and is not counted as a failure by it. It
+///   waits no less than a read that found nothing would have: a refusal does not bring a
+///   quiet user's next read forward.
 ///
 /// No wait after a read that found nothing or failed is below the poll interval, whatever
 /// the idle interval and the backoffs are set to, so such a user is never read in a tight loop.
@@ -94,10 +96,10 @@ impl PollSchedule {
 
     fn backoff(&mut self, error: &EventProcessorError) -> Duration {
         // The homeserver said when to come back, which is better than a guess that doubles.
+        // The idle wait, never below the poll interval, is the floor: refusing a quiet user
+        // must not have them ask sooner than answering them would have.
         if let Some(retry_after) = error.retry_after() {
-            return retry_after
-                .min(self.timing.max_backoff)
-                .max(self.timing.poll_interval);
+            return retry_after.min(self.timing.max_backoff).max(self.idle_wait);
         }
         let first = if error.is_ours() {
             self.timing.poll_interval
@@ -173,6 +175,35 @@ mod tests {
         assert_eq!(secs(&mut schedule, rate_limited(Some(1))), 5);
         assert_eq!(secs(&mut schedule, rate_limited(Some(0))), 5);
         assert_eq!(secs(&mut schedule, rate_limited(Some(86_400))), 3_600);
+    }
+
+    /// A quiet user who is refused is not read sooner than if they had been answered: they
+    /// wait their idle wait when the homeserver asks for less, and that idle wait is left
+    /// as it was.
+    #[test]
+    fn a_refused_quiet_user_waits_their_idle_wait_at_least() {
+        let mut schedule = PollSchedule::new(timing());
+        let idle_waits: Vec<u64> = (0..3)
+            .map(|_| secs(&mut schedule, Ok(ReadOutcome::Idle)))
+            .collect();
+        assert_eq!(idle_waits, [5, 10, 20]);
+
+        assert_eq!(secs(&mut schedule, rate_limited(Some(1))), 40);
+        assert_eq!(secs(&mut schedule, rate_limited(Some(90))), 90);
+        assert_eq!(secs(&mut schedule, Ok(ReadOutcome::Idle)), 40);
+    }
+
+    /// A user who has events is asked again after the poll interval when the homeserver
+    /// asks for less, however quiet they were before.
+    #[test]
+    fn a_refused_user_with_events_waits_the_poll_interval() {
+        let mut schedule = PollSchedule::new(timing());
+        for _ in 0..3 {
+            schedule.wait_after(&Ok(ReadOutcome::Idle));
+        }
+        schedule.wait_after(&Ok(ReadOutcome::CaughtUp));
+
+        assert_eq!(secs(&mut schedule, rate_limited(Some(1))), 5);
     }
 
     /// A rate limit that names no wait backs off like any failure of the homeserver.
