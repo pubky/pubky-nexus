@@ -284,8 +284,8 @@ impl UserTaskSupervisor {
     }
 
     /// The users to read when at most `max_tasks` may be: of the users [`Self::users_to_read`]
-    /// lists, the most trusted first, then the ones indexed first. An account costs nothing
-    /// to make, so the tasks go to the users a new account cannot get ahead of.
+    /// lists, the most trusted first, then by their id. An account costs nothing to make,
+    /// so the tasks go first to the users whom trusted users vouch for.
     ///
     /// Logs once, when there start to be more users than tasks for them.
     async fn first_users_to_read(&self, max_tasks: usize) -> Result<Vec<UserToRead>, DynError> {
@@ -691,13 +691,13 @@ mod tests {
     /// More users than the whole shared graph holds, so the limit cuts none of them off.
     const NO_USER_LEFT_OUT: usize = 10_000_000;
 
-    /// Users come in the order of their trust, then of their `indexed_at`, then of their id.
-    /// The trust their homeserver hosts gives them no place.
+    /// Users come in the order of their trust, then of their id. Neither the trust their
+    /// homeserver hosts nor their `indexed_at` gives them a place.
     ///
     /// The graph is shared with every other test, so only the order of this test's users
     /// among themselves is looked at. The trust is below any the fixtures carry.
     #[tokio_shared_rt::test(shared)]
-    async fn under_a_limit_users_come_by_trust_then_indexed_at() -> Result<(), DynError> {
+    async fn under_a_limit_users_come_by_trust_then_id() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
         let homeserver = random_id();
         Homeserver::new(homeserver.clone()).put_to_graph().await?;
@@ -705,44 +705,48 @@ mod tests {
         Homeserver::new(blacklisted_homeserver.clone())
             .put_to_graph()
             .await?;
-        let now = chrono::Utc::now().timestamp_millis();
-        let indexed_last = create_user_on(&homeserver, now, None).await?;
-        let indexed_first = create_user_on(&homeserver, now - 2_000, None).await?;
-        let indexed_with_another = [
-            create_user_on(&homeserver, now - 1_000, None).await?,
-            create_user_on(&homeserver, now - 1_000, None).await?,
-        ];
-        let trusted = create_user_on(&homeserver, now, Some(0.02)).await?;
-        let more_trusted = create_user_on(&homeserver, now, Some(0.03)).await?;
-        let on_blacklisted = create_user_on(&blacklisted_homeserver, 0, Some(0.04)).await?;
-        // The most trusted of all, and not read: their mapping is stale.
-        let with_a_stale_mapping = create_user_on(&homeserver, 0, Some(0.05)).await?;
-        set_user_homeserver_stale(&with_a_stale_mapping, true, None).await?;
-        // On a homeserver hosting no trust, and indexed before every user of the one that
-        // hosts some: first of the users without trust.
+        // On a homeserver hosting no trust.
         let untrusted_homeserver = random_id();
         Homeserver::new(untrusted_homeserver.clone())
             .put_to_graph()
             .await?;
-        let on_untrusted_homeserver =
-            create_user_on(&untrusted_homeserver, now - 3_000, None).await?;
+        let now = chrono::Utc::now().timestamp_millis();
+        // Indexed at times that go against the order of their ids, whatever the ids are.
+        let mut untrusted = vec![
+            create_user_on(&homeserver, now, None).await?,
+            create_user_on(&homeserver, now, None).await?,
+            create_user_on(&untrusted_homeserver, now, None).await?,
+            create_user_on(&homeserver, now, None).await?,
+        ];
+        untrusted.sort_by_key(|id| id.to_string());
+        for (place, user) in untrusted.iter().enumerate() {
+            let query = Query::new(
+                "user_task_limit_test_set_indexed_at",
+                "MATCH (u:User {id: $id}) SET u.indexed_at = $indexed_at",
+            )
+            .param("id", user.to_string())
+            .param("indexed_at", now - place as i64 * 1_000);
+            exec_single_row(query).await?;
+        }
+        let trusted = create_user_on(&homeserver, now, Some(0.02)).await?;
+        let more_trusted = create_user_on(&untrusted_homeserver, now, Some(0.03)).await?;
+        let on_blacklisted = create_user_on(&blacklisted_homeserver, 0, Some(0.04)).await?;
+        // The most trusted of all, and not read: their mapping is stale.
+        let with_a_stale_mapping = create_user_on(&homeserver, 0, Some(0.05)).await?;
+        set_user_homeserver_stale(&with_a_stale_mapping, true, None).await?;
         let (supervisor, _shutdown_tx) =
             supervisor(Some(NO_USER_LEFT_OUT), vec![blacklisted_homeserver.clone()]);
 
         // Cleaned up before the `?` and the asserts, so a failure leaves no trusted user.
         let users = supervisor.first_users_to_read(NO_USER_LEFT_OUT).await;
-        delete_users(&[
-            &indexed_last,
-            &indexed_first,
-            &indexed_with_another[0],
-            &indexed_with_another[1],
+        let mut created: Vec<&PubkyId> = untrusted.iter().collect();
+        created.extend([
             &trusted,
             &more_trusted,
             &on_blacklisted,
             &with_a_stale_mapping,
-            &on_untrusted_homeserver,
-        ])
-        .await?;
+        ]);
+        delete_users(&created).await?;
         let users = users?;
 
         let place = |user: &PubkyId| {
@@ -750,17 +754,10 @@ mod tests {
                 .iter()
                 .position(|listed| listed.key.user_id == user.to_string())
         };
-        let mut by_id = indexed_with_another.clone();
-        by_id.sort_by_key(|id| id.to_string());
-        let expected = [
-            &more_trusted,
-            &trusted,
-            &on_untrusted_homeserver,
-            &indexed_first,
-            &by_id[0],
-            &by_id[1],
-            &indexed_last,
-        ];
+        let expected: Vec<&PubkyId> = [&more_trusted, &trusted]
+            .into_iter()
+            .chain(&untrusted)
+            .collect();
         let places: Vec<usize> = expected
             .iter()
             .map(|user| place(user).expect("a user of this test is listed"))
@@ -768,7 +765,7 @@ mod tests {
         assert!(places.is_sorted(), "{places:?}");
         assert_eq!(
             users[places[0]].key.hs_id,
-            homeserver.to_string(),
+            untrusted_homeserver.to_string(),
             "a user is listed with their homeserver"
         );
         assert_eq!(place(&on_blacklisted), None);

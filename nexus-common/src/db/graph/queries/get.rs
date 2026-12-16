@@ -1017,22 +1017,21 @@ pub fn get_active_users_by_homeserver(hs_id: &str) -> Query {
 /// The first `limit` users to read, each with the homeserver they are read from: the users
 /// with a `HOSTED_BY` mapping that is not stale to a homeserver not in `hs_blacklist`. The
 /// most trusted come first. Users of equal trust, which the ones with none are, are ordered
-/// by the earliest `indexed_at`.
+/// by `user_id`.
 ///
-/// An account costs nothing to make, so the order must not be one a new account can get to
-/// the front of. Trust is given by the users already trusted, and no account can be given an
-/// `indexed_at` before the time it was first seen. The homeserver a user is bound to gives
-/// no place: the binding comes from the user's own record, which can name any homeserver.
-/// A profile write moves `indexed_at` to now, though, so among the users of equal trust one
-/// who wrote theirs again comes after the accounts made since. `user_id` breaks the
-/// remaining ties, so two reads of the same graph agree.
+/// An account costs nothing to make, so trust is all that gives a place: it is given by the
+/// users already trusted. The homeserver a user is bound to gives none: the binding comes
+/// from the user's own record, which can name any homeserver. Nor does `indexed_at`: a
+/// profile write moves it to now, so reading a user would send them behind the users not
+/// read. The order by `user_id` is one no write changes. It favours no account that is
+/// older or more used, and a key can be made to come early in it.
 pub fn get_first_active_users_with_homeserver(limit: usize, hs_blacklist: &[String]) -> Query {
     Query::new(
         "get_first_active_users_with_homeserver",
         "MATCH (u:User)-[r:HOSTED_BY]->(hs:Homeserver)
          WHERE NOT coalesce(r.stale, false) AND NOT hs.id IN $hs_blacklist
          RETURN u.id AS user_id, hs.id AS hs_id
-         ORDER BY coalesce(u.trust, 0.0) DESC, u.indexed_at ASC, user_id ASC
+         ORDER BY coalesce(u.trust, 0.0) DESC, user_id ASC
          LIMIT $limit",
     )
     .param("limit", i64::try_from(limit).unwrap_or(i64::MAX))

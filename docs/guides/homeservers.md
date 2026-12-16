@@ -145,15 +145,17 @@ to make, so without a limit the watcher grows with the keys ingested. With
 
 1. the most trusted first (the `trust` the trust rank gives a user, none counting
    as 0),
-2. then the ones with the earliest `indexed_at`, the time their profile was last
-   written, or the time they were first seen if they have none.
+2. then by user id.
 
-A newly made account has no trust and the latest `indexed_at`. So it takes no task
-from a user who is trusted or who was written before it. The HS a user is on gives
-them no place: a user is bound to the HS their own record names, and a record can
-name any HS. With no `[trust_rank] seed` no user carries trust, and the order is
-by `indexed_at` alone: a user who writes their profile again then moves behind the
-accounts made since their last write.
+A newly made account has no trust, so it takes no task from a user who is trusted.
+Nothing else gives a place. The HS a user is on does not: a user is bound to the
+HS their own record names, and a record can name any HS. Nor does the age of an
+account: the graph keeps no time of a user that a profile write does not move.
+
+Among the users without trust the order is therefore arbitrary but stable: it
+favours no account that is older or more used, and a key can be made to come
+early in it. **Set a `[trust_rank] seed` with the limit.** Without one no user
+carries trust, and the users read are simply the first `max_user_tasks` by id.
 
 The users beyond the limit are **not read**: nothing they write is indexed until
 a task is theirs. The tasks follow the order at every sync
