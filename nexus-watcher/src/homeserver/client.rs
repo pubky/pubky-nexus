@@ -157,17 +157,7 @@ impl PubkyHomeserverClient {
     /// does not.
     async fn answers_info(&self, hs: &PubkyId) -> bool {
         let answer = async { send(self.request(info_url(hs)?).await?).await };
-        match tokio::time::timeout(INFO_TIMEOUT, lists_features(answer)).await {
-            Ok(Ok(())) => true,
-            Ok(Err(reason)) => {
-                debug!(homeserver = %hs, %reason, "No features in the answer to /info");
-                false
-            }
-            Err(_) => {
-                debug!(homeserver = %hs, "No answer to /info in time");
-                false
-            }
-        }
+        answers_with_features(hs, answer).await
     }
 
     /// One `/events-stream` request, without retries.
@@ -208,6 +198,26 @@ impl PubkyHomeserverClient {
 /// The URL of the features `hs` supports, addressed to its key as a storage request is.
 fn info_url(hs: &PubkyId) -> Result<Url, HsErrorKind> {
     Url::parse(&format!("https://{hs}/info")).map_err(HsErrorKind::malformed)
+}
+
+/// Whether `answer`, that of `hs` to `GET /info`, lists its features. It is waited for no
+/// longer than [`INFO_TIMEOUT`]: a homeserver that holds the request open must not hold up
+/// the reads of its users.
+async fn answers_with_features(
+    hs: &PubkyId,
+    answer: impl Future<Output = Result<reqwest::Response, HsErrorKind>>,
+) -> bool {
+    match tokio::time::timeout(INFO_TIMEOUT, lists_features(answer)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(reason)) => {
+            debug!(homeserver = %hs, %reason, "No features in the answer to /info");
+            false
+        }
+        Err(_) => {
+            debug!(homeserver = %hs, "No answer to /info in time");
+            false
+        }
+    }
 }
 
 /// `Ok` when `answer` is a 2xx response whose body lists features, `{"features": [...]}`:
@@ -615,6 +625,21 @@ mod tests {
         assert!(lists_features(async { Ok(response(200, over_cap)) })
             .await
             .is_err());
+    }
+
+    /// A homeserver that holds `/info` open is waited for [`INFO_TIMEOUT`] and no longer,
+    /// and counts as one that does not answer. One that answers is not waited for.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_to_info_is_waited_for_no_longer_than_the_timeout() {
+        let asked = tokio::time::Instant::now();
+        assert!(!answers_with_features(&hs_id(), futures::future::pending()).await);
+        assert_eq!(asked.elapsed(), INFO_TIMEOUT);
+
+        let asked = tokio::time::Instant::now();
+        let features = async { Ok(response(200, r#"{"features":[]}"#)) };
+        assert!(answers_with_features(&hs_id(), features).await);
+        assert!(!answers_with_features(&hs_id(), async { Ok(response(404, "")) }).await);
+        assert_eq!(asked.elapsed(), Duration::ZERO);
     }
 
     /// A homeserver that cannot be reached is not taken to read every path filter.
