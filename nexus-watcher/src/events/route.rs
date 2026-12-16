@@ -47,14 +47,26 @@ pub enum Routed {
 /// Every other folder is left out. All [`route`] reads there is another app's tag file,
 /// which is skipped and not counted.
 ///
-/// The `social` namespace comes last. A homeserver older than 0.10 reads one path filter
-/// from a request, the last: it sends the `social` events, so a user's move to that
-/// namespace is seen, and none of the `pubky.app` ones.
+/// The `social` namespace comes last.
 pub fn event_folders() -> [String; 2] {
     [
         format!("{PUBLIC_PATH}{APP_PATH}"),
         format!("/{}/{SOCIAL_NAMESPACE}/", Root::Pub.segment()),
     ]
+}
+
+/// The path filters of a request for a user's events.
+///
+/// A homeserver that reads every filter of a request is asked for the [`event_folders`].
+/// One older than 0.10 reads one filter, the last, and would send the events of one folder
+/// alone: what the user wrote in the other would never be indexed. It is asked for all of
+/// the user's public storage, and the events outside the folders are skipped as received.
+pub fn path_filters(reads_every_filter: bool) -> Vec<String> {
+    if reads_every_filter {
+        event_folders().into()
+    } else {
+        vec![PUBLIC_PATH.to_string()]
+    }
 }
 
 /// Routes `uri` by its namespace segment, taken from the frozen reader's lenient splitter.

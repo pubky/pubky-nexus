@@ -172,7 +172,7 @@ impl Event {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::event_folders;
+    use crate::events::{event_folders, path_filters};
     use pubky_social_specs::epoch_segment;
 
     const USER: &str = "operrr8wsbpr3ue9d4qj41ge1kcc6r7fdiy6o3ugjrrhi4y77rdo";
@@ -567,6 +567,17 @@ mod tests {
     #[test]
     fn the_events_asked_for_are_pubky_app_then_the_social_namespace() {
         assert_eq!(event_folders(), ["/pub/pubky.app/", "/pub/social/"]);
+    }
+
+    /// A homeserver that reads every path filter is asked for the folders, and one that may
+    /// read only the last for all of the user's public storage, which holds both.
+    #[test]
+    fn a_homeserver_that_may_read_one_filter_is_asked_for_all_public_storage() {
+        assert_eq!(path_filters(true), event_folders());
+        assert_eq!(path_filters(false), ["/pub/"]);
+        for folder in event_folders() {
+            assert!(folder.starts_with("/pub/"), "{folder}");
+        }
     }
 
     /// What Nexus indexes, and what it counts as skipped for its epoch, is in the folders
