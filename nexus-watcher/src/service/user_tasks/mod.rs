@@ -712,9 +712,10 @@ mod tests {
         Homeserver::new(blacklisted_homeserver.clone())
             .put_to_graph()
             .await?;
-        // On a homeserver hosting no trust.
-        let untrusted_homeserver = random_id();
-        Homeserver::new(untrusted_homeserver.clone())
+        // Hosts more trust than `homeserver` does, with the most trusted user of the two: a
+        // homeserver's trust gives its users without trust no place.
+        let other_homeserver = random_id();
+        Homeserver::new(other_homeserver.clone())
             .put_to_graph()
             .await?;
         let now = chrono::Utc::now().timestamp_millis();
@@ -722,7 +723,7 @@ mod tests {
         let mut untrusted = vec![
             create_user_on(&homeserver, now, None).await?,
             create_user_on(&homeserver, now, None).await?,
-            create_user_on(&untrusted_homeserver, now, None).await?,
+            create_user_on(&other_homeserver, now, None).await?,
             create_user_on(&homeserver, now, None).await?,
         ];
         untrusted.sort_by_key(|id| id.to_string());
@@ -736,7 +737,7 @@ mod tests {
             exec_single_row(query).await?;
         }
         let trusted = create_user_on(&homeserver, now, Some(0.02)).await?;
-        let more_trusted = create_user_on(&untrusted_homeserver, now, Some(0.03)).await?;
+        let more_trusted = create_user_on(&other_homeserver, now, Some(0.03)).await?;
         let on_blacklisted = create_user_on(&blacklisted_homeserver, 0, Some(0.04)).await?;
         // The most trusted of all, and not read: their mapping is stale.
         let with_a_stale_mapping = create_user_on(&homeserver, 0, Some(0.05)).await?;
@@ -772,7 +773,7 @@ mod tests {
         assert!(places.is_sorted(), "{places:?}");
         assert_eq!(
             users[places[0]].key.hs_id,
-            untrusted_homeserver.to_string(),
+            other_homeserver.to_string(),
             "a user is listed with their homeserver"
         );
         assert_eq!(place(&on_blacklisted), None);
