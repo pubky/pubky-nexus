@@ -877,9 +877,12 @@ mod tests {
         Ok(())
     }
 
-    /// The graph is shared, so other trusted users may be counted with this test's two:
-    /// the numbers are the least they can be. This test's three users without trust are
-    /// listed and not counted.
+    /// The users counted are the ones who carry trust, and the moderator, among the users
+    /// read: not the ones of a blacklisted homeserver, nor the ones whose mapping is stale.
+    /// This test's three users without trust are listed and not counted.
+    ///
+    /// The count is of the whole graph, and compared between reads, so this test runs alone
+    /// (`.config/nextest.toml`).
     #[tokio_shared_rt::test(shared)]
     async fn the_trusted_users_a_limit_leaves_without_a_task_are_counted() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
@@ -889,12 +892,22 @@ mod tests {
             create_user_on(&homeserver, 0, Some(0.02)).await?,
             create_user_on(&homeserver, 0, Some(0.03)).await?,
         ];
-        for _ in 0..3 {
-            create_user_on(&homeserver, 0, None).await?;
-        }
-        let (roomy, _roomy_shutdown_tx) = supervisor(Some(NO_USER_LEFT_OUT), Vec::new());
-        let (off, _off_shutdown_tx) = supervisor(Some(0), Vec::new());
+        let untrusted = [
+            create_user_on(&homeserver, 0, None).await?,
+            create_user_on(&homeserver, 0, None).await?,
+            create_user_on(&homeserver, 0, None).await?,
+        ];
+        let no_moderator = random_id();
+        let (mut roomy, _roomy_shutdown_tx) = supervisor(Some(NO_USER_LEFT_OUT), Vec::new());
+        let (mut off, _off_shutdown_tx) = supervisor(Some(0), Vec::new());
+        let (mut moderated, _moderated_shutdown_tx) = supervisor(Some(0), Vec::new());
+        let (mut blacklisting, _blacklisting_shutdown_tx) =
+            supervisor(Some(0), vec![homeserver.clone()]);
         let (mut one, _one_shutdown_tx) = supervisor(Some(1), Vec::new());
+        for supervisor in [&mut roomy, &mut off, &mut blacklisting, &mut one] {
+            supervisor.moderator = no_moderator.clone();
+        }
+        moderated.moderator = untrusted[0].clone();
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
             .with_periodic_exporter(exporter.clone())
@@ -903,20 +916,30 @@ mod tests {
 
         // Cleaned up before the `?` and the asserts, so a failure leaves no trusted user.
         let counted = async {
+            // No listing has left a user out yet: the graph is not asked.
+            let before_a_listing = off.trusted_users_left_out(0).await?;
             let listed = roomy.first_users_to_read(NO_USER_LEFT_OUT).await?.len();
-            let with_none_left_out = roomy.trusted_users_left_out(NO_USER_LEFT_OUT).await?;
             // As after a sync that left users out: the trusted are counted, and all of them
             // are within the limit.
             roomy.users_left_out.store(true, Ordering::Relaxed);
             let with_room_for_all = roomy.trusted_users_left_out(NO_USER_LEFT_OUT).await?;
             off.first_users_to_read(0).await?;
             let with_room_for_none = off.trusted_users_left_out(0).await?;
+            moderated.users_left_out.store(true, Ordering::Relaxed);
+            let with_a_moderator = moderated.trusted_users_left_out(0).await?;
+            blacklisting.users_left_out.store(true, Ordering::Relaxed);
+            let without_their_homeserver = blacklisting.trusted_users_left_out(0).await?;
             one.sync().await?;
+            set_user_homeserver_stale(&trusted[0], true, None).await?;
+            let with_one_stale = off.trusted_users_left_out(0).await?;
             Ok::<_, DynError>((
+                before_a_listing,
                 listed as u64,
-                with_none_left_out,
                 with_room_for_all,
                 with_room_for_none,
+                with_a_moderator,
+                without_their_homeserver,
+                with_one_stale,
             ))
         }
         .await;
@@ -924,15 +947,26 @@ mod tests {
         one.shutdown().await;
         provider.force_flush()?;
         let exported = exporter.get_finished_metrics()?;
-        let (listed, with_none_left_out, with_room_for_all, with_room_for_none) = counted?;
+        let (
+            before_a_listing,
+            listed,
+            with_room_for_all,
+            with_room_for_none,
+            with_a_moderator,
+            without_their_homeserver,
+            with_one_stale,
+        ) = counted?;
 
-        assert_eq!(with_none_left_out, 0);
+        assert_eq!(before_a_listing, 0);
         assert_eq!(with_room_for_all, 0);
         assert!(with_room_for_none >= 2, "{with_room_for_none}");
         assert!(
             with_room_for_none < listed,
             "{with_room_for_none} trusted of {listed} users"
         );
+        assert_eq!(with_a_moderator, with_room_for_none + 1);
+        assert_eq!(without_their_homeserver, with_room_for_none - 2);
+        assert_eq!(with_one_stale, with_room_for_none - 1);
         let recorded = gauge_value(&exported, "watcher.user_tasks.trusted_without_task");
         assert!(recorded >= Some(1), "{recorded:?}");
 
