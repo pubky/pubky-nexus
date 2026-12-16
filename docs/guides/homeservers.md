@@ -150,8 +150,11 @@ to make, so without a limit the watcher grows with the keys ingested. With
    as 0),
 3. then by user id.
 
-A newly made account has no trust, so it takes no task from a user who is trusted.
-Nothing else gives a place. The HS a user is on does not: a user is bound to the
+A newly made account has no trust, so it takes no task from a user who is trusted,
+until a trusted user follows it: the trust rank gives some trust to every key a
+trusted user follows, at its next run. One trusted account can so give a place
+ahead of every user without trust to any number of keys. Nothing else gives a
+place. The HS a user is on does not: a user is bound to the
 HS their own record names, and a record can name any HS. Nor does the age of an
 account: the graph keeps no time of a user that a profile write does not move.
 
@@ -175,8 +178,10 @@ counts as one of them, and is beyond the limit only at `0`. It is 0 with
 no limit set, and should stay 0 with one: the limit is meant to leave out
 accounts nobody trusts. Alert on any value above 0, as
 `NexusTrustedUsersWithoutTask` in
-[`docker/otel/alerts.yaml`](../../docker/otel/alerts.yaml) does, and raise
-`max_user_tasks` when it fires.
+[`docker/otel/alerts.yaml`](../../docker/otel/alerts.yaml) does. When it fires,
+look at who the trusted users beyond the limit are before raising
+`max_user_tasks`: the keys one trusted account follows are counted too, and
+raising the limit for them hands them the tasks.
 
 The watcher also logs `More users to read than max_user_tasks` at WARN once,
 when the limit starts to leave any user out. From then on
