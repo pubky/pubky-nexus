@@ -284,9 +284,8 @@ impl UserTaskSupervisor {
     }
 
     /// The users to read when at most `max_tasks` may be: of the users [`Self::users_to_read`]
-    /// lists, the most trusted first, then the ones on the homeservers hosting the most
-    /// trust, then the ones indexed first. An account costs nothing to make, so the tasks go
-    /// to the users a new account cannot get ahead of.
+    /// lists, the most trusted first, then the ones indexed first. An account costs nothing
+    /// to make, so the tasks go to the users a new account cannot get ahead of.
     ///
     /// Logs once, when there start to be more users than tasks for them.
     async fn first_users_to_read(&self, max_tasks: usize) -> Result<Vec<UserToRead>, DynError> {
@@ -692,14 +691,13 @@ mod tests {
     /// More users than the whole shared graph holds, so the limit cuts none of them off.
     const NO_USER_LEFT_OUT: usize = 10_000_000;
 
-    /// Users come in the order of their trust, then of the trust their homeserver hosts, then
-    /// of their `indexed_at`, then of their id.
+    /// Users come in the order of their trust, then of their `indexed_at`, then of their id.
+    /// The trust their homeserver hosts gives them no place.
     ///
     /// The graph is shared with every other test, so only the order of this test's users
     /// among themselves is looked at. The trust is below any the fixtures carry.
     #[tokio_shared_rt::test(shared)]
-    async fn under_a_limit_users_come_by_trust_then_homeserver_trust_then_indexed_at(
-    ) -> Result<(), DynError> {
+    async fn under_a_limit_users_come_by_trust_then_indexed_at() -> Result<(), DynError> {
         StackManager::setup(&StackConfig::default()).await?;
         let homeserver = random_id();
         Homeserver::new(homeserver.clone()).put_to_graph().await?;
@@ -720,8 +718,8 @@ mod tests {
         // The most trusted of all, and not read: their mapping is stale.
         let with_a_stale_mapping = create_user_on(&homeserver, 0, Some(0.05)).await?;
         set_user_homeserver_stale(&with_a_stale_mapping, true, None).await?;
-        // On a homeserver hosting no trust: after every user of the one that hosts some,
-        // however early they were indexed.
+        // On a homeserver hosting no trust, and indexed before every user of the one that
+        // hosts some: first of the users without trust.
         let untrusted_homeserver = random_id();
         Homeserver::new(untrusted_homeserver.clone())
             .put_to_graph()
@@ -757,11 +755,11 @@ mod tests {
         let expected = [
             &more_trusted,
             &trusted,
+            &on_untrusted_homeserver,
             &indexed_first,
             &by_id[0],
             &by_id[1],
             &indexed_last,
-            &on_untrusted_homeserver,
         ];
         let places: Vec<usize> = expected
             .iter()

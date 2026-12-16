@@ -17,8 +17,8 @@ user_idle_poll_interval_ms = 300000
 # read, stopped for users no longer read.
 user_tasks_sync_interval_ms = 10000
 # Most users read, each by their own task. Unset, every user is read. Set, only that many
-# are: the most trusted first, then the ones on the homeservers hosting the most trust, then
-# the ones indexed first. The others are not read until a task is free. 0 reads no user.
+# are: the most trusted first, then the ones indexed first. The others are not read until a
+# task is free. 0 reads no user.
 # max_user_tasks = 5000
 hs_resolver_interval_ms = 10000
 # Minimum time (ms) before a user's homeserver mapping is considered stale and therefore eligible to be re-resolved (default: 1 hour)

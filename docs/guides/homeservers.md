@@ -145,16 +145,14 @@ to make, so without a limit the watcher grows with the keys ingested. With
 
 1. the most trusted first (the `trust` the trust rank gives a user, none counting
    as 0),
-2. then the ones on the HS hosting the most trust, the sum over the users bound
-   to it,
-3. then the ones with the earliest `indexed_at`, the time their profile was last
+2. then the ones with the earliest `indexed_at`, the time their profile was last
    written, or the time they were first seen if they have none.
 
-A newly made account has no trust and the latest `indexed_at`, and an HS made for
-such accounts hosts no trust. So it takes no task from a user who is trusted, who
-is on an HS with trusted users, or who was written before it. With no
-`[trust_rank] seed` no user and no HS carries trust, and the order is by
-`indexed_at` alone: a user who writes their profile again then moves behind the
+A newly made account has no trust and the latest `indexed_at`. So it takes no task
+from a user who is trusted or who was written before it. The HS a user is on gives
+them no place: a user is bound to the HS their own record names, and a record can
+name any HS. With no `[trust_rank] seed` no user carries trust, and the order is
+by `indexed_at` alone: a user who writes their profile again then moves behind the
 accounts made since their last write.
 
 The users beyond the limit are **not read**: nothing they write is indexed until

@@ -1017,27 +1017,22 @@ pub fn get_active_users_by_homeserver(hs_id: &str) -> Query {
 /// The first `limit` users to read, each with the homeserver they are read from: the users
 /// with a `HOSTED_BY` mapping that is not stale to a homeserver not in `hs_blacklist`. The
 /// most trusted come first. Users of equal trust, which the ones with none are, are ordered
-/// by the trust their homeserver hosts, the sum over its users as in
-/// [`get_all_homeservers_with_active_users`], then by the earliest `indexed_at`.
+/// by the earliest `indexed_at`.
 ///
 /// An account costs nothing to make, so the order must not be one a new account can get to
-/// the front of. Trust is given by the users already trusted, a homeserver hosts none until
-/// such a user is on it, and no account can be given an `indexed_at` before the time it was
-/// first seen. A profile write moves `indexed_at` to now, though, so among the users equal
-/// in both trusts one who wrote theirs again comes after the accounts made since. `user_id`
-/// breaks the remaining ties, so two reads of the same graph agree.
+/// the front of. Trust is given by the users already trusted, and no account can be given an
+/// `indexed_at` before the time it was first seen. The homeserver a user is bound to gives
+/// no place: the binding comes from the user's own record, which can name any homeserver.
+/// A profile write moves `indexed_at` to now, though, so among the users of equal trust one
+/// who wrote theirs again comes after the accounts made since. `user_id` breaks the
+/// remaining ties, so two reads of the same graph agree.
 pub fn get_first_active_users_with_homeserver(limit: usize, hs_blacklist: &[String]) -> Query {
     Query::new(
         "get_first_active_users_with_homeserver",
-        "MATCH (m:User)-[s:HOSTED_BY]->(hs:Homeserver)
-         WHERE NOT coalesce(s.stale, false) AND NOT hs.id IN $hs_blacklist
-         WITH hs, sum(coalesce(m.trust, 0.0)) AS hosted_trust
-         // The users are matched again, not collected above: a homeserver's users are then
-         // never all held at once, only the first `limit` of all.
-         MATCH (u:User)-[r:HOSTED_BY]->(hs)
-         WHERE NOT coalesce(r.stale, false)
+        "MATCH (u:User)-[r:HOSTED_BY]->(hs:Homeserver)
+         WHERE NOT coalesce(r.stale, false) AND NOT hs.id IN $hs_blacklist
          RETURN u.id AS user_id, hs.id AS hs_id
-         ORDER BY coalesce(u.trust, 0.0) DESC, hosted_trust DESC, u.indexed_at ASC, user_id ASC
+         ORDER BY coalesce(u.trust, 0.0) DESC, u.indexed_at ASC, user_id ASC
          LIMIT $limit",
     )
     .param("limit", i64::try_from(limit).unwrap_or(i64::MAX))
