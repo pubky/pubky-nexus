@@ -47,12 +47,13 @@ pub enum Routed {
 /// Every other folder is left out. All [`route`] reads there is another app's tag file,
 /// which is skipped and not counted.
 ///
-/// `pubky.app` comes last. A homeserver older than 0.10 reads one path filter from a
-/// request, the last, and it is where the users of such a homeserver write.
+/// The `social` namespace comes last. A homeserver older than 0.10 reads one path filter
+/// from a request, the last: it sends the `social` events, so a user's move to that
+/// namespace is seen, and none of the `pubky.app` ones.
 pub fn event_folders() -> [String; 2] {
     [
-        format!("/{}/{SOCIAL_NAMESPACE}/", Root::Pub.segment()),
         format!("{PUBLIC_PATH}{APP_PATH}"),
+        format!("/{}/{SOCIAL_NAMESPACE}/", Root::Pub.segment()),
     ]
 }
 
