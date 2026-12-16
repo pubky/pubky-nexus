@@ -1047,13 +1047,20 @@ pub fn get_first_active_users_with_homeserver(
 /// How many of the users [`get_first_active_users_with_homeserver`] orders come before the
 /// ones who carry no trust: the users who carry some, and `moderator_id`. The ones past a
 /// limit are this count less the limit.
+///
+/// The moderator is looked up by its key and added when it carries no trust, which costs a
+/// few database hits. Comparing every user's id with it would cost one read per user.
 pub fn count_trusted_active_users(moderator_id: &str, hs_blacklist: &[String]) -> Query {
     Query::new(
         "count_trusted_active_users",
         "MATCH (u:User)-[r:HOSTED_BY]->(hs:Homeserver)
-         WHERE (u.trust > 0 OR u.id = $moderator_id)
-           AND NOT coalesce(r.stale, false) AND NOT hs.id IN $hs_blacklist
-         RETURN count(u) AS trusted_users",
+         WHERE u.trust > 0 AND NOT coalesce(r.stale, false) AND NOT hs.id IN $hs_blacklist
+         WITH count(u) AS trusted
+         OPTIONAL MATCH (m:User {id: $moderator_id})-[s:HOSTED_BY]->(mh:Homeserver)
+         WHERE NOT coalesce(m.trust, 0.0) > 0
+           AND NOT coalesce(s.stale, false) AND NOT mh.id IN $hs_blacklist
+         WITH trusted, count(m) AS moderator
+         RETURN trusted + moderator AS trusted_users",
     )
     .param("moderator_id", moderator_id.to_string())
     .param("hs_blacklist", hs_blacklist.to_vec())

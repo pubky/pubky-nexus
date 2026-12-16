@@ -904,10 +904,16 @@ mod tests {
         let (mut blacklisting, _blacklisting_shutdown_tx) =
             supervisor(Some(0), vec![homeserver.clone()]);
         let (mut one, _one_shutdown_tx) = supervisor(Some(1), Vec::new());
-        for supervisor in [&mut roomy, &mut off, &mut blacklisting, &mut one] {
+        let (mut trusted_moderator, _trusted_moderator_shutdown_tx) =
+            supervisor(Some(0), Vec::new());
+        for supervisor in [&mut roomy, &mut off, &mut one] {
             supervisor.moderator = no_moderator.clone();
         }
+        // A moderator without trust is counted with the trusted, if it is read. One that
+        // carries trust is counted once.
         moderated.moderator = untrusted[0].clone();
+        blacklisting.moderator = untrusted[0].clone();
+        trusted_moderator.moderator = trusted[1].clone();
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
             .with_periodic_exporter(exporter.clone())
@@ -927,19 +933,27 @@ mod tests {
             let with_room_for_none = off.trusted_users_left_out(0).await?;
             moderated.users_left_out.store(true, Ordering::Relaxed);
             let with_a_moderator = moderated.trusted_users_left_out(0).await?;
+            trusted_moderator
+                .users_left_out
+                .store(true, Ordering::Relaxed);
+            let with_a_trusted_moderator = trusted_moderator.trusted_users_left_out(0).await?;
             blacklisting.users_left_out.store(true, Ordering::Relaxed);
             let without_their_homeserver = blacklisting.trusted_users_left_out(0).await?;
             one.sync().await?;
             set_user_homeserver_stale(&trusted[0], true, None).await?;
             let with_one_stale = off.trusted_users_left_out(0).await?;
+            set_user_homeserver_stale(&untrusted[0], true, None).await?;
+            let with_a_stale_moderator = moderated.trusted_users_left_out(0).await?;
             Ok::<_, DynError>((
                 before_a_listing,
                 listed as u64,
                 with_room_for_all,
                 with_room_for_none,
                 with_a_moderator,
+                with_a_trusted_moderator,
                 without_their_homeserver,
                 with_one_stale,
+                with_a_stale_moderator,
             ))
         }
         .await;
@@ -953,8 +967,10 @@ mod tests {
             with_room_for_all,
             with_room_for_none,
             with_a_moderator,
+            with_a_trusted_moderator,
             without_their_homeserver,
             with_one_stale,
+            with_a_stale_moderator,
         ) = counted?;
 
         assert_eq!(before_a_listing, 0);
@@ -965,8 +981,10 @@ mod tests {
             "{with_room_for_none} trusted of {listed} users"
         );
         assert_eq!(with_a_moderator, with_room_for_none + 1);
+        assert_eq!(with_a_trusted_moderator, with_room_for_none);
         assert_eq!(without_their_homeserver, with_room_for_none - 2);
         assert_eq!(with_one_stale, with_room_for_none - 1);
+        assert_eq!(with_a_stale_moderator, with_one_stale);
         let recorded = gauge_value(&exported, "watcher.user_tasks.trusted_without_task");
         assert!(recorded >= Some(1), "{recorded:?}");
 
