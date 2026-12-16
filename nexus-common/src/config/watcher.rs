@@ -123,8 +123,9 @@ pub struct WatcherConfig {
     pub user_tasks_sync_interval_ms: u64,
 
     /// Most users read, each by their own task. Unset, the default, every user is read.
-    /// Set, the users read are the most trusted, then the first by user id; the others are
-    /// not read until a task is free. `0` reads no user.
+    /// Set, the users read are the moderator ([Self::moderation_id]), then the most trusted,
+    /// then the first by user id; the others are not read until a task is free. `0` reads
+    /// no user.
     #[serde(default)]
     pub max_user_tasks: Option<usize>,
 
