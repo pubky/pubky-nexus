@@ -138,6 +138,8 @@ pub struct UserTaskSupervisor {
     max_tasks: Option<usize>,
     /// Whether the last sync found more users to read than [`Self::max_tasks`].
     users_left_out: AtomicBool,
+    /// See [WatcherConfig::moderation_id]. Under a limit it is the first user read.
+    moderator: PubkyId,
 
     /// HS PKs that must never be indexed. Their users get no task.
     hs_blacklist: HsBlacklist,
@@ -166,6 +168,7 @@ impl UserTaskSupervisor {
             timing: PollTiming::from_config(config),
             max_tasks: config.max_user_tasks,
             users_left_out: AtomicBool::new(false),
+            moderator: config.moderation_id.clone(),
             hs_blacklist: HsBlacklist::from_config(&config.stack),
             client,
             event_handler,
@@ -284,14 +287,16 @@ impl UserTaskSupervisor {
     }
 
     /// The users to read when at most `max_tasks` may be: of the users [`Self::users_to_read`]
-    /// lists, the most trusted first, then by their id. An account costs nothing to make,
-    /// so the tasks go first to the users whom trusted users vouch for.
+    /// lists, the moderator first, then the most trusted, then by their id. An account costs
+    /// nothing to make, so the tasks go first to the users whom trusted users vouch for. The
+    /// moderator's takedowns are events of a user like any other, read by a task of theirs.
     ///
     /// Logs once, when there start to be more users than tasks for them.
     async fn first_users_to_read(&self, max_tasks: usize) -> Result<Vec<UserToRead>, DynError> {
         // One user more than may be read tells whether any is left out.
         let query = queries::get::get_first_active_users_with_homeserver(
             max_tasks.saturating_add(1),
+            &self.moderator,
             &self.hs_blacklist.ids(),
         );
         let mut rows = fetch_all_rows_from_graph(query).await?;
@@ -317,13 +322,15 @@ impl UserTaskSupervisor {
     }
 
     /// How many users who carry trust the limit leaves without a task. They come first, so
-    /// it is the number of them past `max_tasks`. Only asked of the graph when the last
-    /// [`Self::first_users_to_read`] left any user out.
+    /// it is the number of them past `max_tasks`. The moderator counts as one of them: it
+    /// takes the first place, and is left without a task only by a limit of 0. Only asked
+    /// of the graph when the last [`Self::first_users_to_read`] left any user out.
     async fn trusted_users_left_out(&self, max_tasks: usize) -> Result<u64, DynError> {
         if !self.users_left_out.load(Ordering::Relaxed) {
             return Ok(0);
         }
-        let query = queries::get::count_trusted_active_users(&self.hs_blacklist.ids());
+        let query =
+            queries::get::count_trusted_active_users(&self.moderator, &self.hs_blacklist.ids());
         let trusted: u64 = fetch_key_from_graph(query, "trusted_users")
             .await?
             .unwrap_or_default();
@@ -770,6 +777,46 @@ mod tests {
         );
         assert_eq!(place(&on_blacklisted), None);
         assert_eq!(place(&with_a_stale_mapping), None);
+
+        Ok(())
+    }
+
+    /// The moderator gets the first task, whatever trust the other users carry and their
+    /// own lack of it: a limit of 1 reads the moderator alone, and only 0 reads nobody.
+    #[tokio_shared_rt::test(shared)]
+    async fn under_a_limit_the_moderator_is_read_first() -> Result<(), DynError> {
+        StackManager::setup(&StackConfig::default()).await?;
+        let homeserver = random_id();
+        Homeserver::new(homeserver.clone()).put_to_graph().await?;
+        // More trust than the trust rank gives any user.
+        let trusted = create_user_on(&homeserver, 0, Some(2.0)).await?;
+        let moderator = create_user_on(&homeserver, 0, None).await?;
+        let (mut one, _one_shutdown_tx) = supervisor(Some(1), Vec::new());
+        one.moderator = moderator.clone();
+        let (mut off, _off_shutdown_tx) = supervisor(Some(0), Vec::new());
+        off.moderator = moderator.clone();
+        // With a moderator that is not in the graph, the order is the one of the trust.
+        let (mut not_the_moderator, _shutdown_tx) = supervisor(Some(1), Vec::new());
+        not_the_moderator.moderator = random_id();
+
+        // Cleaned up before the `?` and the asserts, so a failure leaves no trusted user.
+        let read = async {
+            Ok::<_, DynError>((
+                one.first_users_to_read(1).await?,
+                off.first_users_to_read(0).await?,
+                not_the_moderator.first_users_to_read(1).await?,
+            ))
+        }
+        .await;
+        delete_users(&[&trusted, &moderator]).await?;
+        let (with_one_task, with_no_task, with_another_moderator) = read?;
+
+        let ids = |users: &[UserToRead]| -> Vec<String> {
+            users.iter().map(|user| user.key.user_id.clone()).collect()
+        };
+        assert_eq!(ids(&with_one_task), [moderator.to_string()]);
+        assert!(with_no_task.is_empty());
+        assert_eq!(ids(&with_another_moderator), [trusted.to_string()]);
 
         Ok(())
     }

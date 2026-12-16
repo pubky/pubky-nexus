@@ -1015,9 +1015,10 @@ pub fn get_active_users_by_homeserver(hs_id: &str) -> Query {
 }
 
 /// The first `limit` users to read, each with the homeserver they are read from: the users
-/// with a `HOSTED_BY` mapping that is not stale to a homeserver not in `hs_blacklist`. The
-/// most trusted come first. Users of equal trust, which the ones with none are, are ordered
-/// by `user_id`.
+/// with a `HOSTED_BY` mapping that is not stale to a homeserver not in `hs_blacklist`.
+/// `moderator_id` comes first, whatever its trust: its takedowns are read like any user's
+/// events, and must not stop because other users came before it. Then the most trusted.
+/// Users of equal trust, which the ones with none are, are ordered by `user_id`.
 ///
 /// An account costs nothing to make, so trust is all that gives a place: it is given by the
 /// users already trusted. The homeserver a user is bound to gives none: the binding comes
@@ -1025,29 +1026,36 @@ pub fn get_active_users_by_homeserver(hs_id: &str) -> Query {
 /// profile write moves it to now, so reading a user would send them behind the users not
 /// read. The order by `user_id` is one no write changes. It favours no account that is
 /// older or more used, and a key can be made to come early in it.
-pub fn get_first_active_users_with_homeserver(limit: usize, hs_blacklist: &[String]) -> Query {
+pub fn get_first_active_users_with_homeserver(
+    limit: usize,
+    moderator_id: &str,
+    hs_blacklist: &[String],
+) -> Query {
     Query::new(
         "get_first_active_users_with_homeserver",
         "MATCH (u:User)-[r:HOSTED_BY]->(hs:Homeserver)
          WHERE NOT coalesce(r.stale, false) AND NOT hs.id IN $hs_blacklist
          RETURN u.id AS user_id, hs.id AS hs_id
-         ORDER BY coalesce(u.trust, 0.0) DESC, user_id ASC
+         ORDER BY u.id = $moderator_id DESC, coalesce(u.trust, 0.0) DESC, user_id ASC
          LIMIT $limit",
     )
     .param("limit", i64::try_from(limit).unwrap_or(i64::MAX))
+    .param("moderator_id", moderator_id.to_string())
     .param("hs_blacklist", hs_blacklist.to_vec())
 }
 
-/// How many of the users [`get_first_active_users_with_homeserver`] orders carry trust. They
-/// come before every user who carries none, so the ones past a limit are this count less
-/// the limit.
-pub fn count_trusted_active_users(hs_blacklist: &[String]) -> Query {
+/// How many of the users [`get_first_active_users_with_homeserver`] orders come before the
+/// ones who carry no trust: the users who carry some, and `moderator_id`. The ones past a
+/// limit are this count less the limit.
+pub fn count_trusted_active_users(moderator_id: &str, hs_blacklist: &[String]) -> Query {
     Query::new(
         "count_trusted_active_users",
         "MATCH (u:User)-[r:HOSTED_BY]->(hs:Homeserver)
-         WHERE u.trust > 0 AND NOT coalesce(r.stale, false) AND NOT hs.id IN $hs_blacklist
+         WHERE (u.trust > 0 OR u.id = $moderator_id)
+           AND NOT coalesce(r.stale, false) AND NOT hs.id IN $hs_blacklist
          RETURN count(u) AS trusted_users",
     )
+    .param("moderator_id", moderator_id.to_string())
     .param("hs_blacklist", hs_blacklist.to_vec())
 }
 

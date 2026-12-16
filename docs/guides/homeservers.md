@@ -143,9 +143,12 @@ A task takes memory for as long as its user is read, and an account costs nothin
 to make, so without a limit the watcher grows with the keys ingested. With
 `max_user_tasks` set, at most that many of the users described above are read:
 
-1. the most trusted first (the `trust` the trust rank gives a user, none counting
+1. the moderator (`moderation_id`) first, whatever its trust: its takedowns are
+   events of a user like any other, and stop if it is not read. It takes one of
+   the places,
+2. then the most trusted (the `trust` the trust rank gives a user, none counting
    as 0),
-2. then by user id.
+3. then by user id.
 
 A newly made account has no trust, so it takes no task from a user who is trusted.
 Nothing else gives a place. The HS a user is on does not: a user is bound to the
@@ -167,7 +170,8 @@ a task again is read on from their cursor.
 `0` reads no user.
 
 *Monitoring:* `watcher.user_tasks.trusted_without_task` (gauge) is the number of
-users who carry trust and are beyond the limit, as of the last sync. It is 0 with
+users who carry trust and are beyond the limit, as of the last sync. The moderator
+counts as one of them, and is beyond the limit only at `0`. It is 0 with
 no limit set, and should stay 0 with one: the limit is meant to leave out
 accounts nobody trusts. Alert on any value above 0, as
 `NexusTrustedUsersWithoutTask` in
