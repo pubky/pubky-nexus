@@ -160,6 +160,16 @@ impl PubkyHomeserverClient {
         answers_with_features(hs, answer).await
     }
 
+    /// The path filters of a request for the events of a user of `hs`: the folders Nexus
+    /// reads when `hs` reads every filter of a request, and all of `/pub/` when it may not.
+    async fn path_filters_for(&self, hs: &PubkyId) -> Vec<String> {
+        let reads_every_filter = self
+            .path_filter_support
+            .reads_every_filter(hs, || self.answers_info(hs))
+            .await;
+        path_filters(reads_every_filter)
+    }
+
     /// One `/events-stream` request, without retries.
     async fn fetch_user_events(
         &self,
@@ -177,12 +187,8 @@ impl PubkyHomeserverClient {
             .add_users(vec![(user, Some(EventCursor::new(cursor)))])
             .map_err(HsErrorKind::from_sdk)?
             .limit(limit);
-        let reads_every_filter = self
-            .path_filter_support
-            .reads_every_filter(hs, || self.answers_info(hs))
-            .await;
         // The homeserver sends the events under any of the paths asked for.
-        for path in path_filters(reads_every_filter) {
+        for path in self.path_filters_for(hs).await {
             request = request.path(path);
         }
         let mut stream = request
@@ -650,6 +656,17 @@ mod tests {
         let client = client_knowing(&homeserver, refusing_port(), ("localhost", refusing_port()));
 
         assert!(!client.answers_info(&hs).await);
+    }
+
+    /// A homeserver that does not answer `/info` is asked for all of `/pub/`: it may read
+    /// one path filter of a request, and would send the events of one folder alone.
+    #[tokio::test]
+    async fn a_homeserver_that_does_not_answer_info_is_asked_for_all_of_pub() {
+        let homeserver = pubky::Keypair::random();
+        let hs = PubkyId::from(homeserver.public_key());
+        let client = client_knowing(&homeserver, refusing_port(), ("localhost", refusing_port()));
+
+        assert_eq!(client.path_filters_for(&hs).await, ["/pub/"]);
     }
 
     // --- successful ---
