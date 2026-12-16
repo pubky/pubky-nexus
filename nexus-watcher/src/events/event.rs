@@ -562,8 +562,7 @@ mod tests {
             .any(|folder| path.starts_with(folder.as_str()))
     }
 
-    /// The path filters of the request, in the order sent: the `social` namespace last, for
-    /// a homeserver that reads only the last one.
+    /// The folders asked for, in the order sent.
     #[test]
     fn the_events_asked_for_are_pubky_app_then_the_social_namespace() {
         assert_eq!(event_folders(), ["/pub/pubky.app/", "/pub/social/"]);
