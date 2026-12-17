@@ -28,7 +28,17 @@ group each config field under the task it drives:
 Every homeserver is read the same way, including the one that hosts most users:
 there is no primary homeserver and no rule that pins one first. Each user's
 events are pulled from their HS's `/events-stream` endpoint, from that user's own
-cursor (hence "key-based": keyed on each user's pubky).
+cursor (hence "key-based": keyed on each user's pubky). Only the events under
+`/pub/pubky.app/` and `/pub/social/` are asked for: what a user's other apps
+write is not sent, and costs no read.
+
+A homeserver older than 0.10 reads one path filter of a request, and would send
+the events of one of the two folders alone. A homeserver does not publish its
+version, so the watcher asks its `GET /info` first: one that answers with its
+features is 0.11 or later and is asked for the two folders. Any other is asked
+for everything under `/pub/`, the events of other apps being skipped as
+received, and is asked `/info` again every 5 minutes. Such a homeserver is
+logged once, as a warning.
 
 Each user is read by **their own task**. A user with a lot of new content, or
 whose HS is slow or down, holds up nobody else. `UserTaskSupervisor` (task

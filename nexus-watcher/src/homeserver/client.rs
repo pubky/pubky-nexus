@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::{FutureExt, Stream, StreamExt};
 use nexus_common::db::PubkyClientResult;
@@ -7,12 +8,17 @@ use nexus_common::models::user::{pkdns_record_of, PkdnsHomeserverResolver, Pkdns
 use nexus_common::WatcherConfig;
 use pubky::{EventCursor, Method, Pubky, PubkyResource, PublicKey};
 use pubky_social_specs::PubkyId;
-use tracing::error;
+use tracing::{debug, error};
 use url::Url;
 
 use super::fetch::{fetch_capped, read_stream_capped, MAX_ERROR_BODY, MAX_RESOURCE_SIZE};
+use super::path_filters::PathFilterSupport;
 use super::{HsError, HsErrorKind, HsOp};
-use crate::events::EventType;
+use crate::events::{path_filters, EventType};
+
+/// How long a homeserver's answer to `GET /info` is waited for. The reads of its users wait
+/// with it.
+const INFO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One event from a homeserver's per-user `/events-stream`: all the key-based
 /// processor needs from it.
@@ -61,7 +67,9 @@ impl From<pubky::Event> for HsStreamEvent {
 /// user ingestor and the periodic user-to-homeserver resolver.
 #[async_trait::async_trait]
 pub trait HomeserverClient: PkdnsHomeserverResolver + Send + Sync + 'static {
-    /// Per-user `GET /events-stream?user=<pk>:<cursor>&limit=&path=/pub/`, not live.
+    /// Per-user `GET /events-stream?user=<pk>:<cursor>&limit=`, not live, with the `path=`
+    /// filters [`path_filters`] gives for `hs`: the folders Nexus reads, the user's events
+    /// elsewhere not being sent, or all of `/pub/` for a homeserver that may read one filter.
     /// At most `limit` events are returned.
     async fn user_events(
         &self,
@@ -92,6 +100,7 @@ pub trait HomeserverClient: PkdnsHomeserverResolver + Send + Sync + 'static {
 pub struct PubkyHomeserverClient {
     pubky: Arc<Pubky>,
     max_file_size: u64,
+    path_filter_support: PathFilterSupport,
 }
 
 impl PubkyHomeserverClient {
@@ -99,6 +108,7 @@ impl PubkyHomeserverClient {
         Self {
             pubky,
             max_file_size,
+            path_filter_support: PathFilterSupport::default(),
         }
     }
 
@@ -142,6 +152,24 @@ impl PubkyHomeserverClient {
         successful(response).await
     }
 
+    /// Whether `hs` answers `GET /info` with its features, as a homeserver does from 0.11 on.
+    /// One that cannot be asked, or does not answer in [`INFO_TIMEOUT`], counts as one that
+    /// does not.
+    async fn answers_info(&self, hs: &PubkyId) -> bool {
+        let answer = async { send(self.request(info_url(hs)?).await?).await };
+        answers_with_features(hs, answer).await
+    }
+
+    /// The path filters of a request for the events of a user of `hs`: the folders Nexus
+    /// reads when `hs` reads every filter of a request, and all of `/pub/` when it may not.
+    async fn path_filters_for(&self, hs: &PubkyId) -> Vec<String> {
+        let reads_every_filter = self
+            .path_filter_support
+            .reads_every_filter(hs, || self.answers_info(hs))
+            .await;
+        path_filters(reads_every_filter)
+    }
+
     /// One `/events-stream` request, without retries.
     async fn fetch_user_events(
         &self,
@@ -153,19 +181,72 @@ impl PubkyHomeserverClient {
         let hs_pk = hs.to_public_key().map_err(HsErrorKind::malformed)?;
         // We are building the stream without the live flag, so it performs an HTTP GET and closes.
         // See rustdoc of EventStreamBuilder::live()
-        let mut stream = self
+        let mut request = self
             .pubky
             .event_stream_for(&hs_pk)
             .add_users(vec![(user, Some(EventCursor::new(cursor)))])
             .map_err(HsErrorKind::from_sdk)?
-            .limit(limit)
-            .path("/pub/")
+            .limit(limit);
+        // The homeserver sends the events under any of the paths asked for.
+        for path in self.path_filters_for(hs).await {
+            request = request.path(path);
+        }
+        let mut stream = request
             .subscribe()
             .await
             .map_err(HsErrorKind::from_sdk)
             .inspect_err(|e| error!(error = %e, "Failed to subscribe to event stream"))?;
 
         read_user_events(&mut stream, limit, hs, user).await
+    }
+}
+
+/// The URL of the features `hs` supports, addressed to its key as a storage request is.
+fn info_url(hs: &PubkyId) -> Result<Url, HsErrorKind> {
+    Url::parse(&format!("https://{hs}/info")).map_err(HsErrorKind::malformed)
+}
+
+/// Whether `answer`, that of `hs` to `GET /info`, lists its features. It is waited for no
+/// longer than [`INFO_TIMEOUT`]: a homeserver that holds the request open must not hold up
+/// the reads of its users.
+async fn answers_with_features(
+    hs: &PubkyId,
+    answer: impl Future<Output = Result<reqwest::Response, HsErrorKind>>,
+) -> bool {
+    match tokio::time::timeout(INFO_TIMEOUT, lists_features(answer)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(reason)) => {
+            debug!(homeserver = %hs, %reason, "No features in the answer to /info");
+            false
+        }
+        Err(_) => {
+            debug!(homeserver = %hs, "No answer to /info in time");
+            false
+        }
+    }
+}
+
+/// `Ok` when `answer` is a 2xx response whose body lists features, `{"features": [...]}`:
+/// the answer to `GET /info` of a homeserver from 0.11 on. An older one has no such route,
+/// and answers with an error or with something else. `Err` says what came in its place.
+async fn lists_features(
+    answer: impl Future<Output = Result<reqwest::Response, HsErrorKind>>,
+) -> Result<(), String> {
+    let response = answer.await.map_err(|kind| kind.to_string())?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {status}"));
+    }
+    // A JSON resource like any other, and capped as one.
+    let body = fetch_capped(response, MAX_RESOURCE_SIZE as u64)
+        .await
+        .map_err(|kind| kind.to_string())?;
+    let lists_features = serde_json::from_slice::<serde_json::Value>(&body)
+        .is_ok_and(|info| info.get("features").is_some_and(|f| f.is_array()));
+    if lists_features {
+        Ok(())
+    } else {
+        Err("a body that lists no features".to_string())
     }
 }
 
@@ -472,6 +553,120 @@ mod tests {
         assert_eq!(request.url().path(), "/pub/pubky.app/posts/0001");
         let owners: Vec<_> = request.headers().get_all("pubky-host").iter().collect();
         assert_eq!(owners, [owner.z32().as_str()]);
+    }
+
+    // --- answers_info / lists_features ---
+
+    #[test]
+    fn info_is_asked_of_the_homeservers_key() {
+        assert_eq!(
+            info_url(&hs_id()).unwrap().as_str(),
+            format!("https://{HS_ID}/info")
+        );
+    }
+
+    /// A homeserver from 0.11 on answers `/info` with its features, which may be none.
+    #[tokio::test]
+    async fn an_answer_that_lists_features_is_recognised() {
+        for body in [
+            r#"{"features":["path-addressed-storage","webdav-locks"]}"#,
+            r#"{"features":[]}"#,
+            r#"{"features":["a"],"more":1}"#,
+        ] {
+            let answer = lists_features(async { Ok(response(200, body)) }).await;
+
+            assert_eq!(answer, Ok(()), "{body}");
+        }
+    }
+
+    /// Anything else is not such an answer: another body, a refusal, no answer at all.
+    #[tokio::test]
+    async fn an_answer_without_features_is_not_taken_for_one() {
+        for body in [
+            "Pubky Homeserver",
+            "",
+            "{}",
+            r#"["features"]"#,
+            r#"{"features":"all"}"#,
+        ] {
+            let answer = lists_features(async { Ok(response(200, body)) }).await;
+
+            assert!(answer.is_err(), "{body}");
+        }
+
+        let features = r#"{"features":[]}"#;
+        for status in [400u16, 401, 404, 429, 500] {
+            let answer = lists_features(async { Ok(response(status, features)) }).await;
+
+            assert_eq!(
+                answer,
+                Err(format!(
+                    "HTTP {}",
+                    http::StatusCode::from_u16(status).unwrap()
+                ))
+            );
+        }
+
+        let unreachable = async { Err(HsErrorKind::transport("connection refused")) };
+        assert!(lists_features(unreachable).await.is_err());
+    }
+
+    /// The answer is read up to [`MAX_RESOURCE_SIZE`] bytes and no further.
+    #[tokio::test]
+    async fn an_answer_too_large_to_be_a_list_of_features_is_not_read() {
+        let padded = |len: usize| {
+            let mut body = r#"{"features":[]"#.to_string();
+            body.push_str(&" ".repeat(len - body.len() - 1));
+            body.push('}');
+            body
+        };
+
+        let at_cap = padded(MAX_RESOURCE_SIZE);
+        assert_eq!(
+            lists_features(async { Ok(response(200, at_cap)) }).await,
+            Ok(())
+        );
+
+        let over_cap = padded(MAX_RESOURCE_SIZE + 1);
+        assert!(lists_features(async { Ok(response(200, over_cap)) })
+            .await
+            .is_err());
+    }
+
+    /// A homeserver that holds `/info` open is waited for [`INFO_TIMEOUT`] and no longer,
+    /// and counts as one that does not answer. One that answers is not waited for.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_to_info_is_waited_for_no_longer_than_the_timeout() {
+        let asked = tokio::time::Instant::now();
+        assert!(!answers_with_features(&hs_id(), futures::future::pending()).await);
+        assert_eq!(asked.elapsed(), INFO_TIMEOUT);
+
+        let asked = tokio::time::Instant::now();
+        let features = async { Ok(response(200, r#"{"features":[]}"#)) };
+        assert!(answers_with_features(&hs_id(), features).await);
+        assert!(!answers_with_features(&hs_id(), async { Ok(response(404, "")) }).await);
+        assert_eq!(asked.elapsed(), Duration::ZERO);
+    }
+
+    /// A homeserver that cannot be reached is not taken to read every path filter.
+    #[tokio::test]
+    async fn a_homeserver_that_cannot_be_asked_does_not_answer_info() {
+        let homeserver = pubky::Keypair::random();
+        let hs = PubkyId::from(homeserver.public_key());
+        let client = client_knowing(&homeserver, refusing_port(), ("localhost", refusing_port()));
+
+        assert!(!client.answers_info(&hs).await);
+    }
+
+    /// A homeserver that does not answer `/info` is asked for all of `/pub/`: it may read
+    /// one path filter of a request, and would send the events of one folder alone.
+    #[tokio::test]
+    async fn a_homeserver_that_does_not_answer_info_is_asked_for_all_of_pub() {
+        let homeserver = pubky::Keypair::random();
+        let hs = PubkyId::from(homeserver.public_key());
+        let client = client_knowing(&homeserver, refusing_port(), ("localhost", refusing_port()));
+
+        assert_eq!(client.path_filters_for(&hs).await, ["/pub/"]);
     }
 
     // --- successful ---

@@ -5,6 +5,7 @@
 mod client;
 mod error;
 mod fetch;
+mod path_filters;
 
 pub use client::{HomeserverClient, HsStreamEvent, PubkyHomeserverClient};
 pub use error::{HsError, HsErrorKind, HsOp};

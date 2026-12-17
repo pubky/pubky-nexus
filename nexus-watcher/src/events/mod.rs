@@ -10,6 +10,7 @@ mod translation;
 
 pub use classify::SkipReason;
 pub use event::{Event, EventType, ParseResult};
+pub use route::{event_folders, path_filters};
 pub use target::EventTarget;
 
 use crate::errors::EventProcessorError;

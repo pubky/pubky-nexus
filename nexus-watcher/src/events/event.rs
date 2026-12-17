@@ -172,6 +172,7 @@ impl Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::{event_folders, path_filters};
     use pubky_social_specs::epoch_segment;
 
     const USER: &str = "operrr8wsbpr3ue9d4qj41ge1kcc6r7fdiy6o3ugjrrhi4y77rdo";
@@ -550,6 +551,87 @@ mod tests {
                 (received.as_str(), Some(HS)),
                 "{received}"
             );
+        }
+    }
+
+    /// Whether a homeserver asked for the [`event_folders`] sends the events of `path`.
+    fn is_asked_for(path: &str) -> bool {
+        let path = format!("/pub/{path}");
+        event_folders()
+            .iter()
+            .any(|folder| path.starts_with(folder.as_str()))
+    }
+
+    /// The folders asked for, in the order sent.
+    #[test]
+    fn the_events_asked_for_are_pubky_app_then_the_social_namespace() {
+        assert_eq!(event_folders(), ["/pub/pubky.app/", "/pub/social/"]);
+    }
+
+    /// A homeserver that reads every path filter is asked for the folders, and one that may
+    /// read only the last for all of the user's public storage, which holds both.
+    #[test]
+    fn a_homeserver_that_may_read_one_filter_is_asked_for_all_public_storage() {
+        assert_eq!(path_filters(true), event_folders());
+        assert_eq!(path_filters(false), ["/pub/"]);
+        for folder in event_folders() {
+            assert!(folder.starts_with("/pub/"), "{folder}");
+        }
+    }
+
+    /// What Nexus indexes, and what it counts as skipped for its epoch, is in the folders
+    /// asked for.
+    #[test]
+    fn what_nexus_indexes_or_counts_is_asked_for() {
+        for path in [
+            "pubky.app/profile.json".to_string(),
+            format!("pubky.app/posts/{POST_ID}"),
+            format!("pubky.app/tags/{TAG_ID}"),
+            "social/v1/profile.json".to_string(),
+            format!("social/v1/posts/{POST_ID}/{POST_ID}.json"),
+        ] {
+            assert_parsed(&path);
+            assert!(is_asked_for(&path), "{path}");
+        }
+        // Skipped, and counted by epoch: an operator sees users writing them.
+        for path in [
+            format!("social/v1/feeds/{HASH_ID}.json"),
+            format!("social/v2/posts/{POST_ID}"),
+        ] {
+            let uri = uri(&path);
+            for result in parse_both(&uri) {
+                assert!(matches!(result, Ok(ParseResult::Skipped(_))), "{uri}");
+            }
+            assert!(is_asked_for(&path), "{path}");
+        }
+    }
+
+    /// Nothing in a folder that is not asked for would be indexed: another app's tag file is
+    /// skipped, and every other address is not one Nexus recognises. A folder whose name only
+    /// starts like one asked for is such a folder too.
+    #[test]
+    fn nothing_outside_the_folders_asked_for_is_indexed() {
+        for path in [
+            "paykit/v0/shared-state.bin".to_string(),
+            "paykit/profile.json".to_string(),
+            format!("other.app/tags/{TAG_ID}"),
+            format!("other.app/posts/{POST_ID}"),
+            "other.app/profile.json".to_string(),
+            "pubky.app.other/profile.json".to_string(),
+            "socialx/v1/profile.json".to_string(),
+        ] {
+            assert!(!is_asked_for(&path), "{path}");
+            let uri = uri(&path);
+            for result in parse_both(&uri) {
+                assert!(
+                    matches!(
+                        result,
+                        Ok(ParseResult::Skipped(SkipReason::AppFolderTag { .. })
+                            | ParseResult::UnrecognizedUri { .. })
+                    ),
+                    "{uri}: {result:?}"
+                );
+            }
         }
     }
 
