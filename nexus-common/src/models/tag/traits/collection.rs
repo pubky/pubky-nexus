@@ -709,6 +709,48 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::tag::user::TagUser;
+    use crate::types::DynError;
+    use crate::utils::test_utils::random_pubky_id;
+    use crate::{StackConfig, StackManager};
+
+    /// The index says the viewer tagged the target with `drifted` and the graph has no such
+    /// tag: the warning names the target and the label, and not the viewer. A label the index
+    /// rules out is no drift and is not reported.
+    #[tokio_shared_rt::test(shared)]
+    #[tracing_test::traced_test]
+    async fn drift_warning_names_the_target_and_not_the_viewer() -> Result<(), DynError> {
+        StackManager::setup(&StackConfig::default()).await?;
+        let target = random_pubky_id();
+        let viewer = random_pubky_id();
+        let labels = vec![
+            ("drifted".to_string(), Some(true)),
+            ("untagged".to_string(), Some(false)),
+        ];
+
+        let uris = TagUser::flagged_viewer_tag_uris(&target, None, &viewer, labels).await?;
+
+        assert!(uris.is_empty());
+        logs_assert(|lines| {
+            let drift: Vec<_> = lines
+                .iter()
+                .filter(|line| line.contains("has no tag address"))
+                .collect();
+            match drift.as_slice() {
+                [line]
+                    if line.contains(target.as_ref())
+                        && line.contains("drifted")
+                        && !line.contains(viewer.as_ref()) =>
+                {
+                    Ok(())
+                }
+                other => Err(format!(
+                    "expected one line naming the target and `drifted`, got {other:?}"
+                )),
+            }
+        });
+        Ok(())
+    }
 
     #[test]
     fn tag_page_defaults_and_caps() {
