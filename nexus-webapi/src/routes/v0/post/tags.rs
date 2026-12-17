@@ -1,4 +1,4 @@
-use crate::models::{BoundedLimit, BoundedSkip, PostId, PubkyId};
+use crate::models::{BoundedLimit, BoundedSkip, PostId, PubkyId, RequesterId};
 use crate::routes::v0::endpoints::{POST_TAGGERS_ROUTE, POST_TAGS_ROUTE};
 use crate::routes::v0::post::view::PostPath;
 use crate::routes::v0::types::resolve_tag_wot_depth;
@@ -35,8 +35,11 @@ pub async fn post_tags<V: ApiVersion>(
         "GET {POST_TAGS_ROUTE} author_id:{}, post_id: {}, skip_tags:{:?}, limit_tags:{:?}, limit_taggers:{:?}, depth:{:?}",
         author_id, post_id, query.skip_tags, query.limit_tags, query.limit_taggers, query.depth
     );
-    let wot_depth = resolve_tag_wot_depth(query.viewer_id.as_deref(), query.depth)?;
-    let tags = match (query.viewer_id.as_deref(), wot_depth) {
+    let wot_depth = resolve_tag_wot_depth(
+        query.viewer_id.as_ref().map(RequesterId::expose),
+        query.depth,
+    )?;
+    let tags = match (query.viewer_id.as_ref().map(RequesterId::expose), wot_depth) {
         // WoT-filtered post tags (graph-only): tags from taggers in the viewer's Web of Trust.
         (Some(viewer_id), Some(depth)) => {
             TagPost::get_wot_tags_by_post(
@@ -57,7 +60,7 @@ pub async fn post_tags<V: ApiVersion>(
                 query.skip_tags_as_usize(),
                 query.limit_tags_as_usize(),
                 query.limit_taggers_as_usize(),
-                query.viewer_id.as_deref(),
+                query.viewer_id.as_ref().map(RequesterId::expose),
                 None,
             )
             .await?
@@ -119,7 +122,11 @@ pub async fn post_taggers<V: ApiVersion>(
         Some(&post_id),
         &label,
         pagination,
-        taggers_query.tags_query.viewer_id.as_deref(),
+        taggers_query
+            .tags_query
+            .viewer_id
+            .as_ref()
+            .map(RequesterId::expose),
         None,
     )
     .await?;

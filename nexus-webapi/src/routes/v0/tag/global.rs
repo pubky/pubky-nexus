@@ -1,4 +1,4 @@
-use crate::models::{BoundedLimit, BoundedPagination, BoundedSkip, PubkyId};
+use crate::models::{BoundedLimit, BoundedPagination, BoundedSkip, PubkyId, RequesterId};
 use crate::routes::v0::endpoints::{TAGS_HOT_ROUTE, TAG_TAGGERS_ROUTE};
 use crate::routes::v0::version::{versioned_handlers, ApiVersion};
 use crate::routes::Path;
@@ -17,7 +17,7 @@ use utoipa::OpenApi;
 
 #[derive(Deserialize, Debug)]
 pub struct HotTagsQuery {
-    user_id: Option<PubkyId>,
+    user_id: Option<RequesterId>,
     reach: Option<StreamReach>,
     taggers_limit: Option<BoundedLimit<20, 20>>,
     timeframe: Option<Timeframe>,
@@ -29,7 +29,7 @@ pub struct HotTagsQuery {
 pub struct TagTaggersQuery {
     #[serde(flatten)]
     pagination: BoundedPagination<10_000, 20, 20>,
-    user_id: Option<PubkyId>,
+    user_id: Option<RequesterId>,
     reach: Option<StreamReach>,
     timeframe: Option<Timeframe>,
 }
@@ -55,7 +55,7 @@ pub async fn tag_taggers<V: ApiVersion>(
 
     match Taggers::get_global_taggers(
         label.to_string(),
-        query.user_id.map(|id| id.to_string()),
+        query.user_id.map(|id| id.expose().to_string()),
         query.reach,
         skip,
         limit,
@@ -136,7 +136,12 @@ pub async fn hot_tags_handler(Query(query): Query<HotTagsQuery>) -> Result<Json<
         tagged_type: Some(TaggedType::Post),
     };
 
-    match HotTags::get_hot_tags(query.user_id.map(|id| id.to_string()), query.reach, &input).await?
+    match HotTags::get_hot_tags(
+        query.user_id.map(|id| id.expose().to_string()),
+        query.reach,
+        &input,
+    )
+    .await?
     {
         Some(hot_tags) => Ok(Json(hot_tags)),
         None => Ok(Json(HotTags::default())),

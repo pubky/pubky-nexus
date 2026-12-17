@@ -2,7 +2,7 @@
 //! that filters its own data by them (Pinakes' `wot_2` reach). `/v0` is frozen, so the route is
 //! mounted and documented with `/v1` alone (`V1::own_routes`, the v1 document).
 
-use crate::models::PubkyId;
+use crate::models::RequesterId;
 use crate::routes::v0::endpoints::USER_REACH_SET_ROUTE;
 use crate::routes::v0::stream::posts::resolve_wot_depth;
 use crate::routes::{Path, Query};
@@ -45,17 +45,14 @@ pub struct ReachSetQuery {
     )
 )]
 pub async fn user_reach_set_handler(
-    Path(user_id): Path<PubkyId>,
+    Path(user_id): Path<RequesterId>,
     Query(query): Query<ReachSetQuery>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    debug!(
-        "GET {USER_REACH_SET_ROUTE} user_id:{}, depth:{:?}",
-        user_id, query.depth
-    );
+    debug!("GET {USER_REACH_SET_ROUTE} depth:{:?}", query.depth);
     let depth = resolve_wot_depth(query.depth)?;
-    let Some(set) = reach_set(&user_id, depth, REACH_SET_MAX_USERS).await? else {
-        return Err(Error::user_not_found(user_id));
+    let Some(set) = reach_set(user_id.expose(), depth, REACH_SET_MAX_USERS).await? else {
+        return Err(Error::requester_not_found(user_id));
     };
     let digest = set.digest();
     let tag = HeaderValue::from_str(&etag(&digest))?;

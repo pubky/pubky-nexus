@@ -1,4 +1,4 @@
-use crate::models::{BoundedLimit, BoundedPagination, BoundedSkip, PubkyId};
+use crate::models::{BoundedLimit, BoundedPagination, BoundedSkip, PubkyId, RequesterId};
 use crate::routes::v0::endpoints::{USER_TAGGERS_ROUTE, USER_TAGS_ROUTE};
 use crate::routes::v0::types::resolve_tag_wot_depth;
 use crate::routes::v0::version::{versioned_handlers, ApiVersion};
@@ -24,14 +24,17 @@ pub async fn user_tags<V: ApiVersion>(
         user_id, query.skip_tags, query.limit_tags, query.limit_taggers, query.viewer_id, query.depth
     );
 
-    let depth = resolve_tag_wot_depth(query.viewer_id.as_deref(), query.depth)?;
+    let depth = resolve_tag_wot_depth(
+        query.viewer_id.as_ref().map(RequesterId::expose),
+        query.depth,
+    )?;
     match TagUser::get_by_id(
         &user_id,
         None,
         query.skip_tags_as_usize(),
         query.limit_tags_as_usize(),
         query.limit_taggers_as_usize(),
-        query.viewer_id.as_deref(),
+        query.viewer_id.as_ref().map(RequesterId::expose),
         depth,
     )
     .await?
@@ -103,7 +106,11 @@ pub async fn user_taggers<V: ApiVersion>(
     let pagination = taggers_query.pagination.to_pagination(None, None);
 
     let depth = resolve_tag_wot_depth(
-        taggers_query.tags_query.viewer_id.as_deref(),
+        taggers_query
+            .tags_query
+            .viewer_id
+            .as_ref()
+            .map(RequesterId::expose),
         taggers_query.tags_query.depth,
     )?;
     let taggers = TagUser::get_tagger_by_id(
@@ -111,7 +118,11 @@ pub async fn user_taggers<V: ApiVersion>(
         None,
         &label,
         pagination,
-        taggers_query.tags_query.viewer_id.as_deref(),
+        taggers_query
+            .tags_query
+            .viewer_id
+            .as_ref()
+            .map(RequesterId::expose),
         depth,
     )
     .await?;

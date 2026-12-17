@@ -72,16 +72,11 @@ pub(crate) fn tag_details_from_row(row: &Row) -> GraphResult<Vec<TagDetails>> {
 }
 
 /// Logs a cache drift: the index lists the viewer as a tagger of the label, but the
-/// graph has no edge with a tag address for it.
-fn warn_missing_viewer_tag_uri(
-    viewer_id: &str,
-    user_id: &str,
-    extra_param: Option<&str>,
-    label: &str,
-) {
+/// graph has no edge with a tag address for it. The line names the tagged target and not the
+/// viewer: who is asking must not reach the log.
+fn warn_missing_viewer_tag_uri(user_id: &str, extra_param: Option<&str>, label: &str) {
     warn!(
-        "Index flags viewer {} on {}:{}:{}, but the graph has no tag address",
-        viewer_id,
+        "Index flags the viewer on {}:{}:{}, but the graph has no tag address",
         user_id,
         extra_param.unwrap_or_default(),
         label
@@ -356,7 +351,7 @@ where
         let uris = Self::viewer_tag_uris(user_id, extra_param, viewer_id, to_read).await?;
         for (label, is_viewer_tagger) in &labels {
             if *is_viewer_tagger == Some(true) && !uris.contains_key(label) {
-                warn_missing_viewer_tag_uri(viewer_id, user_id, extra_param, label);
+                warn_missing_viewer_tag_uri(user_id, extra_param, label);
             }
         }
         Ok(uris)
@@ -714,6 +709,48 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::tag::user::TagUser;
+    use crate::types::DynError;
+    use crate::utils::test_utils::random_pubky_id;
+    use crate::{StackConfig, StackManager};
+
+    /// The index says the viewer tagged the target with `drifted` and the graph has no such
+    /// tag: the warning names the target and the label, and not the viewer. A label the index
+    /// rules out is no drift and is not reported.
+    #[tokio_shared_rt::test(shared)]
+    #[tracing_test::traced_test]
+    async fn drift_warning_names_the_target_and_not_the_viewer() -> Result<(), DynError> {
+        StackManager::setup(&StackConfig::default()).await?;
+        let target = random_pubky_id();
+        let viewer = random_pubky_id();
+        let labels = vec![
+            ("drifted".to_string(), Some(true)),
+            ("untagged".to_string(), Some(false)),
+        ];
+
+        let uris = TagUser::flagged_viewer_tag_uris(&target, None, &viewer, labels).await?;
+
+        assert!(uris.is_empty());
+        logs_assert(|lines| {
+            let drift: Vec<_> = lines
+                .iter()
+                .filter(|line| line.contains("has no tag address"))
+                .collect();
+            match drift.as_slice() {
+                [line]
+                    if line.contains(target.as_ref())
+                        && line.contains("drifted")
+                        && !line.contains(viewer.as_ref()) =>
+                {
+                    Ok(())
+                }
+                other => Err(format!(
+                    "expected one line naming the target and `drifted`, got {other:?}"
+                )),
+            }
+        });
+        Ok(())
+    }
 
     #[test]
     fn tag_page_defaults_and_caps() {

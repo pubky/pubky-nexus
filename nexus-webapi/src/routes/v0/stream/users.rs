@@ -1,5 +1,5 @@
 use crate::models::{
-    BoundedLimit, BoundedPagination, BoundedSkip, PostId, PubkyId, TagLabels, UserIds,
+    BoundedLimit, BoundedPagination, BoundedSkip, PostId, PubkyId, RequesterId, TagLabels, UserIds,
     UsernamePrefix,
 };
 use crate::routes::v0::endpoints::{
@@ -27,7 +27,7 @@ use utoipa::{OpenApi, ToSchema};
 #[serde(bound(deserialize = ""))]
 pub struct UserStreamQuery<V: ApiVersion> {
     user_id: Option<PubkyId>,
-    viewer_id: Option<PubkyId>,
+    viewer_id: Option<RequesterId>,
     #[serde(flatten)]
     pagination: BoundedPagination<10_000, 5, 20>,
     source: Option<UserStreamSource>,
@@ -159,7 +159,7 @@ Ensure that you provide the necessary parameters based on the selected `source`.
 #[derive(Deserialize)]
 pub struct UserStreamSearchQuery {
     username: UsernamePrefix,
-    viewer_id: Option<PubkyId>,
+    viewer_id: Option<RequesterId>,
     #[serde(flatten)]
     pagination: BoundedPagination<10_000, 20, 20>,
 }
@@ -179,7 +179,7 @@ pub async fn stream_username_search<V: ApiVersion>(
 
     let stream = UserStream::get_from_username_search(
         &query.username,
-        query.viewer_id.as_deref(),
+        query.viewer_id.as_ref().map(RequesterId::expose),
         Some(skip),
         Some(limit),
     )
@@ -218,7 +218,7 @@ versioned_handlers! {
 #[derive(ToSchema, Deserialize)]
 pub struct UserStreamByIdsRequest {
     pub user_ids: UserIds,
-    pub viewer_id: Option<PubkyId>,
+    pub viewer_id: Option<RequesterId>,
     depth: Option<u8>,
 }
 
@@ -234,10 +234,13 @@ pub async fn stream_users_by_ids<V: ApiVersion>(
 
     let user_ids = request.user_ids.to_string_vec();
 
-    let stream =
-        UserStream::from_listed_user_ids(&user_ids, request.viewer_id.as_deref(), request.depth)
-            .await?
-            .unwrap_or_default();
+    let stream = UserStream::from_listed_user_ids(
+        &user_ids,
+        request.viewer_id.as_ref().map(RequesterId::expose),
+        request.depth,
+    )
+    .await?
+    .unwrap_or_default();
     Ok(Json(V::UserStream::from(stream)))
 }
 
@@ -385,7 +388,7 @@ fn build_user_stream_input<V: ApiVersion>(
         }
     }
 
-    let viewer_id = viewer_id.map(|id| id.to_string());
+    let viewer_id = viewer_id.map(|id| id.expose().to_string());
     let user_id = user_id.map(|id| id.to_string());
 
     // No subject here, only a caller, so a client sending just viewer_id must still get exclusion.

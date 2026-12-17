@@ -1,6 +1,6 @@
 use crate::models::bounded_vec::deserialize_json_array;
 use crate::models::{
-    v1, BoundedLimit, BoundedPagination, BoundedSkip, PubkyId, ResourceId, TagLabels,
+    v1, BoundedLimit, BoundedPagination, BoundedSkip, PubkyId, RequesterId, ResourceId, TagLabels,
 };
 use crate::routes::v0::endpoints::{
     STREAM_RESOURCES_BY_IDS_ROUTE, STREAM_RESOURCES_ROUTE, STREAM_RESOURCE_IDS_ROUTE,
@@ -44,7 +44,7 @@ pub struct ResourceStreamQuery<V: ApiVersion> {
     pub pagination: BoundedPagination<10_000, 10, 100>,
     pub start: Option<f64>,
     pub end: Option<f64>,
-    pub viewer_id: Option<PubkyId>,
+    pub viewer_id: Option<RequesterId>,
 }
 
 impl<V: ApiVersion> ResourceStreamQuery<V> {
@@ -132,7 +132,7 @@ pub async fn stream_resources<V: ApiVersion>(
     }
 
     let stream = ResourceStream::from_listed_resource_ids(
-        query.viewer_id.as_deref(),
+        query.viewer_id.as_ref().map(RequesterId::expose),
         &keys.resource_ids,
         V::REFERENCE_COUNTS,
     )
@@ -192,7 +192,7 @@ pub struct ResourceStreamByIdsRequest {
     resource_ids: Option<Vec<ResourceId>>,
     #[serde(default, deserialize_with = "uri_list")]
     uris: Option<Vec<String>>,
-    viewer_id: Option<PubkyId>,
+    viewer_id: Option<RequesterId>,
 }
 
 /// The body is one of two shapes: `resource_ids` alone or `uris` alone, each a required,
@@ -260,7 +260,7 @@ fn uri_list<'de, D: serde::Deserializer<'de>>(
 }
 
 impl ResourceStreamByIdsRequest {
-    fn into_ids(self) -> Result<(Vec<String>, Option<PubkyId>)> {
+    fn into_ids(self) -> Result<(Vec<String>, Option<RequesterId>)> {
         let ids = match (self.resource_ids, self.uris) {
             (Some(ids), None) => ids.into_iter().map(|id| id.0).collect(),
             (None, Some(uris)) => uris
@@ -307,7 +307,7 @@ pub async fn stream_resources_by_ids_handler(
 ) -> Result<Json<Vec<v1::ResourceView>>> {
     let (ids, viewer_id) = request.into_ids()?;
     let views = ResourceStream::from_listed_resource_ids(
-        viewer_id.as_deref(),
+        viewer_id.as_ref().map(RequesterId::expose),
         &ids,
         <V1 as ApiVersion>::REFERENCE_COUNTS,
     )
@@ -327,7 +327,7 @@ mod batch_tests {
 
     const ID: &str = "19f876713c227a568d939946496a0d30";
 
-    fn validate(value: Value) -> Result<(Vec<String>, Option<PubkyId>)> {
+    fn validate(value: Value) -> Result<(Vec<String>, Option<RequesterId>)> {
         serde_json::from_value::<ResourceStreamByIdsRequest>(value)
             .map_err(|e| Error::invalid_input(e.to_string()))?
             .into_ids()

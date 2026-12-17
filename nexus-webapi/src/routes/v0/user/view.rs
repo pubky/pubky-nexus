@@ -1,4 +1,4 @@
-use crate::models::PubkyId;
+use crate::models::{PubkyId, RequesterId};
 use crate::routes::v0::endpoints::USER_ROUTE;
 use crate::routes::v0::types::resolve_tag_wot_depth;
 use crate::routes::v0::version::{versioned_handlers, ApiVersion};
@@ -14,7 +14,7 @@ use utoipa::OpenApi;
 
 #[derive(Deserialize)]
 pub struct ProfileQuery {
-    viewer_id: Option<PubkyId>,
+    viewer_id: Option<RequesterId>,
     depth: Option<u8>,
 }
 
@@ -31,8 +31,17 @@ pub async fn user_view<V: ApiVersion>(
 
     // Validate `depth` at the boundary (same as the tag endpoints) so an invalid
     // depth is a 400, not a silent fall-back to global tags.
-    let depth = resolve_tag_wot_depth(query.viewer_id.as_deref(), query.depth)?;
-    match UserView::get_by_id(&user_id, query.viewer_id.as_deref(), depth.map(|d| d.get())).await? {
+    let depth = resolve_tag_wot_depth(
+        query.viewer_id.as_ref().map(RequesterId::expose),
+        query.depth,
+    )?;
+    match UserView::get_by_id(
+        &user_id,
+        query.viewer_id.as_ref().map(RequesterId::expose),
+        depth.map(|d| d.get()),
+    )
+    .await?
+    {
         Some(user) => Ok(Json(V::UserView::from(user))),
         None => Err(Error::user_not_found(user_id)),
     }

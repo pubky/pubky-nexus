@@ -10,7 +10,7 @@
 use serde::Deserialize;
 use utoipa::ToSchema;
 
-use crate::models::{GlobalPostIds, PubkyId};
+use crate::models::{GlobalPostIds, RequesterId};
 use crate::routes::v0::stream::posts;
 
 /// The body of `POST /stream/posts/by_ids` on `/v1`: `/v0`'s [`posts::PostStreamByIdsRequest`]
@@ -20,7 +20,7 @@ use crate::routes::v0::stream::posts;
 #[derive(Deserialize, ToSchema, Debug)]
 pub struct PostStreamByIdsRequest {
     pub post_ids: GlobalPostIds,
-    pub viewer_id: Option<PubkyId>,
+    pub viewer_id: Option<RequesterId>,
 }
 
 /// The shared body the one handler reads, with no metadata fetched.

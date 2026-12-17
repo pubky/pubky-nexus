@@ -5,7 +5,8 @@
 //! tags without `relationship`.
 
 use crate::models::{
-    v1, BoundedLimit, BoundedPagination, BoundedSkip, PostViewDetailed, PubkyId, ResourceId,
+    v1, BoundedLimit, BoundedPagination, BoundedSkip, PostViewDetailed, PubkyId, RequesterId,
+    ResourceId,
 };
 use crate::routes::v0::endpoints::{RESOURCE_EMBEDS_ROUTE, RESOURCE_REPLIES_ROUTE};
 use crate::routes::{Path, Query};
@@ -22,7 +23,7 @@ use serde::Deserialize;
 pub struct ReferencesQuery {
     #[serde(flatten)]
     pub pagination: BoundedPagination<10_000, 20, 100>,
-    pub viewer_id: Option<PubkyId>,
+    pub viewer_id: Option<RequesterId>,
     pub limit_tags: Option<BoundedLimit<5, 100>>,
     pub limit_taggers: Option<BoundedLimit<5, 100>>,
 }
@@ -44,7 +45,7 @@ async fn read(
     .await?;
     let posts = post_views(
         keys,
-        query.viewer_id.as_deref(),
+        query.viewer_id.as_ref().map(RequesterId::expose),
         query.limit_tags.as_ref().map(|n| n.value()),
         query.limit_taggers.as_ref().map(|n| n.value()),
     )

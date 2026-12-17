@@ -1,4 +1,6 @@
-use crate::models::{BoundedLimit, BoundedPagination, BoundedSkip, NotificationTypes, PubkyId};
+use crate::models::{
+    BoundedLimit, BoundedPagination, BoundedSkip, NotificationTypes, PubkyId, RequesterId,
+};
 use crate::routes::v0::endpoints::NOTIFICATION_ROUTE;
 use crate::routes::v0::version::{versioned_handlers, ApiVersion};
 use crate::routes::Path;
@@ -27,20 +29,20 @@ pub struct NotificationsQuery {
 /// The one body behind `list_notifications_handler_v0` and `list_notifications_handler_v1`:
 /// the page in the version's shape, with the resume cursor header when the scan stopped early.
 pub async fn list_notifications<V: ApiVersion>(
-    Path(user_id): Path<PubkyId>,
+    Path(user_id): Path<RequesterId>,
     Query(query): Query<NotificationsQuery>,
 ) -> Result<Response> {
-    debug!("GET {NOTIFICATION_ROUTE} for user_id: {}", user_id);
+    debug!("GET {NOTIFICATION_ROUTE}");
 
     let pagination = query.pagination.to_pagination(query.start, query.end);
 
     let Some(types) = query.types else {
-        let notifications = Notification::get_by_id(&user_id, pagination).await?;
+        let notifications = Notification::get_by_id(user_id.expose(), pagination).await?;
         return Ok(Json(in_version::<V>(notifications)).into_response());
     };
 
     let (notifications, next_start) =
-        Notification::get_by_id_filtered(&user_id, pagination, &types.0).await?;
+        Notification::get_by_id_filtered(user_id.expose(), pagination, &types.0).await?;
     let mut response = Json(in_version::<V>(notifications)).into_response();
     if let Some(next_start) = next_start {
         response
@@ -58,7 +60,7 @@ fn in_version<V: ApiVersion>(notifications: Vec<Notification>) -> Vec<V::Notific
 }
 
 versioned_handlers! {
-    list_notifications_handler_v0 / list_notifications_handler_v1 => list_notifications(user_id: Path<PubkyId>, query: Query<NotificationsQuery>) -> Vec<shapes::Notification>;
+    list_notifications_handler_v0 / list_notifications_handler_v1 => list_notifications(user_id: Path<RequesterId>, query: Query<NotificationsQuery>) -> Vec<shapes::Notification>;
     #[utoipa::path(
         get,
         path = NOTIFICATION_ROUTE,

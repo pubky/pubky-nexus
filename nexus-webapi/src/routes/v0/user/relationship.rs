@@ -1,4 +1,4 @@
-use crate::models::PubkyId;
+use crate::models::{PubkyId, RequesterId};
 use crate::routes::v0::endpoints::RELATIONSHIP_ROUTE;
 use crate::routes::Path;
 use crate::{Error, Result};
@@ -11,7 +11,7 @@ use utoipa::OpenApi;
 #[derive(Deserialize)]
 pub struct RelationshipPath {
     pub user_id: PubkyId,
-    pub viewer_id: PubkyId,
+    pub viewer_id: RequesterId,
 }
 
 #[utoipa::path(
@@ -34,9 +34,9 @@ pub struct RelationshipPath {
 pub async fn user_relationship_handler(
     Path(RelationshipPath { user_id, viewer_id }): Path<RelationshipPath>,
 ) -> Result<Json<Relationship>> {
-    debug!("GET {RELATIONSHIP_ROUTE} user_id:{user_id}, viewer_id:{viewer_id}");
+    debug!("GET {RELATIONSHIP_ROUTE} user_id:{user_id}");
 
-    match Relationship::get_by_id(&user_id, Some(&viewer_id)).await? {
+    match Relationship::get_by_id(&user_id, Some(viewer_id.expose())).await? {
         Some(relationship) => Ok(Json(relationship)),
         None => Err(Error::user_not_found(user_id)),
     }

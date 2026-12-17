@@ -1,7 +1,7 @@
 /// The routes `/v1` alone serves: the posts replying to or embedding a resource.
 pub mod references;
 
-use crate::models::{BoundedLimit, BoundedSkip, PubkyId, ResourceId};
+use crate::models::{BoundedLimit, BoundedSkip, PubkyId, RequesterId, ResourceId};
 use crate::routes::v0::endpoints::{
     RESOURCE_BY_URI_ROUTE, RESOURCE_TAGGERS_ROUTE, RESOURCE_TAGS_ROUTE,
 };
@@ -85,7 +85,7 @@ pub async fn resource_tags<V: ApiVersion>(
         query.skip_tags_as_usize(),
         query.limit_tags_as_usize(),
         query.limit_taggers_as_usize(),
-        query.viewer_id.as_deref(),
+        query.viewer_id.as_ref().map(RequesterId::expose),
         V::REFERENCE_COUNTS,
     )
     .await?
@@ -141,7 +141,7 @@ pub async fn resource_by_uri<V: ApiVersion>(
         query.tags_query.skip_tags_as_usize(),
         query.tags_query.limit_tags_as_usize(),
         query.tags_query.limit_taggers_as_usize(),
-        query.tags_query.viewer_id.as_deref(),
+        query.tags_query.viewer_id.as_ref().map(RequesterId::expose),
         V::REFERENCE_COUNTS,
     )
     .await?
@@ -201,7 +201,11 @@ pub async fn resource_taggers<V: ApiVersion>(
         &resource_id,
         &label,
         pagination,
-        taggers_query.tags_query.viewer_id.as_deref(),
+        taggers_query
+            .tags_query
+            .viewer_id
+            .as_ref()
+            .map(RequesterId::expose),
     )
     .await?;
     Ok(Json(V::TaggersInfoResponse::from(taggers)))

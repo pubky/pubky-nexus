@@ -1,4 +1,4 @@
-use crate::models::{BoundedLimit, PostId, PostViewDetailed, PubkyId};
+use crate::models::{BoundedLimit, PostId, PostViewDetailed, PubkyId, RequesterId};
 use crate::routes::v0::endpoints::POST_ROUTE;
 use crate::routes::v0::version::{versioned_handlers, ApiVersion};
 use crate::routes::Path;
@@ -23,7 +23,7 @@ pub struct PostPath {
 #[derive(Default, Deserialize, Debug)]
 #[serde(bound(deserialize = ""))]
 pub struct PostViewQuery<V: ApiVersion> {
-    pub viewer_id: Option<PubkyId>,
+    pub viewer_id: Option<RequesterId>,
     pub limit_tags: Option<BoundedLimit<5, 100>>,
     pub limit_taggers: Option<BoundedLimit<5, 100>>,
     #[serde(default)]
@@ -48,7 +48,7 @@ pub async fn post_view<V: ApiVersion>(
     match PostViewDetailed::get_by_id(
         &author_id,
         &post_id,
-        query.viewer_id.as_deref(),
+        query.viewer_id.as_ref().map(RequesterId::expose),
         query.limit_tags.map(|l| l.value()),
         query.limit_taggers.map(|l| l.value()),
         query.include_attachment_metadata.into(),

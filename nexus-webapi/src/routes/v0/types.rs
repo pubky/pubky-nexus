@@ -1,4 +1,4 @@
-use crate::models::{BoundedLimit, BoundedSkip, PubkyId};
+use crate::models::{BoundedLimit, BoundedSkip, RequesterId};
 use crate::{Error, Result as AppResult};
 use nexus_common::models::tag::traits::taggers::TaggersTuple;
 use nexus_common::models::tag::Taggers;
@@ -29,7 +29,7 @@ pub struct TagsQuery {
     pub limit_tags: Option<BoundedLimit<5, 100>>,
     pub skip_tags: Option<BoundedSkip<10_000>>,
     pub limit_taggers: Option<BoundedLimit<5, 100>>,
-    pub viewer_id: Option<PubkyId>,
+    pub viewer_id: Option<RequesterId>,
     #[serde(default, deserialize_with = "parse_string_to_u8")]
     pub depth: Option<u8>,
 }
