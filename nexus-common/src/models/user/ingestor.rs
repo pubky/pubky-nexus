@@ -126,7 +126,7 @@ impl UserIngestor {
             .inspect_err(|e| tracing::warn!("Aborting ingestion of {user_id}: {e}"))?;
 
         let Some((hs_id, record)) = resolved else {
-            tracing::warn!("Skipping ingestion: {user_id} has no published HS or is an HS PK");
+            tracing::warn!("Skipping ingestion: the user has no published HS or is an HS PK");
             return Ok(());
         };
 
@@ -242,20 +242,48 @@ mod tests {
         exec_single_row(queries::del::delete_user(user_id.as_ref())).await?;
         ingested?;
 
-        logs_assert(|lines| {
-            let ingest: Vec<_> = lines
-                .iter()
-                .filter(|line| line.contains("user.ingest"))
-                .collect();
-            if !ingest.iter().any(|line| line.contains("already known")) {
-                return Err(format!("no line says the user is known: {ingest:?}"));
-            }
-            match ingest.iter().find(|line| line.contains(user_id.as_ref())) {
-                Some(line) => Err(format!("the id is logged in {line}")),
-                None => Ok(()),
-            }
-        });
+        logs_assert(|lines| skip_line_names_nobody(lines, "already known", &user_id));
         Ok(())
+    }
+
+    /// Answers every lookup with no record.
+    struct NoRecord;
+
+    #[async_trait::async_trait]
+    impl PkdnsHomeserverResolver for NoRecord {
+        async fn resolve_record(&self, _: &PublicKey) -> PubkyClientResult<PkdnsRecord> {
+            Ok(PkdnsRecord::Missing)
+        }
+    }
+
+    /// A key with no homeserver stores nothing, so a client can repeat the request at will:
+    /// its line names nobody.
+    #[tokio_shared_rt::test(shared)]
+    #[tracing_test::traced_test]
+    async fn user_without_a_homeserver_is_skipped_without_naming_it() -> Result<(), DynError> {
+        StackManager::setup(&StackConfig::default()).await?;
+        let user_id = random_pubky_id();
+        let ingestor = UserIngestor::new([], Arc::new(NoRecord));
+
+        ingestor.maybe_ingest_user(&user_id).await?;
+
+        logs_assert(|lines| skip_line_names_nobody(lines, "no published HS", &user_id));
+        Ok(())
+    }
+
+    /// The `user.ingest` lines say why the user was skipped, and none of them holds its id.
+    fn skip_line_names_nobody(lines: &[&str], reason: &str, user_id: &str) -> Result<(), String> {
+        let ingest: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("user.ingest"))
+            .collect();
+        if !ingest.iter().any(|line| line.contains(reason)) {
+            return Err(format!("no line says {reason:?}: {ingest:?}"));
+        }
+        match ingest.iter().find(|line| line.contains(user_id)) {
+            Some(line) => Err(format!("the id is logged in {line}")),
+            None => Ok(()),
+        }
     }
 
     /// Indexes `profile` before answering the lookup, as a profile event landing while key
