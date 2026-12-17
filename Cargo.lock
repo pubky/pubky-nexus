@@ -3145,6 +3145,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tower_governor",
  "tracing",
+ "tracing-test",
  "url",
  "utoipa",
  "utoipa-swagger-ui",

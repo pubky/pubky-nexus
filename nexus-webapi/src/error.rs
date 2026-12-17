@@ -232,30 +232,37 @@ mod tests {
         PubkyId::try_from(ID).unwrap().into()
     }
 
-    // The client asked about the id, so the answer may name it; the operator's `{:?}` may not.
+    // The client asked about the id, so the answer may name it; the operator's `{:?}` and the
+    // line the response logs may not.
     #[test]
-    fn not_found_errors_name_the_id_to_the_client_and_never_in_debug() {
+    #[tracing_test::traced_test]
+    fn not_found_errors_name_the_id_to_the_client_and_never_in_debug_or_the_log() {
         let post_id = PostId::try_from(String::from("0032SSN7Q4EVG")).unwrap();
         let errors = [
             (
                 Error::user_not_found(request_id()),
                 format!("User not found: {ID}"),
+                "User not found",
             ),
             (
                 Error::post_not_found(request_id(), post_id),
                 format!("Post not found: {ID} 0032SSN7Q4EVG"),
+                "Post not found: 0032SSN7Q4EVG",
             ),
             (
                 Error::tag_not_found(String::from("tag-1"), request_id()),
                 format!("Tag tag-1 of {ID} not found"),
+                "Tag not found: tag-1",
             ),
         ];
 
-        for (error, body) in errors {
+        for (error, body, logged) in errors {
             assert_eq!(error.to_string(), body);
             assert!(!format!("{error:?}").contains(ID));
             assert_eq!(error.into_response().status(), StatusCode::NOT_FOUND);
+            assert!(logs_contain(logged), "no log line says {logged:?}");
         }
+        assert!(!logs_contain(ID));
     }
 
     // A killed subprocess means "no variant right now", the same answer as a full gate, so it
