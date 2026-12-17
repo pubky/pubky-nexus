@@ -221,6 +221,43 @@ mod tests {
         Ok(())
     }
 
+    /// An ingest request for a known user is the one a client repeats, so its line names nobody.
+    #[tokio_shared_rt::test(shared)]
+    #[tracing_test::traced_test]
+    async fn known_user_is_skipped_without_naming_it() -> Result<(), DynError> {
+        StackManager::setup(&StackConfig::default()).await?;
+        let user_id = random_pubky_id();
+        UserDetails::from_pubky(user_id.clone())
+            .put_to_graph()
+            .await?;
+        let ingestor = UserIngestor::new(
+            [],
+            Arc::new(SigningResolver {
+                keypair: Keypair::random(),
+                homeserver: random_pubky_id(),
+            }),
+        );
+
+        let ingested = ingestor.maybe_ingest_user(&user_id).await;
+        exec_single_row(queries::del::delete_user(user_id.as_ref())).await?;
+        ingested?;
+
+        logs_assert(|lines| {
+            let ingest: Vec<_> = lines
+                .iter()
+                .filter(|line| line.contains("user.ingest"))
+                .collect();
+            if !ingest.iter().any(|line| line.contains("already known")) {
+                return Err(format!("no line says the user is known: {ingest:?}"));
+            }
+            match ingest.iter().find(|line| line.contains(user_id.as_ref())) {
+                Some(line) => Err(format!("the id is logged in {line}")),
+                None => Ok(()),
+            }
+        });
+        Ok(())
+    }
+
     /// Indexes `profile` before answering the lookup, as a profile event landing while key
     /// discovery waits for the network does.
     struct ProfileIndexedDuringLookup {
