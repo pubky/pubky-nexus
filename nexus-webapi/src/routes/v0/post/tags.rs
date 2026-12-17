@@ -1,4 +1,4 @@
-use crate::models::{BoundedLimit, BoundedSkip, PostId, PubkyId};
+use crate::models::{BoundedLimit, BoundedSkip, PostId, PubkyId, RequestPubkyId};
 use crate::routes::v0::endpoints::{POST_TAGGERS_ROUTE, POST_TAGS_ROUTE};
 use crate::routes::v0::post::view::PostPath;
 use crate::routes::v0::types::resolve_tag_wot_depth;
@@ -20,7 +20,7 @@ use utoipa::OpenApi;
 #[derive(Deserialize)]
 #[serde(bound(deserialize = ""))]
 pub struct PostTaggersPath<V: ApiVersion> {
-    pub author_id: PubkyId,
+    pub author_id: RequestPubkyId,
     pub post_id: PostId,
     pub label: V::TagLabel,
 }
@@ -32,15 +32,21 @@ pub async fn post_tags<V: ApiVersion>(
     Query(query): Query<TagsQuery>,
 ) -> Result<Json<Vec<V::TagDetails>>> {
     debug!(
-        "GET {POST_TAGS_ROUTE} author_id:{}, post_id: {}, skip_tags:{:?}, limit_tags:{:?}, limit_taggers:{:?}, depth:{:?}",
-        author_id, post_id, query.skip_tags, query.limit_tags, query.limit_taggers, query.depth
+        "GET {POST_TAGS_ROUTE} post_id: {}, skip_tags:{:?}, limit_tags:{:?}, limit_taggers:{:?}, depth:{:?}",
+        post_id, query.skip_tags, query.limit_tags, query.limit_taggers, query.depth
     );
-    let wot_depth = resolve_tag_wot_depth(query.viewer_id.as_deref(), query.depth)?;
-    let tags = match (query.viewer_id.as_deref(), wot_depth) {
+    let wot_depth = resolve_tag_wot_depth(
+        query.viewer_id.as_ref().map(RequestPubkyId::expose),
+        query.depth,
+    )?;
+    let tags = match (
+        query.viewer_id.as_ref().map(RequestPubkyId::expose),
+        wot_depth,
+    ) {
         // WoT-filtered post tags (graph-only): tags from taggers in the viewer's Web of Trust.
         (Some(viewer_id), Some(depth)) => {
             TagPost::get_wot_tags_by_post(
-                &author_id,
+                author_id.expose(),
                 &post_id,
                 viewer_id,
                 depth,
@@ -52,12 +58,12 @@ pub async fn post_tags<V: ApiVersion>(
         }
         _ => {
             TagPost::get_by_id(
-                &author_id,
+                author_id.expose(),
                 Some(&post_id),
                 query.skip_tags_as_usize(),
                 query.limit_tags_as_usize(),
                 query.limit_taggers_as_usize(),
-                query.viewer_id.as_deref(),
+                query.viewer_id.as_ref().map(RequestPubkyId::expose),
                 None,
             )
             .await?
@@ -107,19 +113,26 @@ pub async fn post_taggers<V: ApiVersion>(
     Query(taggers_query): Query<TaggersQuery>,
 ) -> Result<Json<V::TaggersInfoResponse>> {
     debug!(
-        "GET {POST_TAGGERS_ROUTE} author_id:{}, post_id: {}, label: {}, viewer_id:{:?}, skip:{}, limit:{}",
-        author_id, post_id, label, taggers_query.tags_query.viewer_id,
-        taggers_query.pagination.skip_value(), taggers_query.pagination.limit_value()
+        "GET {POST_TAGGERS_ROUTE} post_id: {}, label: {}, viewer_id:{:?}, skip:{}, limit:{}",
+        post_id,
+        label,
+        taggers_query.tags_query.viewer_id,
+        taggers_query.pagination.skip_value(),
+        taggers_query.pagination.limit_value()
     );
 
     let pagination = taggers_query.pagination.to_pagination(None, None);
 
     let taggers = TagPost::get_tagger_by_id(
-        &author_id,
+        author_id.expose(),
         Some(&post_id),
         &label,
         pagination,
-        taggers_query.tags_query.viewer_id.as_deref(),
+        taggers_query
+            .tags_query
+            .viewer_id
+            .as_ref()
+            .map(RequestPubkyId::expose),
         None,
     )
     .await?;

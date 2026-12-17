@@ -12,6 +12,12 @@ endpoint = "http://localhost:4317"
 
 OTLP export is disabled when `endpoint` is omitted. When configured, Nexus exports logs, traces, and metrics using `name` as the OpenTelemetry `service.name`.
 
+## Request ids stay out of the API's telemetry
+
+The API writes no pubky id a client sent, in a path, a query or a body, to a log line or a span, at any log level: which profiles a client asks about, and which id it names as the viewer, would otherwise make the logs a record of who looked at what. Such an id prints as `<redacted>`. A response still names the id the client asked about.
+
+The ids of indexed users are a different matter. The watcher names them in its logs and spans, since they come from the public events it indexes and not from what a client reads. `PUT /v0/ingest/{user_id}` runs the same indexing step, so it names a user once, when it first adds that user to the index, and when adding it fails. A request for a user already known names nobody.
+
 ## Local observability stack
 
 The bundled stack runs independently of the database services and combines the OpenTelemetry Collector with Grafana, Tempo, Prometheus, and Loki.

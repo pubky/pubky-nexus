@@ -116,7 +116,7 @@ impl UserIngestor {
         // deserialize is still a known user, and must not be looked up and
         // bound to a homeserver again.
         if users_exist(&[&user_id_str]).await? {
-            tracing::debug!("Skipping ingestion: {user_id_str} already known");
+            tracing::debug!("Skipping ingestion: the user is already known");
             return Ok(());
         }
 

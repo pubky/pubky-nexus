@@ -12,6 +12,7 @@ pub mod global_post_id;
 pub mod notification_types;
 pub mod post_kinds;
 pub mod post_search_query;
+pub mod request_pubky_id;
 pub mod resource_id;
 pub mod tag_label;
 pub mod user_id_prefix;
@@ -43,6 +44,7 @@ pub use post::{IncludeAttachmentMetadata, PostStreamDetailed, PostViewDetailed};
 pub use post_kinds::{KindToken, PostKinds, StoredKindToken, StoredPostKinds};
 pub use post_search_query::PostSearchQuery;
 pub use pubky_social_specs::PubkyId;
+pub use request_pubky_id::RequestPubkyId;
 pub use resource_id::ResourceId;
 pub use tag_label::TagLabel;
 pub use user_id_prefix::UserIdPrefix;
@@ -109,10 +111,10 @@ impl<L> ToSchema for Tags<L> {
 
 /// JSON array of `PubkyId` values (min=1, max=100).
 #[derive(Debug, ToSchema)]
-pub struct UserIds(pub Vec<PubkyId>);
+pub struct UserIds(pub Vec<RequestPubkyId>);
 
 impl Deref for UserIds {
-    type Target = Vec<PubkyId>;
+    type Target = Vec<RequestPubkyId>;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -120,13 +122,13 @@ impl Deref for UserIds {
 
 impl UserIds {
     pub fn to_string_vec(&self) -> Vec<String> {
-        self.iter().map(|id| id.to_string()).collect()
+        self.iter().map(|id| id.expose().to_string()).collect()
     }
 }
 
 impl<'de> Deserialize<'de> for UserIds {
     fn deserialize<D: serde::de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        bounded_vec::deserialize_json_array::<PubkyId, D, 1, 100>(d).map(Self)
+        bounded_vec::deserialize_json_array::<RequestPubkyId, D, 1, 100>(d).map(Self)
     }
 }
 

@@ -28,12 +28,9 @@ use utoipa::OpenApi;
 pub async fn post_counts_handler(
     Path(PostPath { author_id, post_id }): Path<PostPath>,
 ) -> Result<Json<PostCounts>> {
-    debug!(
-        "GET {POST_COUNTS_ROUTE} author_id:{}, post_id:{}",
-        author_id, post_id
-    );
+    debug!("GET {POST_COUNTS_ROUTE} post_id:{}", post_id);
 
-    match PostCounts::get_by_id(&author_id, &post_id).await? {
+    match PostCounts::get_by_id(author_id.expose(), &post_id).await? {
         Some(post) => Ok(Json(post)),
         None => Err(Error::post_not_found(author_id, post_id)),
     }

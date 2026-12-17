@@ -23,7 +23,7 @@ use tracing::debug;
     )
 )]
 pub async fn file_details_handler(Path(file_uri): Path<String>) -> Result<Json<FileDetails>> {
-    debug!("GET {FILE_ROUTE} file_uri:{}", file_uri);
+    debug!("GET {FILE_ROUTE}");
 
     let (owner_id, file_id) = FileDetails::file_key_from_uri(&file_uri)
         .ok_or(Error::invalid_input("Malformed file URI"))?;

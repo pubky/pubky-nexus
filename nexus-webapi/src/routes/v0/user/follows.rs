@@ -1,4 +1,4 @@
-use crate::models::{BoundedLimit, BoundedPagination, BoundedSkip, PubkyId};
+use crate::models::{BoundedLimit, BoundedPagination, BoundedSkip, PubkyId, RequestPubkyId};
 use crate::routes::v0::endpoints::{
     USER_FOLLOWERS_ROUTE, USER_FOLLOWING_DETAILS_ROUTE, USER_FOLLOWING_ROUTE, USER_FRIENDS_ROUTE,
 };
@@ -37,14 +37,14 @@ pub struct FollowsQuery {
     )
 )]
 pub async fn user_followers_handler(
-    Path(user_id): Path<PubkyId>,
+    Path(user_id): Path<RequestPubkyId>,
     Query(query): Query<FollowsQuery>,
 ) -> Result<Json<Followers>> {
-    debug!("GET {USER_FOLLOWERS_ROUTE} user_id:{}", user_id);
+    debug!("GET {USER_FOLLOWERS_ROUTE}");
 
     let pagination = query.pagination.to_pagination(None, None);
 
-    match Followers::get_by_id(&user_id, pagination.skip, pagination.limit).await? {
+    match Followers::get_by_id(user_id.expose(), pagination.skip, pagination.limit).await? {
         Some(followers) => Ok(Json(followers)),
         None => Err(Error::user_not_found(user_id)),
     }
@@ -69,14 +69,14 @@ pub async fn user_followers_handler(
     )
 )]
 pub async fn user_following_handler(
-    Path(user_id): Path<PubkyId>,
+    Path(user_id): Path<RequestPubkyId>,
     Query(query): Query<FollowsQuery>,
 ) -> Result<Json<Following>> {
-    debug!("GET {USER_FOLLOWING_ROUTE} user_id:{}", user_id);
+    debug!("GET {USER_FOLLOWING_ROUTE}");
 
     let pagination = query.pagination.to_pagination(None, None);
 
-    match Following::get_by_id(&user_id, pagination.skip, pagination.limit).await? {
+    match Following::get_by_id(user_id.expose(), pagination.skip, pagination.limit).await? {
         Some(following) => Ok(Json(following)),
         None => Err(Error::user_not_found(user_id)),
     }
@@ -102,14 +102,15 @@ pub async fn user_following_handler(
 )]
 /// `/v1` only (`V1::own_routes`): `/v0` takes no new routes.
 pub async fn user_following_details_handler(
-    Path(user_id): Path<PubkyId>,
+    Path(user_id): Path<RequestPubkyId>,
     Query(query): Query<FollowsQuery>,
 ) -> Result<Json<Vec<UserDetails>>> {
-    debug!("GET {USER_FOLLOWING_DETAILS_ROUTE} user_id:{}", user_id);
+    debug!("GET {USER_FOLLOWING_DETAILS_ROUTE}");
 
     let pagination = query.pagination.to_pagination(None, None);
 
-    let Some(following) = Following::get_by_id(&user_id, pagination.skip, pagination.limit).await?
+    let Some(following) =
+        Following::get_by_id(user_id.expose(), pagination.skip, pagination.limit).await?
     else {
         return Err(Error::user_not_found(user_id));
     };
@@ -137,14 +138,14 @@ pub async fn user_following_details_handler(
     )
 )]
 pub async fn user_friends_handler(
-    Path(user_id): Path<PubkyId>,
+    Path(user_id): Path<RequestPubkyId>,
     Query(query): Query<FollowsQuery>,
 ) -> Result<Json<Friends>> {
-    debug!("GET {USER_FRIENDS_ROUTE} user_id:{}", user_id);
+    debug!("GET {USER_FRIENDS_ROUTE}");
 
     let pagination = query.pagination.to_pagination(None, None);
 
-    match Friends::get_by_id(&user_id, pagination.skip, pagination.limit).await? {
+    match Friends::get_by_id(user_id.expose(), pagination.skip, pagination.limit).await? {
         Some(friends) => Ok(Json(friends)),
         None => Err(Error::user_not_found(user_id)),
     }

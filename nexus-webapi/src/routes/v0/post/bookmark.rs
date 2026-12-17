@@ -2,7 +2,7 @@
 //! `V0Doc`): `social/v1` bookmarks live under `/priv/`, which Nexus never sees, so `/v1` has no
 //! bookmark route. The graph edges, the Redis keys and this route stay until R1.
 
-use crate::models::{PostId, PubkyId};
+use crate::models::{PostId, PubkyId, RequestPubkyId};
 use crate::routes::v0::endpoints::POST_BOOKMARK_ROUTE;
 use crate::routes::v0::post::view::PostPath;
 use crate::routes::Path;
@@ -15,7 +15,7 @@ use tracing::debug;
 
 #[derive(Deserialize)]
 pub struct PostQuery {
-    viewer_id: Option<PubkyId>,
+    viewer_id: Option<RequestPubkyId>,
 }
 
 #[utoipa::path(
@@ -41,11 +41,17 @@ pub async fn post_bookmark_handler(
     Query(query): Query<PostQuery>,
 ) -> Result<Json<Bookmark>> {
     debug!(
-        "GET {POST_BOOKMARK_ROUTE} author_id:{}, post_id:{}, viewer_id:{:?}",
-        author_id, post_id, query.viewer_id,
+        "GET {POST_BOOKMARK_ROUTE} post_id:{}, viewer_id:{:?}",
+        post_id, query.viewer_id,
     );
 
-    match Bookmark::get_by_id(&author_id, &post_id, query.viewer_id.as_deref()).await? {
+    match Bookmark::get_by_id(
+        author_id.expose(),
+        &post_id,
+        query.viewer_id.as_ref().map(RequestPubkyId::expose),
+    )
+    .await?
+    {
         Some(post) => Ok(Json(post)),
         None => Err(Error::post_not_found(author_id, post_id)),
     }

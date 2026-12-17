@@ -1,4 +1,4 @@
-use crate::models::PubkyId;
+use crate::models::{PubkyId, RequestPubkyId};
 use crate::routes::v0::endpoints::USER_ROUTE;
 use crate::routes::v0::types::resolve_tag_wot_depth;
 use crate::routes::v0::version::{versioned_handlers, ApiVersion};
@@ -14,32 +14,41 @@ use utoipa::OpenApi;
 
 #[derive(Deserialize)]
 pub struct ProfileQuery {
-    viewer_id: Option<PubkyId>,
+    viewer_id: Option<RequestPubkyId>,
     depth: Option<u8>,
 }
 
 /// The one body behind `user_view_handler_v0` and `user_view_handler_v1`: the view in the
 /// version's shape.
 pub async fn user_view<V: ApiVersion>(
-    Path(user_id): Path<PubkyId>,
+    Path(user_id): Path<RequestPubkyId>,
     Query(query): Query<ProfileQuery>,
 ) -> Result<Json<V::UserView>> {
     debug!(
-        "GET {USER_ROUTE} user_id:{}, viewer_id:{:?}, depth: {:?}",
-        user_id, query.viewer_id, query.depth
+        "GET {USER_ROUTE} viewer_id:{:?}, depth: {:?}",
+        query.viewer_id, query.depth
     );
 
     // Validate `depth` at the boundary (same as the tag endpoints) so an invalid
     // depth is a 400, not a silent fall-back to global tags.
-    let depth = resolve_tag_wot_depth(query.viewer_id.as_deref(), query.depth)?;
-    match UserView::get_by_id(&user_id, query.viewer_id.as_deref(), depth.map(|d| d.get())).await? {
+    let depth = resolve_tag_wot_depth(
+        query.viewer_id.as_ref().map(RequestPubkyId::expose),
+        query.depth,
+    )?;
+    match UserView::get_by_id(
+        user_id.expose(),
+        query.viewer_id.as_ref().map(RequestPubkyId::expose),
+        depth.map(|d| d.get()),
+    )
+    .await?
+    {
         Some(user) => Ok(Json(V::UserView::from(user))),
         None => Err(Error::user_not_found(user_id)),
     }
 }
 
 versioned_handlers! {
-    user_view_handler_v0 / user_view_handler_v1 => user_view(path: Path<PubkyId>, query: Query<ProfileQuery>) -> shapes::UserView;
+    user_view_handler_v0 / user_view_handler_v1 => user_view(path: Path<RequestPubkyId>, query: Query<ProfileQuery>) -> shapes::UserView;
     #[utoipa::path(
         get,
         path = USER_ROUTE,
