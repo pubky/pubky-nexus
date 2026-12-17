@@ -61,6 +61,7 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-shared-rt = { workspace = true }
 tower = { version = "0.5.3", features = ["util"] }
+tracing-test = { workspace = true }
 url = "2.5.8"
 
 [[bench]]

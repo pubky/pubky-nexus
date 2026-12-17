@@ -1,5 +1,5 @@
 use crate::media::MediaProcessorError;
-use crate::models::{ErrorResponsePayload, PostId, PubkyId};
+use crate::models::{ErrorResponsePayload, PostId, PubkyId, RequesterId};
 use axum::http::header::InvalidHeaderValue;
 use axum::http::uri::InvalidUri;
 use axum::http::StatusCode;
@@ -17,6 +17,10 @@ pub type Result<T> = core::result::Result<T, Error>;
 pub enum Error {
     #[error("User not found: {user_id}")]
     UserNotFound { user_id: String },
+    /// The user a client names as itself is not in the index. The response reads as
+    /// [`Error::UserNotFound`]'s; the log line leaves the id out.
+    #[error("User not found: {}", .user_id.expose())]
+    RequesterNotFound { user_id: RequesterId },
     #[error("Post not found: {author_id} {post_id}")]
     PostNotFound { author_id: String, post_id: String },
     #[error("Internal server error: {source}")]
@@ -65,6 +69,10 @@ impl Error {
         Error::UserNotFound {
             user_id: user_id.to_string(),
         }
+    }
+
+    pub fn requester_not_found(user_id: RequesterId) -> Self {
+        Error::RequesterNotFound { user_id }
     }
 
     pub fn post_not_found(author_id: PubkyId, post_id: PostId) -> Self {
@@ -168,6 +176,7 @@ impl IntoResponse for Error {
         // HTTP Status codes
         let status_code = match self {
             Error::UserNotFound { .. } => StatusCode::NOT_FOUND,
+            Error::RequesterNotFound { .. } => StatusCode::NOT_FOUND,
             Error::PostNotFound { .. } => StatusCode::NOT_FOUND,
             Error::FileNotFound { .. } => StatusCode::NOT_FOUND,
             Error::TagsNotFound { .. } => StatusCode::NOT_FOUND,
@@ -186,6 +195,7 @@ impl IntoResponse for Error {
         // ids floods the error stream and buries genuine 5xx. Only 5xx is ERROR.
         match &self {
             Error::UserNotFound { user_id } => debug!("User not found: {}", user_id),
+            Error::RequesterNotFound { .. } => debug!("User not found"),
             Error::PostNotFound { author_id, post_id } => {
                 debug!("Post not found: {} {}", author_id, post_id)
             }
@@ -227,6 +237,24 @@ mod tests {
     use axum::response::IntoResponse;
 
     use super::Error;
+    use crate::models::{PubkyId, RequesterId};
+
+    const ID: &str = "y4euc58gnmxun9wo87gwmanu6kztt9pgw1zz1yp1azp7trrsjamy";
+
+    // A requester the index does not know reads its own id in the answer, as any user not
+    // found does. Neither the line the response logs nor the error's `{:?}` holds the id.
+    #[test]
+    #[tracing_test::traced_test]
+    fn requester_not_found_names_the_id_to_the_client_only() {
+        let requester = RequesterId::from(PubkyId::try_from(ID).unwrap());
+        let error = Error::requester_not_found(requester);
+
+        assert_eq!(error.to_string(), format!("User not found: {ID}"));
+        assert!(!format!("{error:?}").contains(ID));
+        assert_eq!(error.into_response().status(), StatusCode::NOT_FOUND);
+        assert!(logs_contain("User not found"));
+        assert!(!logs_contain(ID));
+    }
 
     // A killed subprocess means "no variant right now", the same answer as a full gate, so it
     // must degrade rather than surface as a server fault.
