@@ -1,4 +1,4 @@
-use crate::models::RequestPubkyId;
+use crate::models::PubkyId;
 use crate::routes::v0::endpoints::TAG_ROUTE;
 use crate::routes::Path;
 use crate::{Error, Result};
@@ -10,7 +10,7 @@ use utoipa::OpenApi;
 
 #[derive(Deserialize)]
 pub struct TagPath {
-    pub tagger_id: RequestPubkyId,
+    pub tagger_id: PubkyId,
     pub tag_id: String,
 }
 
@@ -34,9 +34,9 @@ pub struct TagPath {
 pub async fn tag_view_handler(
     Path(TagPath { tagger_id, tag_id }): Path<TagPath>,
 ) -> Result<Json<TagView>> {
-    debug!("GET {TAG_ROUTE} tag_id:{}", tag_id);
+    debug!("GET {TAG_ROUTE} tagger_id:{}, tag_id:{}", tagger_id, tag_id);
 
-    match TagView::get_by_tagger_and_id(tagger_id.expose(), &tag_id).await? {
+    match TagView::get_by_tagger_and_id(&tagger_id, &tag_id).await? {
         Some(tag) => Ok(Json(tag)),
         None => Err(Error::tag_not_found(tag_id, tagger_id)),
     }

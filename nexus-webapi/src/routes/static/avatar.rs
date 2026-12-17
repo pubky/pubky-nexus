@@ -3,7 +3,7 @@ use std::path::{Path as FsPath, PathBuf};
 use super::endpoints::{USER_AVATAR_ROUTE, V1_USER_AVATAR_ROUTE};
 use super::serve_dir::serve_file_variant;
 use crate::media::MediaFile;
-use crate::models::{FileRef, PubkyId, RequestPubkyId};
+use crate::models::{FileRef, PubkyId};
 use crate::routes::AppState;
 use crate::routes::Path;
 use crate::{Error, Result};
@@ -36,11 +36,11 @@ const AVATAR_FALLBACK_CACHE_CONTROL: &str = "public, max-age=30";
     )
 )]
 pub async fn user_avatar_handler(
-    Path(user_id): Path<RequestPubkyId>,
+    Path(user_id): Path<PubkyId>,
     State(app_state): State<AppState>,
     request: Request,
 ) -> Result<Response<ServeFileSystemResponseBody>> {
-    debug!("GET {USER_AVATAR_ROUTE}");
+    debug!("GET {USER_AVATAR_ROUTE} user_id:{}", user_id);
     serve_avatar(user_id, app_state, request).await
 }
 
@@ -64,11 +64,11 @@ pub async fn user_avatar_handler(
     )
 )]
 pub async fn v1_user_avatar_handler(
-    Path(user_id): Path<RequestPubkyId>,
+    Path(user_id): Path<PubkyId>,
     State(app_state): State<AppState>,
     request: Request,
 ) -> Result<Response<ServeFileSystemResponseBody>> {
-    debug!("GET {V1_USER_AVATAR_ROUTE}");
+    debug!("GET {V1_USER_AVATAR_ROUTE} user_id:{}", user_id);
     serve_avatar(user_id, app_state, request).await
 }
 
@@ -78,13 +78,13 @@ pub async fn v1_user_avatar_handler(
 /// server a profile names, nor fetched, which would be server-side request forgery: a client that
 /// wants it shows it itself from `image` in the user details.
 async fn serve_avatar(
-    user_id: RequestPubkyId,
+    user_id: PubkyId,
     app_state: AppState,
     request: Request,
 ) -> Result<Response<ServeFileSystemResponseBody>> {
     let file_path: &PathBuf = &app_state.files_path;
 
-    let details = match UserDetails::get_by_id(user_id.expose()).await? {
+    let details = match UserDetails::get_by_id(&user_id).await? {
         None => return Err(Error::user_not_found(user_id)),
         Some(d) => d,
     };
@@ -110,7 +110,7 @@ async fn serve_avatar(
         Ok(_) => FileVariant::Small,
         Err(ref e) if e.is_load_shed() => {
             warn!(
-                "Media processing unavailable ({e}) for an avatar with file: {}, falling back to main",
+                "Media processing unavailable ({e}) for user: {user_id} avatar with file: {}, falling back to main",
                 file.id
             );
             FileVariant::Main

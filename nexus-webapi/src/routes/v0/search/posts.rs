@@ -1,6 +1,5 @@
 use crate::models::{
-    BoundedLimit, BoundedPagination, BoundedSkip, PostKind, PostSearchQuery, PubkyId,
-    RequestPubkyId,
+    BoundedLimit, BoundedPagination, BoundedSkip, PostKind, PostSearchQuery, PubkyId, RequesterId,
 };
 use crate::routes::v0::endpoints::{SEARCH_POSTS_BY_CONTENT_ROUTE, SEARCH_POSTS_BY_TAG_ROUTE};
 use crate::routes::v0::version::{versioned_handlers, ApiVersion};
@@ -24,7 +23,7 @@ use utoipa::OpenApi;
 #[derive(Deserialize)]
 pub struct SearchPostsQuery {
     pub sorting: Option<StreamSorting>,
-    pub user_id: Option<RequestPubkyId>,
+    pub user_id: Option<RequesterId>,
     pub reach: Option<StreamReach>,
     #[serde(flatten)]
     pub pagination: BoundedPagination<10_000, 20, 200>,
@@ -146,22 +145,22 @@ static METRICS: LazyLock<ContentSearchMetrics> =
 #[derive(Debug, PartialEq)]
 enum Scope<'a> {
     Unscoped,
-    Author(&'a RequestPubkyId),
+    Author(&'a PubkyId),
     /// author and reach intersect: the author's posts, if in reach
     AuthorInReach {
-        observer: &'a RequestPubkyId,
+        observer: &'a RequesterId,
         reach: &'a StreamReach,
-        author: &'a RequestPubkyId,
+        author: &'a PubkyId,
     },
     Reach {
-        observer: &'a RequestPubkyId,
+        observer: &'a RequesterId,
         reach: &'a StreamReach,
     },
 }
 
 fn resolve_scope<'a>(
-    author: Option<&'a RequestPubkyId>,
-    user_id: Option<&'a RequestPubkyId>,
+    author: Option<&'a PubkyId>,
+    user_id: Option<&'a RequesterId>,
     reach: Option<&'a StreamReach>,
 ) -> Result<Scope<'a>> {
     match (author, user_id, reach) {
@@ -196,10 +195,10 @@ fn resolved_reach_authors(
 /// report.
 fn author_in_reach_filter<'a>(
     _metrics: &ContentSearchMetrics,
-    author: &'a RequestPubkyId,
+    author: &'a PubkyId,
     in_reach: bool,
 ) -> Option<AuthorFilter<'a>> {
-    in_reach.then_some(AuthorFilter::One(author.expose_id()))
+    in_reach.then_some(AuthorFilter::One(author))
 }
 
 /// The query of `GET /search/posts/by_content`, with `kind` in version `V`'s names: the
@@ -209,9 +208,9 @@ fn author_in_reach_filter<'a>(
 #[serde(bound(deserialize = ""))]
 pub struct SearchPostsByContentQuery<V: ApiVersion> {
     pub q: PostSearchQuery,
-    pub author: Option<RequestPubkyId>,
+    pub author: Option<PubkyId>,
     pub kind: Option<V::PostKind>,
-    pub user_id: Option<RequestPubkyId>,
+    pub user_id: Option<RequesterId>,
     pub reach: Option<StreamReach>,
     #[serde(flatten)]
     pub pagination: BoundedPagination<1000, 20, 100>,
@@ -243,13 +242,13 @@ pub async fn search_posts_by_content<V: ApiVersion>(
     let author_ids;
     let author = match scope {
         Scope::Unscoped => None,
-        Scope::Author(author) => Some(AuthorFilter::One(author.expose_id())),
+        Scope::Author(author) => Some(AuthorFilter::One(author)),
         Scope::AuthorInReach {
             observer,
             reach,
             author,
         } => {
-            let in_reach = reach_contains(observer.expose(), reach, author.expose()).await?;
+            let in_reach = reach_contains(observer.expose(), reach, author).await?;
             let Some(filter) = author_in_reach_filter(&METRICS, author, in_reach) else {
                 return Ok(Json(vec![]));
             };
@@ -362,12 +361,12 @@ mod tests {
         PubkyId::try_from(id).expect("valid pubky id")
     }
 
-    fn observer() -> RequestPubkyId {
+    fn observer() -> RequesterId {
         pubky_id("wnhrmj3b1tt3n6fr7fhedgak4q11e9i1uxm4dmiactgeobyu9wpy").into()
     }
 
-    fn author() -> RequestPubkyId {
-        pubky_id("y4euc58gnmxun9wo87gwmanu6kztt9pgw1zz1yp1azp7trrsjamy").into()
+    fn author() -> PubkyId {
+        pubky_id("y4euc58gnmxun9wo87gwmanu6kztt9pgw1zz1yp1azp7trrsjamy")
     }
 
     #[test]
@@ -609,7 +608,7 @@ mod tests {
         let in_reach = author_in_reach_filter(&exported.metrics, &author, true);
         let out_of_reach = author_in_reach_filter(&exported.metrics, &author, false);
 
-        assert!(matches!(in_reach, Some(AuthorFilter::One(id)) if id == author.expose_id()));
+        assert!(matches!(in_reach, Some(AuthorFilter::One(id)) if *id == author));
         assert!(out_of_reach.is_none());
 
         let collected = exported.collect();

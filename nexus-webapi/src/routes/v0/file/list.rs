@@ -30,7 +30,7 @@ pub struct FilesByIdsBody {
 pub async fn file_details_by_uris_handler(
     RequestJson(body): RequestJson<FilesByIdsBody>,
 ) -> Result<Json<Vec<FileDetails>>> {
-    debug!("GET {FILE_LIST_ROUTE} uris:{}", body.uris.len());
+    debug!("GET {FILE_LIST_ROUTE} uris:{:?}", body.uris);
 
     let keys: Vec<(String, String)> = body
         .uris
@@ -38,7 +38,7 @@ pub async fn file_details_by_uris_handler(
         .filter_map(|uri| {
             let key = FileDetails::file_key_from_uri(uri.as_str());
             if key.is_none() {
-                warn!("Skipping an invalid file URI");
+                warn!("Skipping invalid file URI: {}", uri);
             }
             key
         })

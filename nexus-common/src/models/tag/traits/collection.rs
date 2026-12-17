@@ -72,16 +72,11 @@ pub(crate) fn tag_details_from_row(row: &Row) -> GraphResult<Vec<TagDetails>> {
 }
 
 /// Logs a cache drift: the index lists the viewer as a tagger of the label, but the
-/// graph has no edge with a tag address for it.
-fn warn_missing_viewer_tag_uri(
-    viewer_id: &str,
-    user_id: &str,
-    extra_param: Option<&str>,
-    label: &str,
-) {
+/// graph has no edge with a tag address for it. The line names the tagged target and not the
+/// viewer: who is asking must not reach the log.
+fn warn_missing_viewer_tag_uri(user_id: &str, extra_param: Option<&str>, label: &str) {
     warn!(
-        "Index flags viewer {} on {}:{}:{}, but the graph has no tag address",
-        viewer_id,
+        "Index flags the viewer on {}:{}:{}, but the graph has no tag address",
         user_id,
         extra_param.unwrap_or_default(),
         label
@@ -356,7 +351,7 @@ where
         let uris = Self::viewer_tag_uris(user_id, extra_param, viewer_id, to_read).await?;
         for (label, is_viewer_tagger) in &labels {
             if *is_viewer_tagger == Some(true) && !uris.contains_key(label) {
-                warn_missing_viewer_tag_uri(viewer_id, user_id, extra_param, label);
+                warn_missing_viewer_tag_uri(user_id, extra_param, label);
             }
         }
         Ok(uris)

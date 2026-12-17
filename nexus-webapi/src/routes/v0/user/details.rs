@@ -1,4 +1,4 @@
-use crate::models::{PubkyId, RequestPubkyId};
+use crate::models::PubkyId;
 use crate::routes::v0::endpoints::USER_DETAILS_ROUTE;
 use crate::routes::Path;
 use crate::{Error, Result};
@@ -24,12 +24,10 @@ use utoipa::OpenApi;
         (status = 500, description = "Internal server error")
     )
 )]
-pub async fn user_details_handler(
-    Path(user_id): Path<RequestPubkyId>,
-) -> Result<Json<UserDetails>> {
-    debug!("GET {USER_DETAILS_ROUTE}");
+pub async fn user_details_handler(Path(user_id): Path<PubkyId>) -> Result<Json<UserDetails>> {
+    debug!("GET {USER_DETAILS_ROUTE} user_id:{}", user_id);
 
-    match UserDetails::get_by_id(user_id.expose()).await? {
+    match UserDetails::get_by_id(&user_id).await? {
         Some(details) => Ok(Json(details)),
         None => Err(Error::user_not_found(user_id)),
     }

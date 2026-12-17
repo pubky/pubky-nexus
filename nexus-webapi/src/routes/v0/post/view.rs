@@ -1,4 +1,4 @@
-use crate::models::{BoundedLimit, PostId, PostViewDetailed, PubkyId, RequestPubkyId};
+use crate::models::{BoundedLimit, PostId, PostViewDetailed, PubkyId, RequesterId};
 use crate::routes::v0::endpoints::POST_ROUTE;
 use crate::routes::v0::version::{versioned_handlers, ApiVersion};
 use crate::routes::Path;
@@ -13,7 +13,7 @@ use utoipa::OpenApi;
 
 #[derive(Deserialize)]
 pub struct PostPath {
-    pub author_id: RequestPubkyId,
+    pub author_id: PubkyId,
     pub post_id: PostId,
 }
 
@@ -23,7 +23,7 @@ pub struct PostPath {
 #[derive(Default, Deserialize, Debug)]
 #[serde(bound(deserialize = ""))]
 pub struct PostViewQuery<V: ApiVersion> {
-    pub viewer_id: Option<RequestPubkyId>,
+    pub viewer_id: Option<RequesterId>,
     pub limit_tags: Option<BoundedLimit<5, 100>>,
     pub limit_taggers: Option<BoundedLimit<5, 100>>,
     #[serde(default)]
@@ -37,14 +37,18 @@ pub async fn post_view<V: ApiVersion>(
     Query(query): Query<PostViewQuery<V>>,
 ) -> Result<Json<V::PostView>> {
     debug!(
-        "GET {POST_ROUTE} post_id:{}, viewer_id:{:?}, limit_tags:{:?}, limit_taggers:{:?}",
-        post_id, query.viewer_id, query.limit_tags, query.limit_taggers
+        "GET {POST_ROUTE} author_id:{}, post_id:{}, viewer_id:{:?}, limit_tags:{:?}, limit_taggers:{:?}",
+        author_id,
+        post_id,
+        query.viewer_id,
+        query.limit_tags,
+        query.limit_taggers
     );
     // Avoid by default WoT tags in a Post. We could add as `depth` argument for that specific use case
     match PostViewDetailed::get_by_id(
-        author_id.expose(),
+        &author_id,
         &post_id,
-        query.viewer_id.as_ref().map(RequestPubkyId::expose),
+        query.viewer_id.as_ref().map(RequesterId::expose),
         query.limit_tags.map(|l| l.value()),
         query.limit_taggers.map(|l| l.value()),
         query.include_attachment_metadata.into(),

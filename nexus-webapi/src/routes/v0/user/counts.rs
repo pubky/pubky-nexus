@@ -1,4 +1,4 @@
-use crate::models::{PubkyId, RequestPubkyId};
+use crate::models::PubkyId;
 use crate::routes::v0::endpoints::USER_COUNTS_ROUTE;
 use crate::routes::v0::version::{versioned_handlers, ApiVersion};
 use crate::routes::Path;
@@ -11,18 +11,18 @@ use utoipa::OpenApi;
 /// The one body behind `user_counts_handler_v0` and `user_counts_handler_v1`: the counts in
 /// the version's shape.
 pub async fn user_counts<V: ApiVersion>(
-    Path(user_id): Path<RequestPubkyId>,
+    Path(user_id): Path<PubkyId>,
 ) -> Result<Json<V::UserCounts>> {
-    debug!("GET {USER_COUNTS_ROUTE}");
+    debug!("GET {USER_COUNTS_ROUTE} user_id:{}", user_id);
 
-    match UserCounts::get_by_id(user_id.expose()).await? {
+    match UserCounts::get_by_id(&user_id).await? {
         Some(counts) => Ok(Json(V::UserCounts::from(counts))),
         None => Err(Error::user_not_found(user_id)),
     }
 }
 
 versioned_handlers! {
-    user_counts_handler_v0 / user_counts_handler_v1 => user_counts(path: Path<RequestPubkyId>) -> shapes::UserCounts;
+    user_counts_handler_v0 / user_counts_handler_v1 => user_counts(path: Path<PubkyId>) -> shapes::UserCounts;
     #[utoipa::path(
         get,
         path = USER_COUNTS_ROUTE,

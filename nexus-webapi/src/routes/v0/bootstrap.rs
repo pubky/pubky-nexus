@@ -1,4 +1,4 @@
-use crate::models::{PubkyId, RequestPubkyId};
+use crate::models::{PubkyId, RequesterId};
 use crate::routes::v0::endpoints::BOOTSTRAP_ROUTE;
 use crate::routes::v0::endpoints::INGEST_USER_ROUTE;
 use crate::routes::v0::version::{versioned_handlers, ApiVersion};
@@ -17,7 +17,7 @@ use utoipa::OpenApi;
 /// The one body behind `bootstrap_handler_v0` and `bootstrap_handler_v1`: the payload in the
 /// version's shape, its `files` read only where the version serves them.
 pub async fn bootstrap<V: ApiVersion>(
-    Path(user_id): Path<RequestPubkyId>,
+    Path(user_id): Path<RequesterId>,
 ) -> Result<Json<V::Bootstrap>> {
     debug!("GET {BOOTSTRAP_ROUTE}");
     let bootstrap =
@@ -26,7 +26,7 @@ pub async fn bootstrap<V: ApiVersion>(
 }
 
 versioned_handlers! {
-    bootstrap_handler_v0 / bootstrap_handler_v1 => bootstrap(path: Path<RequestPubkyId>) -> shapes::Bootstrap;
+    bootstrap_handler_v0 / bootstrap_handler_v1 => bootstrap(path: Path<RequesterId>) -> shapes::Bootstrap;
     #[utoipa::path(
         get,
         path = BOOTSTRAP_ROUTE,
@@ -63,7 +63,7 @@ versioned_handlers! {
 )]
 pub async fn ingest_user_handler(
     State(app_state): State<AppState>,
-    Path(user_id): Path<RequestPubkyId>,
+    Path(user_id): Path<RequesterId>,
 ) -> Result<()> {
     debug!("PUT {INGEST_USER_ROUTE}");
 

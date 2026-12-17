@@ -1,5 +1,5 @@
 use crate::media::MediaProcessorError;
-use crate::models::{ErrorResponsePayload, PostId, RequestPubkyId};
+use crate::models::{ErrorResponsePayload, PostId, PubkyId};
 use axum::http::header::InvalidHeaderValue;
 use axum::http::uri::InvalidUri;
 use axum::http::StatusCode;
@@ -15,13 +15,10 @@ pub type Result<T> = core::result::Result<T, Error>;
 
 #[derive(Error, Debug)]
 pub enum Error {
-    #[error("User not found: {}", .user_id.expose())]
-    UserNotFound { user_id: RequestPubkyId },
-    #[error("Post not found: {} {post_id}", .author_id.expose())]
-    PostNotFound {
-        author_id: RequestPubkyId,
-        post_id: String,
-    },
+    #[error("User not found: {user_id}")]
+    UserNotFound { user_id: String },
+    #[error("Post not found: {author_id} {post_id}")]
+    PostNotFound { author_id: String, post_id: String },
     #[error("Internal server error: {source}")]
     InternalServerError { source: DynError },
     #[error("Tags not found")]
@@ -30,11 +27,8 @@ pub enum Error {
     InvalidInput { message: String },
     #[error("File not found.")]
     FileNotFound {},
-    #[error("Tag {tag_id} of {} not found", .tagger_id.expose())]
-    TagNotFound {
-        tag_id: String,
-        tagger_id: RequestPubkyId,
-    },
+    #[error("Tag {tag_id} of {tagger_id} not found")]
+    TagNotFound { tag_id: String, tagger_id: String },
     #[error("Resource not found: {resource_id}")]
     ResourceNotFound { resource_id: String },
     #[error("Forbidden: {message}")]
@@ -67,19 +61,24 @@ impl Error {
         }
     }
 
-    pub fn user_not_found(user_id: RequestPubkyId) -> Self {
-        Error::UserNotFound { user_id }
+    pub fn user_not_found(user_id: PubkyId) -> Self {
+        Error::UserNotFound {
+            user_id: user_id.to_string(),
+        }
     }
 
-    pub fn post_not_found(author_id: RequestPubkyId, post_id: PostId) -> Self {
+    pub fn post_not_found(author_id: PubkyId, post_id: PostId) -> Self {
         Error::PostNotFound {
-            author_id,
+            author_id: author_id.to_string(),
             post_id: post_id.to_string(),
         }
     }
 
-    pub fn tag_not_found(tag_id: String, tagger_id: RequestPubkyId) -> Self {
-        Error::TagNotFound { tag_id, tagger_id }
+    pub fn tag_not_found(tag_id: String, tagger_id: PubkyId) -> Self {
+        Error::TagNotFound {
+            tag_id,
+            tagger_id: tagger_id.to_string(),
+        }
     }
 }
 
@@ -186,8 +185,10 @@ impl IntoResponse for Error {
         // ERROR on a public, unauthenticated API, else a scanner crawling random
         // ids floods the error stream and buries genuine 5xx. Only 5xx is ERROR.
         match &self {
-            Error::UserNotFound { .. } => debug!("User not found"),
-            Error::PostNotFound { post_id, .. } => debug!("Post not found: {}", post_id),
+            Error::UserNotFound { user_id } => debug!("User not found: {}", user_id),
+            Error::PostNotFound { author_id, post_id } => {
+                debug!("Post not found: {} {}", author_id, post_id)
+            }
             Error::FileNotFound {} => {
                 debug!("File not found.")
             }
@@ -197,7 +198,9 @@ impl IntoResponse for Error {
             Error::InvalidInput { message } => {
                 debug!("Invalid input: {}", message)
             }
-            Error::TagNotFound { tag_id, .. } => debug!("Tag not found: {}", tag_id),
+            Error::TagNotFound { tag_id, tagger_id } => {
+                debug!("Tag not found: {} of {}", tag_id, tagger_id)
+            }
             Error::ResourceNotFound { resource_id } => {
                 debug!("Resource not found: {}", resource_id)
             }
@@ -224,46 +227,6 @@ mod tests {
     use axum::response::IntoResponse;
 
     use super::Error;
-    use crate::models::{PostId, PubkyId, RequestPubkyId};
-
-    const ID: &str = "y4euc58gnmxun9wo87gwmanu6kztt9pgw1zz1yp1azp7trrsjamy";
-
-    fn request_id() -> RequestPubkyId {
-        PubkyId::try_from(ID).unwrap().into()
-    }
-
-    // The client asked about the id, so the answer may name it; the operator's `{:?}` and the
-    // line the response logs may not.
-    #[test]
-    #[tracing_test::traced_test]
-    fn not_found_errors_name_the_id_to_the_client_and_never_in_debug_or_the_log() {
-        let post_id = PostId::try_from(String::from("0032SSN7Q4EVG")).unwrap();
-        let errors = [
-            (
-                Error::user_not_found(request_id()),
-                format!("User not found: {ID}"),
-                "User not found",
-            ),
-            (
-                Error::post_not_found(request_id(), post_id),
-                format!("Post not found: {ID} 0032SSN7Q4EVG"),
-                "Post not found: 0032SSN7Q4EVG",
-            ),
-            (
-                Error::tag_not_found(String::from("tag-1"), request_id()),
-                format!("Tag tag-1 of {ID} not found"),
-                "Tag not found: tag-1",
-            ),
-        ];
-
-        for (error, body, logged) in errors {
-            assert_eq!(error.to_string(), body);
-            assert!(!format!("{error:?}").contains(ID));
-            assert_eq!(error.into_response().status(), StatusCode::NOT_FOUND);
-            assert!(logs_contain(logged), "no log line says {logged:?}");
-        }
-        assert!(!logs_contain(ID));
-    }
 
     // A killed subprocess means "no variant right now", the same answer as a full gate, so it
     // must degrade rather than surface as a server fault.

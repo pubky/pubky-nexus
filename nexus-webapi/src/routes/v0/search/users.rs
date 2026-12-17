@@ -1,5 +1,5 @@
 use crate::models::{
-    BoundedLimit, BoundedPagination, BoundedSkip, PubkyId, RequestPubkyId, TagLabels, UserIdPrefix,
+    BoundedLimit, BoundedPagination, BoundedSkip, PubkyId, RequesterId, TagLabels, UserIdPrefix,
     UsernamePrefix,
 };
 use crate::routes::v0::endpoints::{
@@ -75,7 +75,7 @@ pub async fn search_users_by_id_handler(
     Path(prefix): Path<UserIdPrefix>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<UserSearch>> {
-    debug!("GET {SEARCH_USERS_BY_ID_ROUTE}");
+    debug!("GET {SEARCH_USERS_BY_ID_ROUTE} ID:{}", prefix);
 
     let pagination = query.pagination.to_pagination(None, None);
 
@@ -91,7 +91,7 @@ pub async fn search_users_by_id_handler(
 #[serde(bound(deserialize = ""))]
 pub struct SearchUsersByTagsQuery<V: ApiVersion> {
     pub tags: V::Tags,
-    pub user_id: Option<RequestPubkyId>,
+    pub user_id: Option<RequesterId>,
     pub reach: Option<StreamReach>,
     #[serde(flatten)]
     pub pagination: BoundedPagination<10_000, 20, 200>,

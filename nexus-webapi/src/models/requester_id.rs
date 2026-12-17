@@ -6,20 +6,20 @@ use serde::Deserialize;
 use utoipa::openapi::{RefOr, Schema};
 use utoipa::{PartialSchema, ToSchema};
 
-/// A pubky id a client sent in a request: a path segment, a query parameter or a body field.
+/// The pubky id a client names as itself: a `viewer_id`, an `observer_id`, the user a reach is
+/// based on, or the id in the path of a route a client calls about itself.
 ///
-/// Which ids a client asks about, and which one it names as itself, is a record of what a
-/// person looked at, so the value must reach no log line and no span. `Debug` prints a
-/// placeholder, and the type has no `Display` and no `Deref`: formatting it shows nothing or
-/// does not compile. [`RequestPubkyId::expose`] and [`RequestPubkyId::expose_id`] are the only
-/// ways to the value.
+/// Next to the ids a request asks about, it says who looked at what, so it must reach no log
+/// line and no span. `Debug` prints a placeholder, and the type has no `Display` and no
+/// `Deref`: formatting it shows nothing or does not compile. [`RequesterId::expose`] and
+/// [`RequesterId::expose_id`] are the only ways to the value.
 ///
 /// It parses and documents as a [`PubkyId`], so the API reads the same.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
-pub struct RequestPubkyId(PubkyId);
+pub struct RequesterId(PubkyId);
 
-impl RequestPubkyId {
+impl RequesterId {
     /// The id as a string, for a query or a response body. Never for a log line or a span
     /// field.
     pub fn expose(&self) -> &str {
@@ -27,31 +27,31 @@ impl RequestPubkyId {
     }
 
     /// The id as the typed [`PubkyId`], for the calls that take one. The rule of
-    /// [`RequestPubkyId::expose`] holds.
+    /// [`RequesterId::expose`] holds.
     pub fn expose_id(&self) -> &PubkyId {
         &self.0
     }
 }
 
-impl From<PubkyId> for RequestPubkyId {
+impl From<PubkyId> for RequesterId {
     fn from(id: PubkyId) -> Self {
         Self(id)
     }
 }
 
-impl fmt::Debug for RequestPubkyId {
+impl fmt::Debug for RequesterId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("<redacted>")
     }
 }
 
-impl PartialSchema for RequestPubkyId {
+impl PartialSchema for RequesterId {
     fn schema() -> RefOr<Schema> {
         PubkyId::schema()
     }
 }
 
-impl ToSchema for RequestPubkyId {
+impl ToSchema for RequesterId {
     fn name() -> Cow<'static, str> {
         PubkyId::name()
     }
@@ -65,7 +65,7 @@ mod tests {
 
     const ID: &str = "y4euc58gnmxun9wo87gwmanu6kztt9pgw1zz1yp1azp7trrsjamy";
 
-    fn request_id() -> RequestPubkyId {
+    fn request_id() -> RequesterId {
         serde_json::from_value(json!(ID)).expect("a valid pubky id")
     }
 
@@ -75,11 +75,10 @@ mod tests {
         #[derive(Debug, Deserialize)]
         #[allow(dead_code)]
         struct Query {
-            viewer_id: Option<RequestPubkyId>,
-            user_ids: Vec<RequestPubkyId>,
+            viewer_id: Option<RequesterId>,
+            depth: Option<u8>,
         }
-        let query: Query =
-            serde_json::from_value(json!({ "viewer_id": ID, "user_ids": [ID] })).unwrap();
+        let query: Query = serde_json::from_value(json!({ "viewer_id": ID, "depth": 2 })).unwrap();
 
         let printed = [
             format!("{:?}", request_id()),
@@ -102,12 +101,12 @@ mod tests {
 
     #[test]
     fn rejects_what_a_pubky_id_rejects() {
-        assert!(serde_json::from_value::<RequestPubkyId>(json!("not-a-pubky-id")).is_err());
+        assert!(serde_json::from_value::<RequesterId>(json!("not-a-pubky-id")).is_err());
     }
 
     #[test]
     fn documents_as_a_pubky_id() {
-        assert_eq!(RequestPubkyId::name(), PubkyId::name());
-        assert!(RequestPubkyId::schema() == PubkyId::schema());
+        assert_eq!(RequesterId::name(), PubkyId::name());
+        assert!(RequesterId::schema() == PubkyId::schema());
     }
 }

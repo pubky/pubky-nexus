@@ -1,6 +1,6 @@
 use crate::models::{
     BoundedLimit, BoundedPagination, BoundedSkip, GlobalPostId, GlobalPostIds, PostId,
-    PostStreamDetailed, PubkyId, RequestPubkyId, TagLabels,
+    PostStreamDetailed, PubkyId, RequesterId, TagLabels,
 };
 use crate::routes::v0::endpoints::{
     STREAM_POSTS_BY_IDS_ROUTE, STREAM_POSTS_ROUTE, STREAM_POST_KEYS_ROUTE,
@@ -71,8 +71,8 @@ fn resolve_domain_trust(depth: Option<u8>) -> AppResult<DomainTrust> {
 /// Returns an error if the selected `StreamSourceKind` requires fields that are missing
 fn build_stream_source(
     kind: &StreamSourceKind,
-    author_id: Option<&RequestPubkyId>,
-    observer_id: Option<&RequestPubkyId>,
+    author_id: Option<&PubkyId>,
+    observer_id: Option<&RequesterId>,
     post_id: Option<&PostId>,
     depth: Option<u8>,
     domain_tags: Option<Vec<String>>,
@@ -81,7 +81,7 @@ fn build_stream_source(
         StreamSourceKind::PostReplies => match (post_id, author_id) {
             (Some(post_id), Some(author_id)) => Ok(StreamSource::PostReplies {
                 post_id: post_id.to_string(),
-                author_id: author_id.expose().to_string(),
+                author_id: author_id.to_string(),
             }),
             _ => Err(Error::invalid_input(
                 "source 'post_replies' requires both 'post_id' and 'author_id' parameters",
@@ -121,7 +121,7 @@ fn build_stream_source(
         },
         StreamSourceKind::Author => match author_id {
             Some(author_id) => Ok(StreamSource::Author {
-                author_id: author_id.expose().to_string(),
+                author_id: author_id.to_string(),
             }),
             None => Err(Error::invalid_input(
                 "source 'author' requires 'author_id' parameter",
@@ -129,7 +129,7 @@ fn build_stream_source(
         },
         StreamSourceKind::AuthorReplies => match author_id {
             Some(author_id) => Ok(StreamSource::AuthorReplies {
-                author_id: author_id.expose().to_string(),
+                author_id: author_id.to_string(),
             }),
             None => Err(Error::invalid_input(
                 "source 'author_replies' requires 'author_id' parameter",
@@ -137,7 +137,7 @@ fn build_stream_source(
         },
         StreamSourceKind::Collection => match (author_id, post_id) {
             (Some(author_id), Some(post_id)) => Ok(StreamSource::Collection {
-                author_id: author_id.expose().to_string(),
+                author_id: author_id.to_string(),
                 post_id: post_id.to_string(),
             }),
             (None, _) => Err(Error::invalid_input(
@@ -149,7 +149,7 @@ fn build_stream_source(
         },
         StreamSourceKind::PostCollections => match (author_id, post_id) {
             (Some(author_id), Some(post_id)) => Ok(StreamSource::PostCollections {
-                author_id: author_id.expose().to_string(),
+                author_id: author_id.to_string(),
                 post_id: post_id.to_string(),
             }),
             (None, _) => Err(Error::invalid_input(
@@ -194,8 +194,8 @@ fn build_stream_source(
 pub struct PostStreamQuery<V: ApiVersion> {
     #[serde(default)]
     pub source: V::StreamSource,
-    pub author_id: Option<RequestPubkyId>,
-    pub observer_id: Option<RequestPubkyId>,
+    pub author_id: Option<PubkyId>,
+    pub observer_id: Option<RequesterId>,
     pub post_id: Option<PostId>,
     #[serde(flatten)]
     pub pagination: BoundedPagination<10_000, 10, 50>,
@@ -203,7 +203,7 @@ pub struct PostStreamQuery<V: ApiVersion> {
     pub end: Option<f64>,
     pub order: Option<SortOrder>,
     pub sorting: Option<StreamSorting>,
-    pub viewer_id: Option<RequestPubkyId>,
+    pub viewer_id: Option<RequesterId>,
     pub tags: Option<V::Tags>,
     #[serde(default, deserialize_with = "parse_string_to_u8")]
     pub depth: Option<u8>,
@@ -333,7 +333,7 @@ pub async fn stream_posts<V: ApiVersion>(
         pagination,
         order,
         sorting,
-        query.viewer_id.as_ref().map(RequestPubkyId::expose),
+        query.viewer_id.as_ref().map(RequesterId::expose),
         tags,
         query.kind_filter(),
     )
@@ -416,7 +416,7 @@ pub async fn stream_post_keys<V: ApiVersion>(
         pagination,
         order,
         sorting,
-        query.viewer_id.as_ref().map(RequestPubkyId::expose),
+        query.viewer_id.as_ref().map(RequesterId::expose),
         tags,
         query.kind_filter(),
     )
@@ -483,7 +483,7 @@ Ensure that you provide the necessary parameters based on the selected `source`.
 #[derive(ToSchema, Deserialize)]
 pub struct PostStreamByIdsRequest {
     pub post_ids: GlobalPostIds,
-    pub viewer_id: Option<RequestPubkyId>,
+    pub viewer_id: Option<RequesterId>,
     #[serde(default)]
     pub include_attachment_metadata: bool,
 }
@@ -503,7 +503,7 @@ pub async fn stream_posts_by_ids<V: ApiVersion>(
     let post_ids = request.post_ids.into_string_vec();
 
     let stream = match PostStream::from_listed_post_ids(
-        request.viewer_id.as_ref().map(RequestPubkyId::expose),
+        request.viewer_id.as_ref().map(RequesterId::expose),
         &post_ids,
     )
     .await?

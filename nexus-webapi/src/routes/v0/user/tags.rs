@@ -1,4 +1,4 @@
-use crate::models::{BoundedLimit, BoundedPagination, BoundedSkip, PubkyId, RequestPubkyId};
+use crate::models::{BoundedLimit, BoundedPagination, BoundedSkip, PubkyId, RequesterId};
 use crate::routes::v0::endpoints::{USER_TAGGERS_ROUTE, USER_TAGS_ROUTE};
 use crate::routes::v0::types::resolve_tag_wot_depth;
 use crate::routes::v0::version::{versioned_handlers, ApiVersion};
@@ -16,25 +16,25 @@ use utoipa::OpenApi;
 /// The one body behind `user_tags_handler_v0` and `user_tags_handler_v1`: the tags in the
 /// version's shape.
 pub async fn user_tags<V: ApiVersion>(
-    Path(user_id): Path<RequestPubkyId>,
+    Path(user_id): Path<PubkyId>,
     Query(query): Query<TagsQuery>,
 ) -> Result<Json<Vec<V::TagDetails>>> {
     debug!(
-        "GET {USER_TAGS_ROUTE} skip_tags:{:?}, limit_tags:{:?}, limit_taggers:{:?}, viewer_id:{:?}, depth:{:?}",
-        query.skip_tags, query.limit_tags, query.limit_taggers, query.viewer_id, query.depth
+        "GET {USER_TAGS_ROUTE} user_id:{}, skip_tags:{:?}, limit_tags:{:?}, limit_taggers:{:?}, viewer_id:{:?}, depth:{:?}",
+        user_id, query.skip_tags, query.limit_tags, query.limit_taggers, query.viewer_id, query.depth
     );
 
     let depth = resolve_tag_wot_depth(
-        query.viewer_id.as_ref().map(RequestPubkyId::expose),
+        query.viewer_id.as_ref().map(RequesterId::expose),
         query.depth,
     )?;
     match TagUser::get_by_id(
-        user_id.expose(),
+        &user_id,
         None,
         query.skip_tags_as_usize(),
         query.limit_tags_as_usize(),
         query.limit_taggers_as_usize(),
-        query.viewer_id.as_ref().map(RequestPubkyId::expose),
+        query.viewer_id.as_ref().map(RequesterId::expose),
         depth,
     )
     .await?
@@ -45,7 +45,7 @@ pub async fn user_tags<V: ApiVersion>(
 }
 
 versioned_handlers! {
-    user_tags_handler_v0 / user_tags_handler_v1 => user_tags(path: Path<RequestPubkyId>, query: Query<TagsQuery>) -> Vec<shapes::TagDetails>;
+    user_tags_handler_v0 / user_tags_handler_v1 => user_tags(path: Path<PubkyId>, query: Query<TagsQuery>) -> Vec<shapes::TagDetails>;
     #[utoipa::path(
         get,
         path = USER_TAGS_ROUTE,
@@ -75,7 +75,7 @@ versioned_handlers! {
 #[derive(Deserialize)]
 #[serde(bound(deserialize = ""))]
 pub struct UserTaggersPath<V: ApiVersion> {
-    pub user_id: RequestPubkyId,
+    pub user_id: PubkyId,
     pub label: V::TagLabel,
 }
 
@@ -94,7 +94,8 @@ pub async fn user_taggers<V: ApiVersion>(
     Query(taggers_query): Query<TaggersQuery>,
 ) -> Result<Json<V::TaggersInfoResponse>> {
     debug!(
-        "GET {USER_TAGGERS_ROUTE} label: {}, skip:{}, limit:{}, viewer_id:{:?}, depth:{:?}",
+        "GET {USER_TAGGERS_ROUTE} user_id:{}, label: {}, skip:{}, limit:{}, viewer_id:{:?}, depth:{:?}",
+        user_id,
         label,
         taggers_query.pagination.skip_value(),
         taggers_query.pagination.limit_value(),
@@ -109,11 +110,11 @@ pub async fn user_taggers<V: ApiVersion>(
             .tags_query
             .viewer_id
             .as_ref()
-            .map(RequestPubkyId::expose),
+            .map(RequesterId::expose),
         taggers_query.tags_query.depth,
     )?;
     let taggers = TagUser::get_tagger_by_id(
-        user_id.expose(),
+        &user_id,
         None,
         &label,
         pagination,
@@ -121,7 +122,7 @@ pub async fn user_taggers<V: ApiVersion>(
             .tags_query
             .viewer_id
             .as_ref()
-            .map(RequestPubkyId::expose),
+            .map(RequesterId::expose),
         depth,
     )
     .await?;

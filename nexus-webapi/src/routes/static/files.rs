@@ -12,7 +12,7 @@ use utoipa::OpenApi;
 use super::endpoints::{STATIC_FILES_ROUTE, V1_STATIC_FILES_ROUTE};
 use super::serve_dir::serve_file_variant;
 use crate::media::MediaFile;
-use crate::models::{FileId, FileRef, PubkyId, RequestPubkyId};
+use crate::models::{FileId, FileRef, PubkyId};
 use crate::routes::AppState;
 use crate::routes::Path;
 use crate::{Error, Result};
@@ -29,7 +29,7 @@ pub struct FileParams {
 
 #[derive(Deserialize)]
 pub struct FilePath {
-    owner_id: RequestPubkyId,
+    owner_id: PubkyId,
     file_id: FileId,
     variant: FileVariant,
 }
@@ -38,7 +38,7 @@ pub struct FilePath {
 /// [`FileRef::parse`] once the owner is known, since a v1 id is checked as a whole address.
 #[derive(Deserialize)]
 pub struct V1FilePath {
-    owner_id: RequestPubkyId,
+    owner_id: PubkyId,
     file_id: String,
     variant: FileVariant,
 }
@@ -80,7 +80,10 @@ pub async fn static_files_handler(
     params: Query<FileParams>,
     request: Request,
 ) -> Result<Response<ServeFileSystemResponseBody>> {
-    debug!("Serving file: {} with variant: {:?}", file_id, variant);
+    debug!(
+        "Serving file for user: {} and file: {} with variant: {:?}",
+        owner_id, file_id, variant
+    );
 
     serve_legacy_file(
         request,
@@ -133,10 +136,10 @@ pub async fn v1_static_files_handler(
 ) -> Result<Response<ServeFileSystemResponseBody>> {
     let download = params.dl.is_some();
     // Parsed before it is logged: only a validated id reaches the log, as on the other routes.
-    let file = FileRef::parse(owner_id.expose_id(), file_id)?;
+    let file = FileRef::parse(&owner_id, file_id)?;
     debug!(
-        "Serving v1 route file: {:?} with variant: {:?}",
-        file, variant
+        "Serving v1 route file for user: {} and file: {:?} with variant: {:?}",
+        owner_id, file, variant
     );
 
     match file {
@@ -144,7 +147,7 @@ pub async fn v1_static_files_handler(
             serve_legacy_file(request, &app_state, &owner_id, &file_id, &variant, download).await
         }
         FileRef::V1 { filename, ext } => {
-            let file = MediaFile::v1(owner_id.expose_id(), filename, &ext);
+            let file = MediaFile::v1(&owner_id, filename, &ext);
             serve_v1_file(request, &app_state, file, &variant, download).await
         }
     }
@@ -156,17 +159,18 @@ pub async fn v1_static_files_handler(
 async fn serve_legacy_file(
     request: Request,
     app_state: &AppState,
-    owner_id: &RequestPubkyId,
+    owner_id: &PubkyId,
     file_id: &FileId,
     variant: &FileVariant,
     download: bool,
 ) -> Result<Response<ServeFileSystemResponseBody>> {
     let file_path: &PathBuf = &app_state.files_path;
 
-    let files =
-        FileDetails::get_by_ids(vec![vec![owner_id.expose(), &**file_id].as_slice()].as_slice())
-            .await
-            .inspect_err(|_| error!("Error while fetching file details for file: {file_id}"))?;
+    let files = FileDetails::get_by_ids(vec![vec![&**owner_id, &**file_id].as_slice()].as_slice())
+        .await
+        .inspect_err(|_| {
+            error!("Error while fetching file details for user: {owner_id} and file: {file_id}")
+        })?;
 
     if files.is_empty() {
         return Err(Error::FileNotFound {});

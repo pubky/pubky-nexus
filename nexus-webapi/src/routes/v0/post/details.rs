@@ -14,9 +14,12 @@ use utoipa::OpenApi;
 pub async fn post_details<V: ApiVersion>(
     Path(PostPath { author_id, post_id }): Path<PostPath>,
 ) -> Result<Json<V::PostDetails>> {
-    debug!("GET {POST_DETAILS_ROUTE} post_id:{}", post_id);
+    debug!(
+        "GET {POST_DETAILS_ROUTE} author_id:{}, post_id:{}",
+        author_id, post_id
+    );
 
-    match PostDetails::get_by_id(author_id.expose(), &post_id).await? {
+    match PostDetails::get_by_id(&author_id, &post_id).await? {
         Some(post) => Ok(Json(V::PostDetails::from(post))),
         None => Err(Error::post_not_found(author_id, post_id)),
     }

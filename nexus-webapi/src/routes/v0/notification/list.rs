@@ -1,5 +1,5 @@
 use crate::models::{
-    BoundedLimit, BoundedPagination, BoundedSkip, NotificationTypes, PubkyId, RequestPubkyId,
+    BoundedLimit, BoundedPagination, BoundedSkip, NotificationTypes, PubkyId, RequesterId,
 };
 use crate::routes::v0::endpoints::NOTIFICATION_ROUTE;
 use crate::routes::v0::version::{versioned_handlers, ApiVersion};
@@ -29,7 +29,7 @@ pub struct NotificationsQuery {
 /// The one body behind `list_notifications_handler_v0` and `list_notifications_handler_v1`:
 /// the page in the version's shape, with the resume cursor header when the scan stopped early.
 pub async fn list_notifications<V: ApiVersion>(
-    Path(user_id): Path<RequestPubkyId>,
+    Path(user_id): Path<RequesterId>,
     Query(query): Query<NotificationsQuery>,
 ) -> Result<Response> {
     debug!("GET {NOTIFICATION_ROUTE}");
@@ -60,7 +60,7 @@ fn in_version<V: ApiVersion>(notifications: Vec<Notification>) -> Vec<V::Notific
 }
 
 versioned_handlers! {
-    list_notifications_handler_v0 / list_notifications_handler_v1 => list_notifications(user_id: Path<RequestPubkyId>, query: Query<NotificationsQuery>) -> Vec<shapes::Notification>;
+    list_notifications_handler_v0 / list_notifications_handler_v1 => list_notifications(user_id: Path<RequesterId>, query: Query<NotificationsQuery>) -> Vec<shapes::Notification>;
     #[utoipa::path(
         get,
         path = NOTIFICATION_ROUTE,

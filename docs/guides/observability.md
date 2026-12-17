@@ -12,11 +12,17 @@ endpoint = "http://localhost:4317"
 
 OTLP export is disabled when `endpoint` is omitted. When configured, Nexus exports logs, traces, and metrics using `name` as the OpenTelemetry `service.name`.
 
-## Request ids stay out of the API's telemetry
+## The API does not log who is asking
 
-The API writes no pubky id a client sent, in a path, a query or a body, to a log line or a span, at any log level: which profiles a client asks about, and which id it names as the viewer, would otherwise make the logs a record of who looked at what. Such an id prints as `<redacted>`. A response still names the id the client asked about.
+The API's log lines and spans never hold the pubky id a client names as itself, at any log level: a `viewer_id`, an `observer_id`, the `user_id` a reach is based on, and the id in the path of the bootstrap, notification and ingest routes. Next to the ids a request asks about, that id would make the logs a record of who looked at what. In the handlers it is a `RequesterId`, which prints as `<redacted>` and cannot be formatted any other way.
 
-The ids of indexed users are a different matter. The watcher names them in its logs and spans, since they come from the public events it indexes and not from what a client reads. `PUT /v0/ingest/{user_id}` runs the same indexing step, so it names a user once, when it first adds that user to the index, and when adding it fails. A request for a user already known names nobody.
+The ids a request asks about, such as a profile, a post's author or a file's owner, are logged as before. Without the requester they say that public data was read, not by whom.
+
+What still names the requester:
+
+- **Ingest.** `PUT /v0/ingest/{user_id}` and `PUT /v1/ingest/{user_id}` run the watcher's indexing step. It names a user when it first adds that user to the index, and each time adding it fails. A request for a user already known, or for a key with no homeserver, names nobody.
+- **Trace level.** At `trace`, a cache write logs its key, and the key of a view read for a viewer holds the viewer's id.
+- **Slow queries.** With `slow_query_logging_include_cypher` on, a slow query is logged with its parameters.
 
 ## Local observability stack
 

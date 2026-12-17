@@ -81,7 +81,7 @@ impl AvatarBenchSetup {
 
     async fn call_avatar_handler(&self) -> nexus_webapi::Result<AvatarResponse> {
         user_avatar_handler(
-            Path(self.user_id.clone().into()),
+            Path(self.user_id.clone()),
             State(self.app_state.clone()),
             Request::new(Body::empty()),
         )
