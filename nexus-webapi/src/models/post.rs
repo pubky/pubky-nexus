@@ -144,35 +144,33 @@ async fn fetch_attachment_metadata(attachments: &[String]) -> Result<Vec<FileDet
     }
 
     // Parse each URI into (owner_id, file_id) DB keys, filtering out malformed ones
-    let valid_keys: Vec<((String, String), &String)> = attachments
+    let valid_keys: Vec<(String, String)> = attachments
         .iter()
         .filter_map(|uri| {
             let key = FileDetails::file_key_from_uri(uri);
             if key.is_none() {
                 // A `social/v1` or web attachment is a normal address with no `File` node, not
                 // a fault worth a warning on every read of the post.
-                debug!("Skipping invalid file URI: {}", uri);
+                debug!("Skipping an attachment that is no v0 file");
             }
-            Some((key?, uri))
+            key
         })
         .collect();
 
     // Reshape owned keys into the borrowed slices that get_by_ids expects
     let key_refs: Vec<[&str; 2]> = valid_keys
         .iter()
-        .map(|((owner, id), _)| [owner.as_str(), id.as_str()])
+        .map(|(owner, id)| [owner.as_str(), id.as_str()])
         .collect();
     let slice_keys: Vec<&[&str]> = key_refs.iter().map(|arr| arr.as_slice()).collect();
 
     let results = FileDetails::get_by_ids(&slice_keys).await?;
 
-    // Results arrive in the same order as the input keys; map them back to the original URIs
     Ok(results
         .into_iter()
-        .zip(valid_keys.iter())
-        .filter_map(|(details, (_, uri))| {
+        .filter_map(|details| {
             if details.is_none() {
-                warn!("Attachment metadata not found for URI: {}", uri);
+                warn!("Attachment metadata not found for a v0 file");
             }
             details
         })
