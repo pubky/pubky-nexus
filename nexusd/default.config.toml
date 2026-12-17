@@ -45,6 +45,10 @@ user_idle_poll_interval_ms = 300000
 # How often (ms) the users' tasks are brought in line with the graph: started for users newly
 # read, stopped for users no longer read.
 user_tasks_sync_interval_ms = 10000
+# Most users read, each by their own task. Unset, every user is read. Set, only that many
+# are: the moderator (moderation_id) first, then the most trusted, then by user id. The
+# others are not read until a task is free. 0 reads no user.
+# max_user_tasks = 5000
 hs_resolver_interval_ms = 10000
 # Minimum time (ms) before a user's homeserver mapping is considered stale and therefore eligible to be re-resolved (default: 1 hour)
 hs_resolver_ttl = 3600000

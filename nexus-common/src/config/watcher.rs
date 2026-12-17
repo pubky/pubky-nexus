@@ -122,6 +122,13 @@ pub struct WatcherConfig {
     )]
     pub user_tasks_sync_interval_ms: u64,
 
+    /// Most users read, each by their own task. Unset, the default, every user is read.
+    /// Set, the users read are the moderator ([Self::moderation_id]), then the most trusted,
+    /// then the first by user id; the others are not read until a task is free. `0` reads
+    /// no user.
+    #[serde(default)]
+    pub max_user_tasks: Option<usize>,
+
     /// Scheduling interval (ms) at which the user HS resolver task is triggered.
     /// The alias `hs_resolver_sleep` is kept for backward compatibility.
     #[serde(
@@ -189,6 +196,7 @@ impl Default for WatcherConfig {
             user_poll_interval_ms: DEFAULT_USER_POLL_INTERVAL_MS,
             user_idle_poll_interval_ms: DEFAULT_USER_IDLE_POLL_INTERVAL_MS,
             user_tasks_sync_interval_ms: DEFAULT_USER_TASKS_SYNC_INTERVAL_MS,
+            max_user_tasks: None,
             hs_resolver_interval_ms: DEFAULT_HS_RESOLVER_INTERVAL_MS,
             hs_resolver_ttl: DEFAULT_HS_RESOLVER_TTL,
             initial_backoff_secs: DEFAULT_INITIAL_BACKOFF_SECS,

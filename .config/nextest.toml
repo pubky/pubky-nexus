@@ -108,6 +108,14 @@ threads-required = 'num-test-threads'
 filter = 'package(nexus-watcher) and test(=service::user_hs_resolver::tests::test_count_mappings_keep_tombstoned_users)'
 threads-required = 'num-test-threads'
 
+# Reads the global count of trusted users who are read several times, around
+# blacklisting a homeserver and marking one mapping stale, and compares the reads, so
+# no other test may create or drop a trusted user in between.
+
+[[profile.default.overrides]]
+filter = 'package(nexus-watcher) and test(=service::user_tasks::tests::the_trusted_users_a_limit_leaves_without_a_task_are_counted)'
+threads-required = 'num-test-threads'
+
 # Feed rebuild/read-only tests replace its global list and epoch; isolate them
 # from watcher appends and other feed consumers in workspace-wide runs.
 [[profile.default.overrides]]

@@ -36,8 +36,8 @@ whose HS is slow or down, holds up nobody else. `UserTaskSupervisor` (task
 that is not stale, to an HS that is not blacklisted. There is no limit on the
 number of HSs read.
 
-Nor is there a limit on how many users are read at once. Every bound user has a
-task, and a user with a backlog is read again as soon as a read fills
+By default there is no limit on how many users are read either. Every bound user
+has a task, and a user with a backlog is read again as soon as a read fills
 `key_based_events_limit`. A read that finds nothing is one request to the user's
 HS. A read that finds events also fetches each event's content from the HS, and
 a file's blob, so a full read costs the HS about `key_based_events_limit` + 1
@@ -45,7 +45,9 @@ requests, more with files, and each event its Neo4j and Redis writes, on the
 connection pools the API shares under `nexusd run`. Anyone can have a key read, by publishing an HS record for it and
 calling `PUT /v0/ingest/{user_id}`, so the load on Nexus and on an HS grows with
 the number of keys ingested. An HS that abuses this is stopped with
-[`external_hs_pk_blacklist`](#external_hs_pk_blacklist--hs-public-key-blacklist).
+[`external_hs_pk_blacklist`](#external_hs_pk_blacklist--hs-public-key-blacklist),
+and the number of users read can be limited with
+[`max_user_tasks`](#max_user_tasks).
 
 **The moderator** (`moderation_id`) is read like any other user. A moderator
 Nexus does not know is ingested when the watcher starts: its HS is looked up and
@@ -131,6 +133,61 @@ failed read, see [below](#initial_backoff_secs--max_backoff_secs--failed-read-ba
 
 *Tuning:* lower → a newly ingested user is read sooner, at the cost of the graph
 queries listing the users (one per HS) more often.
+
+### `max_user_tasks`
+
+> Most users read, each by their own task. Not set by default: every bound user is
+> read.
+
+A task takes memory for as long as its user is read, and an account costs nothing
+to make, so without a limit the watcher grows with the keys ingested. With
+`max_user_tasks` set, at most that many of the users described above are read:
+
+1. the moderator (`moderation_id`) first, whatever its trust: its takedowns are
+   events of a user like any other, and stop if it is not read. It takes one of
+   the places,
+2. then the most trusted (the `trust` the trust rank gives a user, none counting
+   as 0),
+3. then by user id.
+
+A newly made account has no trust, so it takes no task from a user who is trusted,
+until a trusted user follows it: the trust rank gives some trust to every key a
+trusted user follows, at its next run. One trusted account can so give a place
+ahead of every user without trust to any number of keys. Nothing else gives a
+place. The HS a user is on does not: a user is bound to the
+HS their own record names, and a record can name any HS. Nor does the age of an
+account: the graph keeps no time of a user that a profile write does not move.
+
+Among the users without trust the order is therefore arbitrary but stable: it
+favours no account that is older or more used, and a key can be made to come
+early in it. **Set a `[trust_rank] seed` with the limit.** Without one no user
+carries trust, and the users read are simply the first `max_user_tasks` by id.
+
+The users beyond the limit are **not read**: nothing they write is indexed until
+a task is theirs. The tasks follow the order at every sync
+(`user_tasks_sync_interval_ms`). A user who drops out of the first
+`max_user_tasks` is told to stop, and the user who takes their place gets a task
+once that read has ended, so the tasks never outnumber the limit. A user who gets
+a task again is read on from their cursor.
+
+`0` reads no user.
+
+*Monitoring:* `watcher.user_tasks.trusted_without_task` (gauge) is the number of
+users who carry trust and are beyond the limit, as of the last sync. The moderator
+counts as one of them, and is beyond the limit only at `0`. It is 0 with
+no limit set, and should stay 0 with one: the limit is meant to leave out
+accounts nobody trusts. When it is above 0, look at who the trusted users beyond
+the limit are before raising `max_user_tasks`: the keys one trusted account
+follows are counted too, and raising the limit for them hands them the tasks.
+
+The watcher also logs `More users to read than max_user_tasks` at WARN once,
+when the limit starts to leave any user out. From then on
+`watcher.user_tasks.running` stays at the limit, below
+`nexus.task.hs-resolver.mapped_users` minus `nexus.task.hs-resolver.stale_users`.
+
+*Tuning:* lower → less memory and fewer requests, more users whose content is
+not indexed. Keep it above the number of users who carry trust, or trusted users
+go unread too, which the gauge above shows.
 
 ### `user_poll_interval_ms`
 
@@ -395,6 +452,7 @@ avoid hammering an HS for content that may not exist yet.
 | Field | TOML path | Type | Default |
 |---|---|---|---|
 | `user_tasks_sync_interval_ms` | `[watcher]` | `u64` ms | `10000` |
+| `max_user_tasks` | `[watcher]` | `usize` | not set (no limit) |
 | `user_poll_interval_ms` | `[watcher]` | `u64` ms | `5000` |
 | `user_idle_poll_interval_ms` | `[watcher]` | `u64` ms | `300000` |
 | `key_based_events_limit` | `[watcher]` | `u16` | `50` (max `100`) |
