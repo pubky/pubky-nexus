@@ -36,8 +36,10 @@ use pubky_social_specs::traits::{HasIdPath as _, HasPath as _, HashId as _};
 use pubky_social_specs::{
     PubkyId, PubkySocialFollow, PubkySocialPost, PubkySocialTag, PubkySocialUser, Root,
 };
+use pubky_testnet::pubky_homeserver::ConfigToml;
 use pubky_testnet::Testnet;
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -64,6 +66,20 @@ pub fn generate_post_id() -> String {
 
     let bytes = timestamp.to_be_bytes();
     encode(Alphabet::Crockford, &bytes)
+}
+
+/// The config of the test homeserver: the testnet's default, with a short DHT request timeout.
+///
+/// While a testnet homeserver starts, its DHT client asks the testnet's first node for the
+/// nodes near its own id and is told about itself, so it sends itself a request. It is a
+/// client-only node and answers no request, and the start waits out the request timeout:
+/// 2 seconds by default, in every test. The testnet's own nodes answer a lookup within a
+/// millisecond and a store within about 20, so 100 ms leaves them room. At 10 ms the
+/// homeserver's publish of its own record times out and it does not start.
+fn test_homeserver_config() -> ConfigToml {
+    let mut config = ConfigToml::default_test_config();
+    config.pkdns.dht_request_timeout_ms = NonZeroU64::new(100);
+    config
 }
 
 /// Struct to hold the setup environment for tests
@@ -170,7 +186,9 @@ impl WatcherTest {
         testnet.create_http_relay().await?;
 
         // Create a random homeserver with a random public key
-        let homeserver = testnet.create_random_homeserver().await?;
+        let homeserver = testnet
+            .create_homeserver_with(test_homeserver_config(), Keypair::random())
+            .await?;
         let homeserver_id = PubkyId::from(homeserver.public_key());
         let admin_socket = homeserver
             .admin_server()
